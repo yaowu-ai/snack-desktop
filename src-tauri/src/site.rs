@@ -31,14 +31,6 @@ impl Default for SiteKey {
 impl SiteKey {
     pub(crate) const ALL: [Self; 3] = [Self::Yaowu, Self::Jifuwu, Self::Mechlink];
 
-    pub(crate) fn display_name(self) -> &'static str {
-        match self {
-            Self::Yaowu => "要务",
-            Self::Jifuwu => "即服务",
-            Self::Mechlink => "Mechlink",
-        }
-    }
-
     pub(crate) fn window_title(self) -> &'static str {
         match self {
             Self::Yaowu => "Snack",

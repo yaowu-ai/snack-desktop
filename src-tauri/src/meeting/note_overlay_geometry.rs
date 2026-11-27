@@ -7,8 +7,6 @@ pub(super) const CAPSULE_TOP: f64 = 13.0;
 pub(super) const CAPSULE_WIDTH: f64 = 197.0;
 pub(super) const CAPSULE_HEIGHT: f64 = 72.0;
 pub(super) const STACK_OFFSET: f64 = 84.0;
-pub(super) const NOTICE_WIDTH: f64 = 188.0;
-pub(super) const NOTICE_HEIGHT: f64 = 64.0;
 
 pub(super) fn capsule_top(stack_above: bool) -> f64 {
     CAPSULE_TOP + if stack_above { STACK_OFFSET } else { 0.0 }
@@ -38,7 +36,6 @@ pub(super) struct WorkArea {
     pub x: i32,
     pub y: i32,
     pub width: u32,
-    pub height: u32,
 }
 
 /// Anchor the visible capsule 24 logical pixels from the top and right work-area edges.
@@ -127,7 +124,6 @@ mod tests {
             x: 0,
             y: 24,
             width: 1440,
-            height: 876,
         }
     }
 
@@ -137,8 +133,6 @@ mod tests {
         assert_eq!(WINDOW_HEIGHT, 192.0);
         assert_eq!(capsule_top(false), 13.0);
         assert_eq!(capsule_top(true), 97.0);
-        assert_eq!(NOTICE_WIDTH, 188.0);
-        assert_eq!(NOTICE_HEIGHT, 64.0);
     }
 
     #[cfg(target_os = "macos")]
@@ -148,7 +142,6 @@ mod tests {
             x: 0,
             y: 68,
             width: 2940,
-            height: 1736,
         };
         let target = default_position(screen, 2.0);
         assert_eq!(target, (2432, 90));
@@ -175,7 +168,6 @@ mod tests {
             x: -2880,
             y: -400,
             width: 2880,
-            height: 1800,
         };
         let (target, above) = stack_position(screen, (-508, 0), 2.0, false, true);
         assert!(above);
@@ -228,7 +220,6 @@ mod tests {
             x: -2880,
             y: -400,
             width: 2880,
-            height: 1800,
         };
         let initial = (-508, 0);
         let (origin, above) = stack_position(screen, initial, 2.0, false, true);
@@ -247,7 +238,6 @@ mod tests {
             x: -20,
             y: 10,
             width: 240,
-            height: 80,
         };
         assert_eq!(
             stack_position(screen, (0, 12), 1.0, false, true),
