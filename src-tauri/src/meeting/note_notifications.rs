@@ -15,6 +15,8 @@ const OPEN_EVENT: &str = "meeting-note-notification-open";
 pub(crate) struct NoteNotificationTarget {
     recording_id: String,
     scope_key: String,
+    #[serde(default)]
+    title: Option<String>,
     origin: String,
     tab: String,
     outcome: String,
@@ -88,7 +90,7 @@ pub(crate) fn show(app: AppHandle, target: NoteNotificationTarget) -> Result<(),
         super::notifications::configure_notification_identity(&app);
         let (title, body) = notification_text(&target);
         let result = super::notifications::notification_for_app(&app)
-            .summary(title)
+            .summary(&title)
             .body(body)
             .action("open-note", "查看笔记")
             .show();
@@ -144,14 +146,20 @@ fn validate(target: &NoteNotificationTarget) -> Result<(), String> {
     Ok(())
 }
 
-fn notification_text(target: &NoteNotificationTarget) -> (&'static str, &'static str) {
-    match (target.tab.as_str(), target.outcome.as_str()) {
+fn notification_text(target: &NoteNotificationTarget) -> (String, &'static str) {
+    let (title, body) = match (target.tab.as_str(), target.outcome.as_str()) {
         (_, "save_failed") => ("录音保存失败", "点击返回录音笔记检查并恢复录音。"),
         ("summary", "success") => ("会议纪要已生成", "点击查看这场会议的纪要。"),
         ("summary", _) => ("会议纪要生成失败", "点击返回录音笔记重试。"),
         (_, "success") => ("音频转写已完成", "点击查看这场会议的原文。"),
         _ => ("音频转写失败", "点击返回录音笔记重试。"),
+    };
+    if target.tab == "transcript" && target.outcome == "success" {
+        if let Some(name) = target.title.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+            return (format!("《{}》转写完成", name.chars().take(200).collect::<String>()), body);
+        }
     }
+    (title.to_string(), body)
 }
 
 #[cfg(test)]
@@ -160,6 +168,7 @@ mod tests {
     fn target() -> NoteNotificationTarget {
         NoteNotificationTarget {
             recording_id: "rec-1".into(),
+            title: None,
             scope_key: "owner-scope".into(),
             origin: "http://localhost:3015".into(),
             tab: "transcript".into(),
@@ -188,6 +197,13 @@ mod tests {
         assert_eq!(HANDLER.lock().unwrap().as_deref(), Some("replacement"));
         reset_handler();
         assert!(HANDLER.lock().unwrap().is_none());
+    }
+    #[test]
+    fn names_the_completed_recording_and_supports_older_web_clients() {
+        let mut value = target();
+        assert_eq!(notification_text(&value).0, "音频转写已完成");
+        value.title = Some("平台周会".into());
+        assert_eq!(notification_text(&value).0, "《平台周会》转写完成");
     }
     #[test]
     fn distinguishes_recording_save_failures_from_asr_failures() {
