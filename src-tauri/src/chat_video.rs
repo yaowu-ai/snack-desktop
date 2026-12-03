@@ -295,6 +295,13 @@ fn convert(root: &Path, dir: &Path, cancel: &AtomicBool, max_bytes: u64) -> Resu
 }
 fn run(mut cmd: Command, cancel: &AtomicBool, max_bytes: u64) -> Result<(), String> {
     cmd.stderr(Stdio::null()).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     let dir = cmd.get_current_dir().ok_or("VIDEO_TEMP")?.to_path_buf();
     let mut child = cmd.spawn().map_err(|_| "VIDEO_RUNTIME")?;
     let start = Instant::now();
