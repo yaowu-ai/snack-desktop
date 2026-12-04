@@ -24,6 +24,7 @@ pub(crate) fn notify_transcript_ready(app: &AppHandle, recording_id: &str) {
 
 /// Notify after the legacy server-side meeting-notes pipeline reaches `ready`.
 /// Clicking it opens the local meeting task list where the completed record lives.
+#[allow(dead_code)]
 pub(crate) fn notify_notes_ready(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {

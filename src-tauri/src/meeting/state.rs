@@ -201,6 +201,7 @@ pub(crate) enum TaskState {
 }
 
 impl TaskState {
+    #[cfg(test)]
     pub(crate) fn is_terminal_error(self) -> bool {
         matches!(
             self,
@@ -713,6 +714,7 @@ impl MeetingStore {
     /// Clear completed task records only. Active recording/transcription work
     /// must remain indexed so its background worker can keep updating it.
     /// User-owned WAV/TXT/transcript files are deliberately left untouched.
+    #[cfg(test)]
     pub(crate) fn clear_task_records(&self) -> Result<usize, String> {
         let mut cleared = 0usize;
         let entries =

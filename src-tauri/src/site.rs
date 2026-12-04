@@ -31,6 +31,7 @@ impl Default for SiteKey {
 impl SiteKey {
     pub(crate) const ALL: [Self; 3] = [Self::Yaowu, Self::Jifuwu, Self::Mechlink];
 
+    #[allow(dead_code)]
     pub(crate) fn display_name(self) -> &'static str {
         match self {
             Self::Yaowu => "要务",

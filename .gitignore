@@ -8,3 +8,4 @@ node_modules/
 !/src-tauri/resources/python-runtime/.gitkeep
 /src-tauri/resources/chat-video/*
 !/src-tauri/resources/chat-video/.gitkeep
+.local-verification

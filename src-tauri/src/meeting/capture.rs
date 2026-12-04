@@ -59,6 +59,7 @@ impl std::fmt::Display for CaptureError {
 }
 
 impl CaptureError {
+    #[allow(dead_code)]
     pub(crate) fn permission(permission: &'static str, message: impl Into<String>) -> Self {
         Self {
             kind: CaptureErrorKind::PermissionDenied,
