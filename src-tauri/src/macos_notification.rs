@@ -212,6 +212,14 @@ async fn await_completion<T>(
         .map_err(|_| "notification API callback cancelled".to_string())?
 }
 
+async fn await_permission_completion<T>(
+    receive: tokio::sync::oneshot::Receiver<Result<T, String>>,
+) -> Result<T, String> {
+    receive
+        .await
+        .map_err(|_| "notification API callback cancelled".to_string())?
+}
+
 #[tauri::command]
 async fn is_permission_granted(app: AppHandle) -> Result<Option<bool>, String> {
     Ok(match crate::notification_permission::current(&app).await? {
@@ -231,7 +239,7 @@ async fn request_permission(app: AppHandle) -> Result<&'static str, String> {
         unsafe { snack_notification_request(Box::into_raw(Box::new(completion)).cast(), complete) }
     })
     .map_err(|error| error.to_string())?;
-    Ok(if await_completion(receive).await? == 1 {
+    Ok(if await_permission_completion(receive).await? == 1 {
         "granted"
     } else {
         "denied"
@@ -256,6 +264,23 @@ pub(crate) fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_completion_resolves_and_reports_cancellation() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let _ = send.send(Ok(1_isize));
+        assert_eq!(
+            tauri::async_runtime::block_on(await_permission_completion(receive)),
+            Ok(1)
+        );
+
+        let (send, receive) = tokio::sync::oneshot::channel::<Result<isize, String>>();
+        drop(send);
+        assert_eq!(
+            tauri::async_runtime::block_on(await_permission_completion(receive)),
+            Err("notification API callback cancelled".to_string())
+        );
+    }
 
     #[test]
     fn web_notification_accepts_missing_and_null_optional_fields() {

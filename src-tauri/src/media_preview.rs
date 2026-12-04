@@ -421,7 +421,7 @@ async fn open_native_viewer(
     let window = tauri::WebviewWindowBuilder::new(
         &app,
         MEDIA_PREVIEW_WINDOW_LABEL,
-        tauri::WebviewUrl::External(url),
+        tauri::WebviewUrl::CustomProtocol(url),
     )
     .title("")
     .inner_size(size.width, size.height)
@@ -704,6 +704,10 @@ fn text_response(status: u16, body: &str) -> tauri::http::Response<Vec<u8>> {
         .expect("valid plain text response")
 }
 
+fn media_url_for_version(version: u64) -> String {
+    format!("/media?v={version}")
+}
+
 #[tauri::command]
 pub(crate) fn media_preview_get_state(
     app: AppHandle,
@@ -718,10 +722,7 @@ pub(crate) fn media_preview_get_state(
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
     Ok(match item {
         Some(item) => MediaPreviewWindowState {
-            media_url: Some(format!(
-                "{MEDIA_PREVIEW_SCHEME}://localhost/media?v={}",
-                item.version
-            )),
+            media_url: Some(media_url_for_version(item.version)),
             is_video: item.is_video,
             labels,
         },
@@ -1020,6 +1021,12 @@ async fn download(path: &Path, url: tauri::Url, token: &str, limit: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_relative_media_url_for_custom_protocol_origin() {
+        assert_eq!(media_url_for_version(1), "/media?v=1");
+        assert_eq!(media_url_for_version(42), "/media?v=42");
+    }
 
     #[test]
     fn decodes_valid_base64_image_data_url() {

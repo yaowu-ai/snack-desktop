@@ -26,8 +26,13 @@
 
   Object.defineProperty(Notification, 'permission', { get: () => permission });
   Notification.requestPermission = async () => {
-    permission = await invoke('request_permission');
-    return permission;
+    try {
+      permission = await invoke('request_permission');
+      return permission;
+    } catch (error) {
+      syncPermission();
+      throw error;
+    }
   };
   window.Notification = Notification;
 
