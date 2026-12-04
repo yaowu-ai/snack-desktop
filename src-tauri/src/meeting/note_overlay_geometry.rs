@@ -5,9 +5,12 @@ pub(super) const WINDOW_HEIGHT: f64 = 192.0;
 pub(super) const CAPSULE_LEFT: f64 = 33.0;
 pub(super) const CAPSULE_TOP: f64 = 13.0;
 pub(super) const CAPSULE_WIDTH: f64 = 197.0;
+#[cfg(any(target_os = "macos", test))]
 pub(super) const CAPSULE_HEIGHT: f64 = 72.0;
 pub(super) const STACK_OFFSET: f64 = 84.0;
+#[cfg(test)]
 pub(super) const NOTICE_WIDTH: f64 = 188.0;
+#[cfg(test)]
 pub(super) const NOTICE_HEIGHT: f64 = 64.0;
 
 pub(super) fn capsule_top(stack_above: bool) -> f64 {
@@ -38,6 +41,7 @@ pub(super) struct WorkArea {
     pub x: i32,
     pub y: i32,
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
 }
 

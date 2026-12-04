@@ -19,7 +19,9 @@ const OVERLAY_STATE_EVENT: &str = "meeting-overlay-state";
 const OVERLAY_WIDTH: f64 = 240.0;
 const OVERLAY_HEIGHT: f64 = 108.0;
 const OVERLAY_EXPANDED_HEIGHT: f64 = 276.0;
+#[cfg(target_os = "macos")]
 const REMINDER_WIDTH: f64 = 326.0;
+#[cfg(target_os = "macos")]
 const REMINDER_HEIGHT: f64 = 116.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -239,6 +241,7 @@ pub(crate) fn hide_overlay(app: &AppHandle) {
 
 /// Show a Snack-owned recording reminder without stealing focus from the
 /// meeting application. The window and its assets are completely local.
+#[cfg(target_os = "macos")]
 pub(crate) fn show_recording_reminder(
     app: &AppHandle,
     application_name: &str,
@@ -294,6 +297,7 @@ pub(crate) fn show_recording_reminder(
     window.show().map_err(|error| error.to_string())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn hide_recording_reminder(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(REMINDER_LABEL) {
         let _ = window.close();

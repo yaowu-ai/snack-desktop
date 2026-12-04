@@ -28,10 +28,66 @@ pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
     let _runtime = RuntimeInitialization(should_uninitialize);
 
     // Desktop apps must use the same AppUserModelID as their notification sender.
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier))
+    let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier)) {
+        Ok(notifier) => notifier,
+        // An unpackaged first launch can have no registered AUMID yet. Treat
+        // that state as promptable so the account page does not claim that the
+        // desktop shell is unavailable.
+        Err(_) => return Ok(registry_permission(identifier)),
+    };
+    let setting = match notifier.Setting() {
+        Ok(setting) => setting,
+        // `Setting()` returns E_NOT_FOUND (0x80070490) before Windows creates a
+        // notification settings entry for this AUMID; fall back to the registry check.
+        Err(_) => return Ok(registry_permission(identifier)),
+    };
+    Ok(match permission_from_setting(setting.0) {
+        "unsupported" => registry_permission(identifier),
+        permission => permission,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn registry_permission(identifier: &str) -> &'static str {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{identifier}");
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(path) else {
+        // Windows enables toast notifications by default unless explicitly disabled.
+        return "granted";
+    };
+    match key.get_value::<u32, _>("Enabled") {
+        Ok(0) => "denied",
+        _ => "granted",
+    }
+}
+
+/// Publish the desktop app identity so Windows can associate toast settings
+/// and the application icon before the first notification is displayed.
+#[cfg(target_os = "windows")]
+pub(super) fn register_app_identity(
+    identifier: &str,
+    display_name: &str,
+    icon_uri: Option<&str>,
+) -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let classes = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Software\\Classes", winreg::enums::KEY_WRITE)
         .map_err(|error| error.to_string())?;
-    let setting = notifier.Setting().map_err(|error| error.to_string())?;
-    Ok(permission_from_setting(setting.0))
+    let (key, _) = classes
+        .create_subkey(format!("AppUserModelId\\{identifier}"))
+        .map_err(|error| error.to_string())?;
+    key.set_value("DisplayName", &display_name)
+        .map_err(|error| error.to_string())?;
+    if let Some(icon_uri) = icon_uri {
+        key.set_value("IconUri", &icon_uri)
+            .map_err(|error| error.to_string())?;
+        key.set_value("IconBackgroundColor", &"0")
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn permission_from_setting(setting: i32) -> &'static str {

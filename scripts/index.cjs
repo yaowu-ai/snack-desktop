@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 const { spawn, spawnSync } = require("node:child_process");
+const fs = require("node:fs");
 const path = require("node:path");
 const dotenv = require("dotenv");
 
@@ -153,6 +154,17 @@ if (operation.localSigning && !args.includes("--debug") && !args.includes("-d"))
   process.exit(1);
 }
 
+const hasBundlesFlag = args.some(
+  (arg) => arg === "--bundles" || arg === "-b" || arg.startsWith("--bundles=")
+);
+if (operation.localSigning && !hasBundlesFlag) {
+  if (process.platform === "darwin") {
+    args.push("--bundles", "app");
+  } else if (process.platform === "win32") {
+    args.push("--bundles", "nsis");
+  }
+}
+
 if (!(targetEnv in updaterEndpointMap)) {
   console.error(`Unknown ${operation.command} environment: ${targetEnv}`);
   console.error(`Supported environments: ${Object.keys(updaterEndpointMap).join(", ")}`);
@@ -253,12 +265,23 @@ const tauriConfig = {
 // passed through the CLI config layer rather than TAURI_CONFIG. The bundle id
 // stays unchanged to preserve local models and app data.
 const localBuildConfig = operation.localSigning
-  ? JSON.stringify({
+  ? {
       ...tauriConfig,
       identifier: envValue("SNACK_LOCAL_IDENTIFIER", tauriConf.identifier),
       productName: envValue("SNACK_LOCAL_PRODUCT_NAME", "Snack local"),
-    })
+    }
   : null;
+
+// Passing inline JSON through a Windows .cmd shell strips the JSON quotes.
+// Keep the config in a temporary file so local Windows bundles reach Tauri
+// with valid JSON.
+const localBuildConfigPath = localBuildConfig
+  ? path.join(repoRoot, ".local-verification", "tauri.local.json")
+  : null;
+if (localBuildConfigPath) {
+  fs.mkdirSync(path.dirname(localBuildConfigPath), { recursive: true });
+  fs.writeFileSync(localBuildConfigPath, JSON.stringify(localBuildConfig), "utf8");
+}
 
 const childEnv = {
   ...process.env,
@@ -287,7 +310,7 @@ if (process.env.SNACK_DESKTOP_BASE_UA) {
 
 const child = spawn(
   tauriBin,
-  [operation.command, ...args, ...(localBuildConfig ? ["--config", localBuildConfig] : [])],
+  [operation.command, ...args, ...(localBuildConfigPath ? ["--config", localBuildConfigPath] : [])],
   {
   cwd: repoRoot,
   stdio: "inherit",

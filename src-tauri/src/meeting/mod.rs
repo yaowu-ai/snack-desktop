@@ -47,7 +47,9 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use capture::{check_capture_permissions, LiveCaptureStatus, Recorder};
 use catalog::{catalog, platform_label, CatalogModel};
 use install::InstallManager;
-use permissions::{request_mac_permissions, PermissionAccess};
+use permissions::PermissionAccess;
+#[cfg(target_os = "macos")]
+use permissions::request_mac_permissions;
 use state::{
     normalize_transcript_file_name, now_rfc3339, unix_millis, MeetingSettings, MeetingStore,
     MeetingTask, ResourceState, ResourceStatus, TaskState, Transcript, TranscriptAssetState,
@@ -867,11 +869,11 @@ fn can_attempt_recording_without_permission_request(
 }
 
 async fn request_capture_permissions(
-    app: &AppHandle,
+    _app: &AppHandle,
 ) -> Result<(PermissionAccess, PermissionAccess), String> {
     #[cfg(target_os = "macos")]
     {
-        request_mac_permissions(app).await
+        request_mac_permissions(_app).await
     }
     #[cfg(not(target_os = "macos"))]
     {

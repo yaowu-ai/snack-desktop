@@ -562,6 +562,9 @@ fn read_clipboard_import() -> Result<PendingRecordImport, String> {
             if metadata.version != 1 || metadata.source != "snack-record" {
                 return Err("unsupported Snack Record clipboard metadata".to_string());
             }
+            if metadata.created_at.is_empty() || metadata.expires_at.is_empty() {
+                return Err("clipboard metadata is missing timestamps".to_string());
+            }
             let text = read_windows_clipboard_string(u32::from(Ole::CF_UNICODETEXT))?;
             let bytes = text.as_bytes();
             if bytes.is_empty()

@@ -1,22 +1,11 @@
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use notify_rust::Notification;
 use tauri::{AppHandle, Manager, Url};
-
-#[cfg(target_os = "macos")]
-use objc2::{
-    ffi,
-    runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
-    sel,
-};
-#[cfg(target_os = "macos")]
-use std::sync::OnceLock;
 
 const MEETING_SETTINGS_PATH: &str = "/meeting/settings";
 const MEETING_RECORDS_PATH: &str = "/meeting";
 
 /// Notify after the user-initiated local transcription resource install finishes.
-/// The notification is created through notify-rust directly because its desktop
-/// handle exposes click actions, while the Tauri notification plugin only emits
-/// action events on mobile.
 pub(crate) fn notify_model_ready(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || show_model_ready_notification(app));
@@ -26,13 +15,16 @@ pub(crate) fn notify_model_ready(app: &AppHandle) {
 /// Clicking it opens the audio transcription task list without duplicating the
 /// automatic meeting-notes handoff.
 pub(crate) fn notify_transcript_ready(app: &AppHandle, recording_id: &str) {
-    if super::note_notifications::request_owned_result(app, recording_id, "success") { return; }
+    if super::note_notifications::request_owned_result(app, recording_id, "success") {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || show_transcript_ready_notification(app));
 }
 
 /// Notify after the legacy server-side meeting-notes pipeline reaches `ready`.
 /// Clicking it opens the local meeting task list where the completed record lives.
+#[allow(dead_code)]
 pub(crate) fn notify_notes_ready(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -51,186 +43,166 @@ pub(crate) fn notify_completed_session(app: &AppHandle, session_id: &str) {
 /// Notify only after the local pipeline has reached a terminal failure.
 /// Clicking the notification opens the audio transcription task list.
 pub(crate) fn notify_transcript_failed(app: &AppHandle, recording_id: &str) {
-    if super::note_notifications::request_owned_result(app, recording_id, "failure") { return; }
+    if super::note_notifications::request_owned_result(app, recording_id, "failure") {
+        return;
+    }
     let app = app.clone();
-    let recording_id = recording_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        show_transcript_failed_notification(app, recording_id, false)
-    });
+    tauri::async_runtime::spawn_blocking(move || show_transcript_failed_notification(app, false));
 }
 
 pub(crate) fn notify_recording_save_failed(app: &AppHandle, recording_id: &str) {
-    if super::note_notifications::request_owned_result(app, recording_id, "save_failed") { return; }
+    if super::note_notifications::request_owned_result(app, recording_id, "save_failed") {
+        return;
+    }
     let app = app.clone();
-    let recording_id = recording_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || show_transcript_failed_notification(app, recording_id, true));
+    tauri::async_runtime::spawn_blocking(move || show_transcript_failed_notification(app, true));
 }
 
 fn show_model_ready_notification(app: AppHandle) {
-    configure_notification_identity(&app);
-    let result = notification_for_app(&app)
-        .summary(&crate::i18n::t(&app, "desktop.notifications.modelReady"))
-        .body(&crate::i18n::t(&app, "desktop.notifications.modelReadyBody"))
-        .action("open-meeting-settings", &crate::i18n::t(&app, "desktop.notifications.finishSetup"))
-        .show();
-
-    let handle = match result {
-        Ok(handle) => handle,
-        Err(error) => {
-            log_notification_error(&app, &error.to_string());
-            return;
-        }
-    };
-    handle.wait_for_action(move |action| handle_notification_action(&app, action));
+    show_meeting_notification(
+        app,
+        "modelReady",
+        "modelReadyBody",
+        "finishSetup",
+        MEETING_SETTINGS_PATH.into(),
+    );
 }
 
 fn show_transcript_ready_notification(app: AppHandle) {
-    configure_notification_identity(&app);
-    let result = notification_for_app(&app)
-        .summary(&crate::i18n::t(&app, "desktop.notifications.transcriptReady"))
-        .body(&crate::i18n::t(&app, "desktop.notifications.transcriptReadyBody"))
-        .action("open-meeting-records", &crate::i18n::t(&app, "desktop.notifications.viewTask"))
-        .show();
-
-    let handle = match result {
-        Ok(handle) => handle,
-        Err(error) => {
-            log_notification_error(&app, &error.to_string());
-            return;
-        }
-    };
-    handle.wait_for_action(move |action| {
-        if should_open_notification(action) {
-            if let Err(error) = open_meeting_path(&app, MEETING_RECORDS_PATH) {
-                log_notification_error(&app, &error);
-            }
-        }
-    });
+    show_meeting_notification(
+        app,
+        "transcriptReady",
+        "transcriptReadyBody",
+        "viewTask",
+        MEETING_RECORDS_PATH.into(),
+    );
 }
 
 fn show_notes_ready_notification(app: AppHandle, target_path: String) {
-    configure_notification_identity(&app);
-    let result = notification_for_app(&app)
-        .summary(&crate::i18n::t(&app, "desktop.notifications.notesReady"))
-        .body(&crate::i18n::t(&app, "desktop.notifications.notesReadyBody"))
-        .action("open-meeting-records", &crate::i18n::t(&app, "desktop.notifications.viewNotes"))
-        .show();
+    show_meeting_notification(
+        app,
+        "notesReady",
+        "notesReadyBody",
+        "viewNotes",
+        target_path,
+    );
+}
 
-    let handle = match result {
-        Ok(handle) => handle,
-        Err(error) => {
-            log_notification_error(&app, &error.to_string());
-            return;
-        }
+fn show_transcript_failed_notification(app: AppHandle, save_failed: bool) {
+    let (title, body) = if save_failed {
+        ("saveFailed", "saveFailedBody")
+    } else {
+        ("transcriptFailed", "transcriptFailedBody")
     };
-    handle.wait_for_action(move |action| {
-        if should_open_notification(action) {
-            if let Err(error) = open_meeting_path(&app, &target_path) {
-                log_notification_error(&app, &error);
+    show_meeting_notification(app, title, body, "viewTask", MEETING_RECORDS_PATH.into());
+}
+
+fn show_meeting_notification(
+    app: AppHandle,
+    title: &str,
+    body: &str,
+    action: &str,
+    target: String,
+) {
+    let translate = |key| crate::i18n::t(&app, &format!("desktop.notifications.{key}"));
+    let click_app = app.clone();
+    let log_app = app.clone();
+    show_notification(
+        &app,
+        &translate(title),
+        &translate(body),
+        &translate(action),
+        move || {
+            if let Err(error) = open_meeting_path(&click_app, &target) {
+                log_notification_error(&click_app, &error);
             }
-        }
-    });
-}
-
-fn show_transcript_failed_notification(app: AppHandle, recording_id: String, save_failed: bool) {
-    configure_notification_identity(&app);
-    let result = notification_for_app(&app)
-        .summary(&crate::i18n::t(&app, if save_failed { "desktop.notifications.saveFailed" } else { "desktop.notifications.transcriptFailed" }))
-        .body(&crate::i18n::t(&app, if save_failed { "desktop.notifications.saveFailedBody" } else { "desktop.notifications.transcriptFailedBody" }))
-        .action("open-meeting-records", &crate::i18n::t(&app, "desktop.notifications.viewTask"))
-        .show();
-
-    let handle = match result {
-        Ok(handle) => handle,
-        Err(error) => {
-            log_notification_error(&app, &error.to_string());
-            return;
-        }
-    };
-    handle.wait_for_action(move |action| {
-        if should_open_notification(action) {
-            if let Err(error) = open_meeting_path(&app, MEETING_RECORDS_PATH) {
-                log_notification_error(&app, &error);
+        },
+        move |result| {
+            if let Err(error) = result {
+                log_notification_error(&log_app, &error);
             }
-        }
-        let _ = recording_id;
-    });
+        },
+    );
 }
 
-pub(super) fn notification_for_app(app: &AppHandle) -> Notification {
-    #[cfg(target_os = "windows")]
-    {
-        let mut notification = Notification::new();
-        notification.app_id(&app.config().identifier);
-        notification
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app;
-        Notification::new()
-    }
-}
-
-pub(super) fn configure_notification_identity(app: &AppHandle) {
+pub(super) fn show_notification(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    action: &str,
+    open: impl FnOnce() + Send + 'static,
+    completed: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
     #[cfg(target_os = "macos")]
     {
-        let _ = notify_rust::set_application(&app.config().identifier);
-        if !enable_macos_foreground_notifications() {
-            log_notification_error(app, "unable to enable foreground notification presentation");
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
-}
-
-#[cfg(target_os = "macos")]
-fn enable_macos_foreground_notifications() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let selector = sel!(userNotificationCenter:shouldPresentNotification:);
-        let Some(class) = AnyClass::get(c"NotificationCenterDelegate") else {
-            return false;
+        let completed = std::sync::Arc::new(std::sync::Mutex::new(Some(completed)));
+        let callback = completed.clone();
+        let notification = crate::macos_notification::Notification {
+            title,
+            body,
+            group: "",
+            action,
         };
-        if class.instance_method(selector).is_some() {
-            return true;
+        if let Err(error) = crate::macos_notification::submit(
+            app,
+            notification,
+            Some(Box::new(open)),
+            move |result| {
+                if let Some(completed) = callback.lock().unwrap().take() {
+                    completed(result);
+                }
+            },
+        ) {
+            if let Some(completed) = completed.lock().unwrap().take() {
+                completed(Err(error));
+            }
         }
-
-        let implementation = present_notification_while_foreground
-            as extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, &AnyObject) -> Bool;
-        // SAFETY: Objective-C IMP is an erased function pointer. The concrete
-        // signature is validated against the selector and encoding below.
-        let implementation: Imp = unsafe { std::mem::transmute(implementation) };
-        // SAFETY: `NotificationCenterDelegate` is the notify-rust macOS delegate.
-        // The selector accepts the center and notification objects and returns
-        // Objective-C BOOL, matching the `c@:@@` runtime encoding below.
-        unsafe {
-            ffi::class_addMethod(
-                class as *const AnyClass as *mut AnyClass,
-                selector,
-                implementation,
-                c"c@:@@".as_ptr(),
-            )
-            .as_bool()
-        }
-    })
-}
-
-#[cfg(target_os = "macos")]
-extern "C-unwind" fn present_notification_while_foreground(
-    _delegate: &AnyObject,
-    _selector: Sel,
-    _center: &AnyObject,
-    _notification: &AnyObject,
-) -> Bool {
-    Bool::YES
-}
-
-fn handle_notification_action(app: &AppHandle, action: &str) {
-    if !should_open_notification(action) {
-        return;
     }
-    if let Err(error) = open_meeting_path(app, MEETING_SETTINGS_PATH) {
-        log_notification_error(app, &error);
+    #[cfg(target_os = "windows")]
+    {
+        let completed = std::sync::Arc::new(std::sync::Mutex::new(Some(completed)));
+        let callback = completed.clone();
+        let notification = crate::windows_notification::Notification {
+            title,
+            body,
+            group: "",
+            action,
+        };
+        if let Err(error) = crate::windows_notification::submit(
+            app,
+            notification,
+            Some(Box::new(open)),
+            move |result| {
+                if let Some(completed) = callback.lock().unwrap().take() {
+                    completed(result);
+                }
+            },
+        ) {
+            if let Some(completed) = completed.lock().unwrap().take() {
+                completed(Err(error));
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let mut notification = Notification::new();
+        let _ = app;
+        match notification
+            .summary(title)
+            .body(body)
+            .action("open", action)
+            .show()
+        {
+            Ok(handle) => {
+                completed(Ok(()));
+                handle.wait_for_action(move |action| {
+                    if should_open_notification(action) {
+                        open();
+                    }
+                });
+            }
+            Err(error) => completed(Err(error.to_string())),
+        }
     }
 }
 
@@ -244,6 +216,7 @@ fn log_notification_error(app: &AppHandle, error: &str) {
     );
 }
 
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn should_open_notification(action: &str) -> bool {
     action != "__closed"
 }
@@ -329,15 +302,5 @@ mod tests {
             url.as_str(),
             "http://localhost:3000/sessions/343806935252082688"
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_notification_delegate_presents_while_foreground() {
-        assert!(enable_macos_foreground_notifications());
-        let class = AnyClass::get(c"NotificationCenterDelegate").expect("notify-rust delegate");
-        assert!(class
-            .instance_method(sel!(userNotificationCenter:shouldPresentNotification:))
-            .is_some());
     }
 }

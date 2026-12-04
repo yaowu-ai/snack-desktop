@@ -159,6 +159,7 @@ fn about_metadata(app: &AppHandle) -> tauri::menu::AboutMetadata<'static> {
 fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
 
+    #[cfg(target_os = "macos")]
     let package_name = app.package_info().name.clone();
 
     let window_menu = Submenu::with_id_and_items(
