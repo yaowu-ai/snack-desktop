@@ -2,6 +2,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_util::StreamExt;
 use reqwest::header::{COOKIE, LOCATION};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +21,7 @@ pub(crate) const MEDIA_PREVIEW_WINDOW_LABEL: &str = "media_preview";
 const MAX_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 2048 * 1024 * 1024;
 const MAX_DATA_URL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -498,56 +500,200 @@ pub(crate) fn handle_protocol_request(
         let Some(item) = item else {
             return text_response(404, "not found");
         };
-        let Ok(bytes) = std::fs::read(&item.path) else {
-            return text_response(404, "not found");
+        let range_header = match request.headers().get("range") {
+            Some(value) => match value.to_str() {
+                Ok(raw) => Some(Ok(raw)),
+                Err(_) => Some(Err(())),
+            },
+            None => None,
         };
-        let total = bytes.len();
-        if let Some(range_header) = request
-            .headers()
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_byte_range(v, total))
-        {
-            let (start, end) = range_header;
-            let slice = bytes[start..=end].to_vec();
-            return tauri::http::Response::builder()
-                .status(206)
-                .header("Content-Type", item.mime)
-                .header("Accept-Ranges", "bytes")
-                .header("Content-Range", format!("bytes {start}-{end}/{total}"))
-                .header("Content-Length", slice.len().to_string())
-                .header("Cache-Control", "no-store")
-                .body(slice)
-                .unwrap_or_else(|_| text_response(500, "error"));
-        }
-        return tauri::http::Response::builder()
-            .status(200)
-            .header("Content-Type", item.mime)
-            .header("Accept-Ranges", "bytes")
-            .header("Content-Length", total.to_string())
-            .header("Cache-Control", "no-store")
-            .body(bytes)
-            .unwrap_or_else(|_| text_response(500, "error"));
+        return serve_media_file(
+            &item.path,
+            &item.mime,
+            item.is_video,
+            request.method(),
+            range_header,
+        );
     }
     text_response(404, "not found")
 }
 
-fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedRange {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+}
+
+fn serve_media_file(
+    path: &Path,
+    mime: &str,
+    is_video: bool,
+    method: &tauri::http::Method,
+    range_header: Option<Result<&str, ()>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return text_response(404, "not found"),
+    };
+    let Ok(metadata) = file.metadata() else {
+        return text_response(404, "not found");
+    };
+    let total = metadata.len();
+
+    if method == tauri::http::Method::HEAD {
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", total.to_string())
+            .header("Cache-Control", "no-store")
+            .body(Vec::new())
+            .unwrap_or_else(|_| text_response(500, "error"));
+    }
+
+    if let Some(raw_range) = range_header {
+        let Ok(raw_range) = raw_range else {
+            return range_not_satisfiable(total);
+        };
+        let ParsedRange::Satisfiable(start, end) =
+            parse_byte_range(raw_range, total, MAX_MEDIA_CHUNK_BYTES)
+        else {
+            return range_not_satisfiable(total);
+        };
+        return partial_media_response(&mut file, mime, total, start, end);
+    }
+
     if total == 0 {
-        return None;
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", "0")
+            .header("Cache-Control", "no-store")
+            .body(Vec::new())
+            .unwrap_or_else(|_| text_response(500, "error"));
     }
-    let spec = header.strip_prefix("bytes=")?;
-    let (start_str, end_str) = spec.split_once('-')?;
-    let start = start_str.trim().parse::<usize>().ok()?;
+
+    // Never buffer large videos (or unexpectedly oversized files) into memory at once.
+    let full_response_limit = if is_video {
+        MAX_MEDIA_CHUNK_BYTES
+    } else {
+        MAX_IMAGE_BYTES
+    };
+    if total > full_response_limit {
+        let end = (total - 1).min(MAX_MEDIA_CHUNK_BYTES - 1);
+        return partial_media_response(&mut file, mime, total, 0, end);
+    }
+
+    let Ok(len) = usize::try_from(total) else {
+        let end = (total - 1).min(MAX_MEDIA_CHUNK_BYTES - 1);
+        return partial_media_response(&mut file, mime, total, 0, end);
+    };
+    let Ok(bytes) = read_file_range(&mut file, 0, len) else {
+        return text_response(500, "error");
+    };
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", bytes.len().to_string())
+        .header("Cache-Control", "no-store")
+        .body(bytes)
+        .unwrap_or_else(|_| text_response(500, "error"))
+}
+
+fn partial_media_response(
+    file: &mut std::fs::File,
+    mime: &str,
+    total: u64,
+    start: u64,
+    end: u64,
+) -> tauri::http::Response<Vec<u8>> {
+    let Ok(requested_len) = usize::try_from(end - start + 1) else {
+        return text_response(500, "error");
+    };
+    let Ok(slice) = read_file_range(file, start, requested_len) else {
+        return text_response(500, "error");
+    };
+    if slice.is_empty() {
+        return range_not_satisfiable(total);
+    }
+    let actual_end = start + slice.len() as u64 - 1;
+    tauri::http::Response::builder()
+        .status(206)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Range", format!("bytes {start}-{actual_end}/{total}"))
+        .header("Content-Length", slice.len().to_string())
+        .header("Cache-Control", "no-store")
+        .body(slice)
+        .unwrap_or_else(|_| text_response(500, "error"))
+}
+
+fn read_file_range(file: &mut std::fs::File, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(len);
+    file.take(len as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn range_not_satisfiable(total: u64) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(416)
+        .header("Content-Range", format!("bytes */{total}"))
+        .header("Accept-Ranges", "bytes")
+        .header("Cache-Control", "no-store")
+        .body(Vec::new())
+        .unwrap_or_else(|_| text_response(500, "error"))
+}
+
+fn parse_byte_range(header: &str, total: u64, max_chunk_bytes: u64) -> ParsedRange {
+    if total == 0 || max_chunk_bytes == 0 {
+        return ParsedRange::Unsatisfiable;
+    }
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let Some(first_range) = spec.split(',').next() else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return ParsedRange::Unsatisfiable;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ParsedRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ParsedRange::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix);
+        let end = (total - 1).min(start.saturating_add(max_chunk_bytes - 1));
+        return ParsedRange::Satisfiable(start, end);
+    }
+
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ParsedRange::Unsatisfiable;
+    };
     if start >= total {
-        return None;
+        return ParsedRange::Unsatisfiable;
     }
-    let end = if end_str.trim().is_empty() {
+    let requested_end = if end_str.is_empty() {
         total - 1
     } else {
-        end_str.trim().parse::<usize>().ok()?.min(total - 1)
+        let Ok(parsed_end) = end_str.parse::<u64>() else {
+            return ParsedRange::Unsatisfiable;
+        };
+        if parsed_end < start {
+            return ParsedRange::Unsatisfiable;
+        }
+        parsed_end.min(total - 1)
     };
-    (start <= end).then_some((start, end))
+    let end = requested_end.min(start.saturating_add(max_chunk_bytes - 1));
+    ParsedRange::Satisfiable(start, end)
 }
 
 fn text_response(status: u16, body: &str) -> tauri::http::Response<Vec<u8>> {
@@ -892,8 +1038,135 @@ mod tests {
 
     #[test]
     fn parses_http_byte_ranges_for_video_seeking() {
-        assert_eq!(parse_byte_range("bytes=0-99", 500), Some((0, 99)));
-        assert_eq!(parse_byte_range("bytes=100-", 500), Some((100, 499)));
-        assert_eq!(parse_byte_range("bytes=600-700", 500), None);
+        assert_eq!(
+            parse_byte_range("bytes=0-99", 500, 1024),
+            ParsedRange::Satisfiable(0, 99)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-", 500, 1024),
+            ParsedRange::Satisfiable(100, 499)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-", 10_000, 1024),
+            ParsedRange::Satisfiable(0, 1023)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-5000", 10_000, 1024),
+            ParsedRange::Satisfiable(0, 1023)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-64", 500, 1024),
+            ParsedRange::Satisfiable(436, 499)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=600-700", 500, 1024),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=200-100", 500, 1024),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-0", 500, 1024),
+            ParsedRange::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn serves_media_ranges_without_reading_entire_file() {
+        use std::io::Write;
+
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        temp.write_all(&data).unwrap();
+        temp.flush().unwrap();
+
+        let head = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::HEAD,
+            None,
+        );
+        assert_eq!(head.status(), 200);
+        assert_eq!(head.headers().get("content-length").unwrap(), "1024");
+        assert!(head.body().is_empty());
+
+        let partial = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            Some(Ok("bytes=10-29")),
+        );
+        assert_eq!(partial.status(), 206);
+        assert_eq!(
+            partial.headers().get("content-range").unwrap(),
+            "bytes 10-29/1024"
+        );
+        assert_eq!(partial.headers().get("content-length").unwrap(), "20");
+        assert_eq!(partial.body().as_slice(), &data[10..=29]);
+
+        let suffix = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            Some(Ok("bytes=-16")),
+        );
+        assert_eq!(suffix.status(), 206);
+        assert_eq!(
+            suffix.headers().get("content-range").unwrap(),
+            "bytes 1008-1023/1024"
+        );
+        assert_eq!(suffix.body().as_slice(), &data[1008..1024]);
+
+        let invalid = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            Some(Ok("bytes=2000-3000")),
+        );
+        assert_eq!(invalid.status(), 416);
+        assert_eq!(invalid.headers().get("content-range").unwrap(), "bytes */1024");
+        assert!(invalid.body().is_empty());
+    }
+
+    #[test]
+    fn caps_large_video_responses_to_max_chunk_size() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let total = MAX_MEDIA_CHUNK_BYTES + 1024;
+        temp.as_file().set_len(total).unwrap();
+
+        // Open-ended Range request on a large video must be capped to MAX_MEDIA_CHUNK_BYTES.
+        let open_range = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            Some(Ok("bytes=0-")),
+        );
+        assert_eq!(open_range.status(), 206);
+        assert_eq!(open_range.body().len() as u64, MAX_MEDIA_CHUNK_BYTES);
+        assert_eq!(
+            open_range.headers().get("content-range").unwrap(),
+            format!("bytes 0-{}/{total}", MAX_MEDIA_CHUNK_BYTES - 1).as_str()
+        );
+
+        // Even without a Range header, a large video must respond with a bounded 206 chunk.
+        let no_range = serve_media_file(
+            temp.path(),
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            None,
+        );
+        assert_eq!(no_range.status(), 206);
+        assert_eq!(no_range.body().len() as u64, MAX_MEDIA_CHUNK_BYTES);
+        assert_eq!(
+            no_range.headers().get("content-range").unwrap(),
+            format!("bytes 0-{}/{total}", MAX_MEDIA_CHUNK_BYTES - 1).as_str()
+        );
     }
 }

@@ -49,9 +49,18 @@ pub fn run() {
         .register_uri_scheme_protocol(meeting::overlay::OVERLAY_SCHEME, |ctx, request| {
             meeting::overlay::handle_overlay_request(ctx.app_handle(), ctx.webview_label(), request)
         })
-        .register_uri_scheme_protocol(media_preview::MEDIA_PREVIEW_SCHEME, |ctx, request| {
-            media_preview::handle_protocol_request(ctx.app_handle(), ctx.webview_label(), request)
-        })
+        .register_asynchronous_uri_scheme_protocol(
+            media_preview::MEDIA_PREVIEW_SCHEME,
+            |ctx, request, responder| {
+                let app = ctx.app_handle().clone();
+                let webview_label = ctx.webview_label().to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response =
+                        media_preview::handle_protocol_request(&app, &webview_label, request);
+                    responder.respond(response);
+                });
+            },
+        )
         .plugin(notification_plugin)
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
