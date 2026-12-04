@@ -78,7 +78,7 @@ pub(crate) fn submit(
         notification.group,
         notification.action,
     ]
-    .map(|value| CString::new(value.replace('\0', "�")).expect("NUL removed"));
+    .map(|value| CString::new(value.replace('\0', "")).expect("NUL removed"));
     static START_TOKEN: OnceLock<u64> = OnceLock::new();
     let start_token = START_TOKEN.get_or_init(|| {
         std::time::SystemTime::now()
@@ -129,11 +129,11 @@ pub(crate) fn submit(
 struct WebNotification {
     title: String,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
-    group: String,
+    group: Option<String>,
     #[serde(default)]
-    extra: WebNotificationExtra,
+    extra: Option<WebNotificationExtra>,
 }
 
 #[derive(Default, Deserialize)]
@@ -145,12 +145,22 @@ struct WebNotificationExtra {
 async fn notify(app: AppHandle, webview: Webview, options: WebNotification) -> Result<(), String> {
     let source = webview.url().map_err(|error| error.to_string())?;
     if webview.label() != "main" || !crate::web::is_allowed_web_origin(&source) {
+        crate::logging::write_app_log(
+            &app,
+            "warn",
+            "desktop-notification",
+            "macos.notify_rejected",
+            Some(&serde_json::json!({
+                "label": webview.label(),
+                "origin": source.origin().ascii_serialization(),
+            })),
+        );
         return Err("notification source is not allowed".into());
     }
     let target = options
         .extra
-        .url
-        .as_deref()
+        .as_ref()
+        .and_then(|extra| extra.url.as_deref())
         .and_then(|url| source.join(url).ok())
         .filter(|url| url.origin() == source.origin() && crate::web::is_allowed_web_origin(url));
     let open = target.map(|url| {
@@ -162,8 +172,8 @@ async fn notify(app: AppHandle, webview: Webview, options: WebNotification) -> R
         &app,
         Notification {
             title: &options.title,
-            body: &options.body,
-            group: &options.group,
+            body: options.body.as_deref().unwrap_or(""),
+            group: options.group.as_deref().unwrap_or(""),
             action: "",
         },
         open,
@@ -241,4 +251,24 @@ pub(crate) fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             Ok(())
         })
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_notification_accepts_missing_and_null_optional_fields() {
+        let parsed: WebNotification = serde_json::from_value(serde_json::json!({
+            "title": "Snack",
+            "body": null,
+            "group": null,
+            "extra": null
+        }))
+        .expect("nullable optional fields should deserialize");
+        assert_eq!(parsed.title, "Snack");
+        assert_eq!(parsed.body, None);
+        assert_eq!(parsed.group, None);
+        assert!(parsed.extra.is_none());
+    }
 }

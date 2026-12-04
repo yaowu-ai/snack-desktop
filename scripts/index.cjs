@@ -154,6 +154,17 @@ if (operation.localSigning && !args.includes("--debug") && !args.includes("-d"))
   process.exit(1);
 }
 
+const hasBundlesFlag = args.some(
+  (arg) => arg === "--bundles" || arg === "-b" || arg.startsWith("--bundles=")
+);
+if (operation.localSigning && !hasBundlesFlag) {
+  if (process.platform === "darwin") {
+    args.push("--bundles", "app");
+  } else if (process.platform === "win32") {
+    args.push("--bundles", "nsis");
+  }
+}
+
 if (!(targetEnv in updaterEndpointMap)) {
   console.error(`Unknown ${operation.command} environment: ${targetEnv}`);
   console.error(`Supported environments: ${Object.keys(updaterEndpointMap).join(", ")}`);

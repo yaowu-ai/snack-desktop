@@ -11,9 +11,9 @@ extern void snack_notification_open(uint64_t token, bool dismissed);
        willPresentNotification:(UNNotification *)notification
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completion {
     if (@available(macOS 11.0, *)) {
-        completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+        completion(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
     } else {
-        completion(UNNotificationPresentationOptionAlert);
+        completion(UNNotificationPresentationOptionAlert | UNNotificationPresentationOptionSound);
     }
 }
 
@@ -71,6 +71,7 @@ void snack_notification_submit(const char *title, const char *body, const char *
     content.title = [NSString stringWithUTF8String:title];
     content.body = [NSString stringWithUTF8String:body];
     content.threadIdentifier = [NSString stringWithUTF8String:group];
+    content.sound = UNNotificationSound.defaultSound;
     content.userInfo = @{@"snackToken": @(token)};
     if (*action) {
         NSString *label = [NSString stringWithUTF8String:action];

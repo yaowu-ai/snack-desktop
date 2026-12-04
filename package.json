@@ -6,7 +6,7 @@
     "i18n:check": "node src-tauri/resources/i18n/verify-resources.cjs",
     "dev": "node scripts/index.cjs dev",
     "build": "node scripts/index.cjs build",
-    "build:local": "node scripts/index.cjs build-local --debug --bundles nsis"
+    "build:local": "node scripts/index.cjs build-local --debug"
   },
   "devDependencies": {
     "@playwright/test": "1.57.0",
