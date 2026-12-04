@@ -35,9 +35,14 @@ pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
         // desktop shell is unavailable.
         Err(_) => return Ok(registry_permission(identifier)),
     };
-    let setting = notifier.Setting().map_err(|error| error.to_string())?;
+    let setting = match notifier.Setting() {
+        Ok(setting) => setting,
+        // `Setting()` returns E_NOT_FOUND (0x80070490) before Windows creates a
+        // notification settings entry for this AUMID; fall back to the registry check.
+        Err(_) => return Ok(registry_permission(identifier)),
+    };
     Ok(match permission_from_setting(setting.0) {
-        "unsupported" => "default",
+        "unsupported" => registry_permission(identifier),
         permission => permission,
     })
 }
@@ -47,12 +52,12 @@ fn registry_permission(identifier: &str) -> &'static str {
     use winreg::RegKey;
     let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{identifier}");
     let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(path) else {
-        return "default";
+        // Windows enables toast notifications by default unless explicitly disabled.
+        return "granted";
     };
     match key.get_value::<u32, _>("Enabled") {
         Ok(0) => "denied",
-        Ok(_) => "granted",
-        Err(_) => "default",
+        _ => "granted",
     }
 }
 
