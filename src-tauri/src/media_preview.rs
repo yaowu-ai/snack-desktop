@@ -497,25 +497,53 @@ pub(crate) fn handle_protocol_request(
         let item = app
             .try_state::<MediaPreviewState>()
             .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
-        let Some(item) = item else {
-            return text_response(404, "not found");
-        };
-        let range_header = match request.headers().get("range") {
-            Some(value) => match value.to_str() {
-                Ok(raw) => Some(Ok(raw)),
-                Err(_) => Some(Err(())),
-            },
-            None => None,
-        };
-        return serve_media_file(
-            &item.path,
-            &item.mime,
-            item.is_video,
-            request.method(),
-            range_header,
-        );
+        return serve_media_request(item.as_ref(), &request);
     }
     text_response(404, "not found")
+}
+
+fn parse_media_version(query: Option<&str>) -> Option<u64> {
+    let mut version = None;
+    for pair in query?.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            if key == "v" {
+                if version.is_some() {
+                    return None;
+                }
+                version = Some(value.parse::<u64>().ok()?);
+            }
+        }
+    }
+    version
+}
+
+fn serve_media_request(
+    active: Option<&ActiveMediaItem>,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let Some(item) = active else {
+        return text_response(404, "not found");
+    };
+    let Some(requested_version) = parse_media_version(request.uri().query()) else {
+        return text_response(404, "not found");
+    };
+    if requested_version != item.version {
+        return text_response(404, "not found");
+    }
+    let range_header = match request.headers().get("range") {
+        Some(value) => match value.to_str() {
+            Ok(raw) => Some(Ok(raw)),
+            Err(_) => Some(Err(())),
+        },
+        None => None,
+    };
+    serve_media_file(
+        &item.path,
+        &item.mime,
+        item.is_video,
+        request.method(),
+        range_header,
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1175,5 +1203,78 @@ mod tests {
             no_range.headers().get("content-range").unwrap(),
             format!("bytes 0-{}/{total}", MAX_MEDIA_CHUNK_BYTES - 1).as_str()
         );
+    }
+
+    #[test]
+    fn parses_media_version_from_query() {
+        assert_eq!(parse_media_version(Some("v=1")), Some(1));
+        assert_eq!(parse_media_version(Some("foo=bar&v=42&baz=1")), Some(42));
+        assert_eq!(parse_media_version(None), None);
+        assert_eq!(parse_media_version(Some("")), None);
+        assert_eq!(parse_media_version(Some("v=")), None);
+        assert_eq!(parse_media_version(Some("v=abc")), None);
+        assert_eq!(parse_media_version(Some("v=1&v=2")), None);
+    }
+
+    #[test]
+    fn isolates_media_requests_across_version_switches() {
+        use std::io::Write;
+
+        let mut first = tempfile::NamedTempFile::new().unwrap();
+        first.write_all(b"FIRST-VIDEO-BYTES").unwrap();
+        first.flush().unwrap();
+
+        let mut second = tempfile::NamedTempFile::new().unwrap();
+        second.write_all(b"SECOND-VIDEO-BYTES").unwrap();
+        second.flush().unwrap();
+
+        let first_item = ActiveMediaItem {
+            path: first.path().to_path_buf(),
+            filename: "first.mp4".into(),
+            mime: "video/mp4".into(),
+            is_video: true,
+            version: 1,
+            opened_externally: false,
+            source_label: "main".into(),
+        };
+        let second_item = ActiveMediaItem {
+            path: second.path().to_path_buf(),
+            filename: "second.mp4".into(),
+            mime: "video/mp4".into(),
+            is_video: true,
+            version: 2,
+            opened_externally: false,
+            source_label: "main".into(),
+        };
+
+        let make_range_request = |uri: &str| {
+            tauri::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("range", "bytes=0-4")
+                .body(Vec::new())
+                .unwrap()
+        };
+
+        // Active v1 serves v1 range request normally.
+        let v1_ok = serve_media_request(Some(&first_item), &make_range_request("/media?v=1"));
+        assert_eq!(v1_ok.status(), 206);
+        assert_eq!(v1_ok.body().as_slice(), b"FIRST");
+
+        // After switching to v2, an in-flight v1 range request must be rejected.
+        let stale_v1 = serve_media_request(Some(&second_item), &make_range_request("/media?v=1"));
+        assert_eq!(stale_v1.status(), 404);
+
+        // Missing or malformed version query must also be rejected.
+        let missing_version = serve_media_request(Some(&second_item), &make_range_request("/media"));
+        assert_eq!(missing_version.status(), 404);
+        let invalid_version =
+            serve_media_request(Some(&second_item), &make_range_request("/media?v=abc"));
+        assert_eq!(invalid_version.status(), 404);
+
+        // Active v2 serves v2 range request normally.
+        let v2_ok = serve_media_request(Some(&second_item), &make_range_request("/media?v=2"));
+        assert_eq!(v2_ok.status(), 206);
+        assert_eq!(v2_ok.body().as_slice(), b"SECON");
     }
 }

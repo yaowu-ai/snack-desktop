@@ -151,9 +151,20 @@ static const CGFloat kZoomStep = 1.25;
 @property(nonatomic, assign) BOOL isVideo;
 @property(nonatomic, assign) BOOL openedExternally;
 @property(nonatomic, strong) NSTimer *saveBoundsTimer;
+@property(nonatomic, strong) NSCountedSet<NSURL *> *retainedFolders;
+@property(nonatomic, strong) NSMutableSet<NSURL *> *pendingCleanupFolders;
 @end
 
 @implementation SnackMediaPreviewController
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _retainedFolders = [NSCountedSet set];
+    _pendingCleanupFolders = [NSMutableSet set];
+  }
+  return self;
+}
 
 - (void)ensureWindow {
   if (self.window) return;
@@ -417,18 +428,91 @@ static const CGFloat kZoomStep = 1.25;
   [self fitImageToViewport];
 }
 
+- (NSURL *)mediaFolderForFileURL:(NSURL *)fileURL {
+  if (!fileURL) return nil;
+  return [[fileURL URLByDeletingLastPathComponent] URLByStandardizingPath];
+}
+
+- (void)releaseRetainedFolder:(NSURL *)folder {
+  if (!folder) return;
+  [self.retainedFolders removeObject:folder];
+  if ([self.retainedFolders countForObject:folder] == 0 &&
+      [self.pendingCleanupFolders containsObject:folder]) {
+    [self.pendingCleanupFolders removeObject:folder];
+    [[NSFileManager defaultManager] removeItemAtURL:folder error:nil];
+  }
+}
+
+- (BOOL)saveFileAtomicallyFromURL:(NSURL *)sourceURL
+                            toURL:(NSURL *)destURL
+                            error:(NSError **)errorOut {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSURL *tempDir = [fm URLForDirectory:NSItemReplacementDirectory
+                              inDomain:NSUserDomainMask
+                     appropriateForURL:destURL
+                                create:YES
+                                 error:errorOut];
+  if (!tempDir) {
+    return NO;
+  }
+  NSString *tempName = destURL.lastPathComponent.length > 0 ? destURL.lastPathComponent : @"media";
+  NSURL *tempFileURL = [tempDir URLByAppendingPathComponent:tempName];
+  BOOL copied = [fm copyItemAtURL:sourceURL toURL:tempFileURL error:errorOut];
+  if (!copied) {
+    [fm removeItemAtURL:tempDir error:nil];
+    return NO;
+  }
+  BOOL replaced = [fm replaceItemAtURL:destURL
+                         withItemAtURL:tempFileURL
+                        backupItemName:nil
+                               options:0
+                      resultingItemURL:nil
+                                 error:errorOut];
+  [fm removeItemAtURL:tempDir error:nil];
+  return replaced;
+}
+
+- (void)presentSaveError:(NSError *)error {
+  NSError *displayError =
+      error ?: [NSError errorWithDomain:NSCocoaErrorDomain
+                                   code:NSFileWriteUnknownError
+                               userInfo:nil];
+  __weak typeof(self) weakSelf = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    __strong typeof(weakSelf) strongSelf = weakSelf;
+    NSAlert *alert = [NSAlert alertWithError:displayError];
+    if (strongSelf.window && strongSelf.window.isVisible) {
+      [alert beginSheetModalForWindow:strongSelf.window completionHandler:nil];
+    } else {
+      [alert runModal];
+    }
+  });
+}
+
 - (void)handleSave {
   if (!self.currentFileURL) return;
   NSURL *sourceURL = self.currentFileURL;
+  NSURL *sourceFolder = [self mediaFolderForFileURL:sourceURL];
+  if (sourceFolder) {
+    [self.retainedFolders addObject:sourceFolder];
+  }
   NSSavePanel *panel = [NSSavePanel savePanel];
   panel.nameFieldStringValue = self.suggestedFilename ?: sourceURL.lastPathComponent;
   panel.canCreateDirectories = YES;
+  __weak typeof(self) weakSelf = self;
   [panel beginSheetModalForWindow:self.window
                 completionHandler:^(NSModalResponse result) {
-                  if (result != NSModalResponseOK || !panel.URL) return;
-                  NSFileManager *fm = [NSFileManager defaultManager];
-                  [fm removeItemAtURL:panel.URL error:nil];
-                  [fm copyItemAtURL:sourceURL toURL:panel.URL error:nil];
+                  __strong typeof(weakSelf) strongSelf = weakSelf;
+                  if (!strongSelf) return;
+                  if (result == NSModalResponseOK && panel.URL) {
+                    NSError *error = nil;
+                    if (![strongSelf saveFileAtomicallyFromURL:sourceURL
+                                                         toURL:panel.URL
+                                                         error:&error]) {
+                      [strongSelf presentSaveError:error];
+                    }
+                  }
+                  [strongSelf releaseRetainedFolder:sourceFolder];
                 }];
 }
 
@@ -586,8 +670,14 @@ static const CGFloat kZoomStep = 1.25;
   }
   self.imageView.image = nil;
   if (self.currentFileURL && !self.openedExternally) {
-    NSURL *folder = [self.currentFileURL URLByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] removeItemAtURL:folder error:nil];
+    NSURL *folder = [self mediaFolderForFileURL:self.currentFileURL];
+    if (folder) {
+      if ([self.retainedFolders countForObject:folder] > 0) {
+        [self.pendingCleanupFolders addObject:folder];
+      } else {
+        [[NSFileManager defaultManager] removeItemAtURL:folder error:nil];
+      }
+    }
   }
   self.currentFileURL = nil;
   self.suggestedFilename = nil;
