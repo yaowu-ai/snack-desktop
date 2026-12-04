@@ -19,6 +19,13 @@ pub(crate) async fn current(app: &tauri::AppHandle) -> Result<&'static str, Stri
         .map_err(|_| crate::i18n::t(app, "desktop.permissionCancelled"))
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn register_windows_identity(app: &tauri::AppHandle) {
+    let identifier = app.config().identifier.clone();
+    let display_name = app.package_info().name.clone();
+    let _ = windows_permission::register_app_identity(&identifier, &display_name);
+}
+
 #[cfg(target_os = "macos")]
 fn read_macos_settings(sender: tokio::sync::oneshot::Sender<&'static str>) {
     use block2::RcBlock;

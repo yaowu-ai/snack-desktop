@@ -1,6 +1,6 @@
 [package]
 name = "snack-desktop"
-version = "1.3.0"
+version = "1.5.10"
 description = "Snack desktop client"
 authors = ["Snack"]
 edition = "2021"
@@ -61,3 +61,4 @@ screencapturekit = { version = "=1.5.4", features = ["macos_13_0"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.60", default-features = false, features = ["UI_Notifications", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_Threading", "Win32_System_WinRT", "Win32_Foundation", "Win32_Security", "Win32_System_Variant"] }
 windows-sys = { version = "0.61.2", features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+winreg = "0.55"

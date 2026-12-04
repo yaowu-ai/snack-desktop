@@ -28,10 +28,48 @@ pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
     let _runtime = RuntimeInitialization(should_uninitialize);
 
     // Desktop apps must use the same AppUserModelID as their notification sender.
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier))
-        .map_err(|error| error.to_string())?;
+    let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier)) {
+        Ok(notifier) => notifier,
+        // An unpackaged first launch can have no registered AUMID yet. Treat
+        // that state as promptable so the account page does not claim that the
+        // desktop shell is unavailable.
+        Err(_) => return Ok(registry_permission(identifier)),
+    };
     let setting = notifier.Setting().map_err(|error| error.to_string())?;
-    Ok(permission_from_setting(setting.0))
+    Ok(match permission_from_setting(setting.0) {
+        "unsupported" => "default",
+        permission => permission,
+    })
+}
+
+fn registry_permission(identifier: &str) -> &'static str {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let path = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{identifier}");
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(path) else {
+        return "default";
+    };
+    match key.get_value::<u32, _>("Enabled") {
+        Ok(0) => "denied",
+        Ok(_) => "granted",
+        Err(_) => "default",
+    }
+}
+
+/// Publish the desktop app identity so Windows can associate toast settings
+/// with the installed application before the first notification is displayed.
+pub(super) fn register_app_identity(identifier: &str, display_name: &str) -> Result<(), String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let classes = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags("Software\\Classes", winreg::enums::KEY_WRITE)
+        .map_err(|error| error.to_string())?;
+    let (key, _) = classes
+        .create_subkey(format!("AppUserModelId\\{identifier}"))
+        .map_err(|error| error.to_string())?;
+    key.set_value("DisplayName", &display_name)
+        .map_err(|error| error.to_string())
 }
 
 fn permission_from_setting(setting: i32) -> &'static str {

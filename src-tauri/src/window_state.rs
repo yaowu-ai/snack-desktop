@@ -11,9 +11,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize,
+    AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize,
     WebviewWindow, WindowEvent,
 };
+#[cfg(target_os = "macos")]
+use tauri::LogicalPosition;
 
 use crate::logging;
 

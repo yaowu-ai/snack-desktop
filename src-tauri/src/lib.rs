@@ -139,6 +139,8 @@ pub fn run() {
             record_import::acknowledge_record_import_prefilled
         ])
         .setup(|app| {
+            #[cfg(target_os = "windows")]
+            notification_permission::register_windows_identity(app.handle());
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             bridge::initialize(app.handle());
             media_preview::initialize(app.handle());
@@ -252,6 +254,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Snack desktop client")
         .run(|app, event| {
+            #[cfg(not(target_os = "macos"))]
+            let _ = (&app, &event);
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 // A visible recording overlay must never prevent a Dock click from restoring
