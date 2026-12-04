@@ -20,10 +20,43 @@ pub(crate) async fn current(app: &tauri::AppHandle) -> Result<&'static str, Stri
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn register_windows_identity(app: &tauri::AppHandle) {
+const WINDOWS_NOTIFICATION_ICON: &[u8] = include_bytes!("../icons/128x128.png");
+
+#[cfg(target_os = "windows")]
+pub(crate) fn register_windows_identity(app: &tauri::AppHandle) -> Option<String> {
     let identifier = app.config().identifier.clone();
-    let display_name = app.package_info().name.clone();
-    let _ = windows_permission::register_app_identity(&identifier, &display_name);
+    let display_name = app
+        .config()
+        .product_name
+        .clone()
+        .unwrap_or_else(|| app.package_info().name.clone());
+    let icon_path = ensure_windows_notification_icon(app);
+    let _ = windows_permission::register_app_identity(
+        &identifier,
+        &display_name,
+        icon_path.as_deref(),
+    );
+    icon_path
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_notification_icon(app: &tauri::AppHandle) -> Option<String> {
+    use tauri::Manager;
+
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .ok()?;
+    std::fs::create_dir_all(&base_dir).ok()?;
+    let icon_path = base_dir.join("notification-icon.png");
+    let needs_write = std::fs::read(&icon_path)
+        .map(|existing| existing != WINDOWS_NOTIFICATION_ICON)
+        .unwrap_or(true);
+    if needs_write {
+        std::fs::write(&icon_path, WINDOWS_NOTIFICATION_ICON).ok()?;
+    }
+    Some(icon_path.to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "macos")]

@@ -361,6 +361,7 @@ pub(crate) fn check_capture_permissions() -> Result<(bool, bool), String> {
 
 /// Convert raw PCM bytes into f32 mono samples.
 /// `bytes_per_sample` is inferred by the caller (4 = f32, 2 = i16, 8 = f64).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn pcm_bytes_to_f32_mono(bytes: &[u8], bytes_per_sample: usize) -> Vec<f32> {
     match bytes_per_sample {
         4 => bytes

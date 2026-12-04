@@ -1,4 +1,4 @@
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use notify_rust::Notification;
 use tauri::{AppHandle, Manager, Url};
 
@@ -158,12 +158,34 @@ pub(super) fn show_notification(
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let completed = std::sync::Arc::new(std::sync::Mutex::new(Some(completed)));
+        let callback = completed.clone();
+        let notification = crate::windows_notification::Notification {
+            title,
+            body,
+            group: "",
+            action,
+        };
+        if let Err(error) = crate::windows_notification::submit(
+            app,
+            notification,
+            Some(Box::new(open)),
+            move |result| {
+                if let Some(completed) = callback.lock().unwrap().take() {
+                    completed(result);
+                }
+            },
+        ) {
+            if let Some(completed) = completed.lock().unwrap().take() {
+                completed(Err(error));
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let mut notification = Notification::new();
-        #[cfg(target_os = "windows")]
-        notification.app_id(&app.config().identifier);
-        #[cfg(not(target_os = "windows"))]
         let _ = app;
         match notification
             .summary(title)
@@ -194,7 +216,7 @@ fn log_notification_error(app: &AppHandle, error: &str) {
     );
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn should_open_notification(action: &str) -> bool {
     action != "__closed"
 }

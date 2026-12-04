@@ -13,6 +13,8 @@ mod meeting;
 mod navigation;
 #[cfg(target_os = "macos")]
 mod macos_notification;
+#[cfg(target_os = "windows")]
+mod windows_notification;
 mod notification_permission;
 mod platform;
 mod record_import;
@@ -36,7 +38,9 @@ use web::desktop_user_agent;
 pub fn run() {
     #[cfg(target_os = "macos")]
     let notification_plugin = macos_notification::plugin();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let notification_plugin = windows_notification::plugin();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let notification_plugin = tauri_plugin_notification::init();
 
     tauri::Builder::default()
@@ -139,8 +143,6 @@ pub fn run() {
             record_import::acknowledge_record_import_prefilled
         ])
         .setup(|app| {
-            #[cfg(target_os = "windows")]
-            notification_permission::register_windows_identity(app.handle());
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             bridge::initialize(app.handle());
             media_preview::initialize(app.handle());

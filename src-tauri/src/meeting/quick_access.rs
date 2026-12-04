@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use tauri_plugin_notification::NotificationExt;
 
 use super::state::MeetingStore;
@@ -142,7 +142,17 @@ fn notify_quick_recording_error(app: &AppHandle, message: &str) {
         };
         let _ = crate::macos_notification::submit(app, notification, None, |_| {});
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let notification = crate::windows_notification::Notification {
+            title: "Snack 会议录音未开始",
+            body: message,
+            group: "",
+            action: "",
+        };
+        let _ = crate::windows_notification::submit(app, notification, None, |_| {});
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = app
         .notification()
         .builder()

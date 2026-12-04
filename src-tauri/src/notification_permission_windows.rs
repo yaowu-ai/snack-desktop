@@ -47,6 +47,7 @@ pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
     })
 }
 
+#[cfg(target_os = "windows")]
 fn registry_permission(identifier: &str) -> &'static str {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
@@ -62,8 +63,13 @@ fn registry_permission(identifier: &str) -> &'static str {
 }
 
 /// Publish the desktop app identity so Windows can associate toast settings
-/// with the installed application before the first notification is displayed.
-pub(super) fn register_app_identity(identifier: &str, display_name: &str) -> Result<(), String> {
+/// and the application icon before the first notification is displayed.
+#[cfg(target_os = "windows")]
+pub(super) fn register_app_identity(
+    identifier: &str,
+    display_name: &str,
+    icon_uri: Option<&str>,
+) -> Result<(), String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
@@ -74,7 +80,14 @@ pub(super) fn register_app_identity(identifier: &str, display_name: &str) -> Res
         .create_subkey(format!("AppUserModelId\\{identifier}"))
         .map_err(|error| error.to_string())?;
     key.set_value("DisplayName", &display_name)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if let Some(icon_uri) = icon_uri {
+        key.set_value("IconUri", &icon_uri)
+            .map_err(|error| error.to_string())?;
+        key.set_value("IconBackgroundColor", &"0")
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn permission_from_setting(setting: i32) -> &'static str {

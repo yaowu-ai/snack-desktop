@@ -8,6 +8,7 @@ use crate::i18n::{self, Locale};
 
 static REMINDER_APPLICATION: Mutex<String> = Mutex::new(String::new());
 
+#[cfg(target_os = "macos")]
 pub(crate) fn set_reminder_application(name: &str) {
     if let Ok(mut application) = REMINDER_APPLICATION.lock() {
         *application = name.to_owned();

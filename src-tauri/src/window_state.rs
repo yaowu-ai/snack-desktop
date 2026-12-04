@@ -21,6 +21,7 @@ use crate::logging;
 
 const STATE_FILE_NAME: &str = "window-state.json";
 const PREVIEW_STATE_FILE_NAME: &str = "image-preview-window-state.json";
+#[cfg(target_os = "macos")]
 const MEDIA_PREVIEW_STATE_FILE_NAME: &str = "media-preview-window-state.json";
 const PREVIEW_MIN_SIZE: (u32, u32) = (1, 1);
 const STATE_VERSION: u8 = 2;
@@ -173,6 +174,7 @@ pub(crate) fn restore_track_and_show(app: &AppHandle, window: &WebviewWindow) {
     });
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn media_preview_state_path(app: &AppHandle) -> PathBuf {
     state_path(app, MEDIA_PREVIEW_STATE_FILE_NAME)
 }
