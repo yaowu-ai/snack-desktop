@@ -8,8 +8,11 @@ mod download;
 mod file_preview;
 mod i18n;
 mod logging;
+mod media_preview;
 mod meeting;
 mod navigation;
+#[cfg(target_os = "macos")]
+mod macos_notification;
 mod notification_permission;
 mod platform;
 mod record_import;
@@ -31,13 +34,21 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use web::desktop_user_agent;
 
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    let notification_plugin = macos_notification::plugin();
+    #[cfg(not(target_os = "macos"))]
+    let notification_plugin = tauri_plugin_notification::init();
+
     tauri::Builder::default()
         // Must be registered first so Windows forwards a deep-link CLI launch to the active app.
         .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
         .register_uri_scheme_protocol(meeting::overlay::OVERLAY_SCHEME, |ctx, request| {
             meeting::overlay::handle_overlay_request(ctx.app_handle(), ctx.webview_label(), request)
         })
-        .plugin(tauri_plugin_notification::init())
+        .register_uri_scheme_protocol(media_preview::MEDIA_PREVIEW_SCHEME, |ctx, request| {
+            media_preview::handle_protocol_request(ctx.app_handle(), ctx.webview_label(), request)
+        })
+        .plugin(notification_plugin)
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -56,6 +67,10 @@ pub fn run() {
             bridge::bridge_update,
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
+            media_preview::media_preview_get_state,
+            media_preview::media_preview_download,
+            media_preview::media_preview_open_external,
+            media_preview::media_preview_close,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,
@@ -126,6 +141,7 @@ pub fn run() {
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             bridge::initialize(app.handle());
+            media_preview::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;
             logging::write_app_log(
@@ -183,6 +199,7 @@ pub fn run() {
                     if payload.event() == PageLoadEvent::Started {
                         download::clear_inline_downloads(window.label());
                         navigation::close_image_previews(&page_load_app_handle);
+                        media_preview::close_all(&page_load_app_handle);
                         meeting::reset_note_notification_handler();
                         meeting::shortcut_policy::clear_account_binding();
                     }

@@ -87,37 +87,37 @@ pub(crate) fn show(app: AppHandle, target: NoteNotificationTarget) -> Result<(),
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        super::notifications::configure_notification_identity(&app);
         let (title, body) = notification_text(&target);
-        let result = super::notifications::notification_for_app(&app)
-            .summary(&title)
-            .body(body)
-            .action("open-note", "查看笔记")
-            .show();
-        let Ok(handle) = result else {
-            if let Ok(mut shown) = SHOWN.lock() {
-                shown.remove(&key);
-            }
-            return;
-        };
-        handle.wait_for_action(move |action| {
-            if action == "__closed" {
-                return;
-            }
-            let Some(window) = app.get_webview_window("main") else {
-                return;
-            };
-            if !window
-                .url()
-                .is_ok_and(|url| url.origin().ascii_serialization() == target.origin)
-            {
-                return;
-            }
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-            let _ = app.emit_to("main", OPEN_EVENT, &target);
-        });
+        let click_app = app.clone();
+        super::notifications::show_notification(
+            &app,
+            &title,
+            body,
+            "查看笔记",
+            move || {
+                let app = click_app;
+                let Some(window) = app.get_webview_window("main") else {
+                    return;
+                };
+                if !window
+                    .url()
+                    .is_ok_and(|url| url.origin().ascii_serialization() == target.origin)
+                {
+                    return;
+                }
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+                let _ = app.emit_to("main", OPEN_EVENT, &target);
+            },
+            move |result| {
+                if result.is_err() {
+                    if let Ok(mut shown) = SHOWN.lock() {
+                        shown.remove(&key);
+                    }
+                }
+            },
+        );
     });
     Ok(())
 }
@@ -155,8 +155,16 @@ fn notification_text(target: &NoteNotificationTarget) -> (String, &'static str) 
         _ => ("音频转写失败", "点击返回录音笔记重试。"),
     };
     if target.tab == "transcript" && target.outcome == "success" {
-        if let Some(name) = target.title.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
-            return (format!("《{}》转写完成", name.chars().take(200).collect::<String>()), body);
+        if let Some(name) = target
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return (
+                format!("《{}》转写完成", name.chars().take(200).collect::<String>()),
+                body,
+            );
         }
     }
     (title.to_string(), body)
