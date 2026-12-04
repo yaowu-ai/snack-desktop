@@ -30,6 +30,14 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "media.preview",
+            introduced_contract_revision: 9,
+            api_versions: &[1],
+        },
+        handler: media_preview_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "video.prepare",
             introduced_contract_revision: 8,
             api_versions: &[1],
@@ -203,6 +211,22 @@ fn file_preview_handler(context: BridgeContext, payload: serde_json::Value) -> B
         serde_json::to_value(response).map_err(|_| BridgeHandlerError {
             code: "SERIALIZATION_FAILED",
             message: "Preview result unavailable".into(),
+        })
+    })
+}
+
+fn media_preview_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request = parse_payload(payload)?;
+        let response = crate::media_preview::preview(context.app, context.window, request)
+            .await
+            .map_err(|message| BridgeHandlerError {
+                code: "MEDIA_PREVIEW_FAILED",
+                message,
+            })?;
+        serde_json::to_value(response).map_err(|_| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: "Media preview result unavailable".into(),
         })
     })
 }
@@ -512,7 +536,8 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 14);
+        assert_eq!(descriptors().len(), 15);
+        assert!(find("media.preview").is_some());
         assert!(find("video.prepare").is_some());
         assert!(find("browser.open").is_some());
         assert!(find("files.preview").is_some());

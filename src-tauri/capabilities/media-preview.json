@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "media-preview",
+  "description": "Capabilities for the native media preview fallback window.",
+  "windows": ["media_preview"],
+  "permissions": ["allow-media-preview"]
+}

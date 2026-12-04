@@ -11,12 +11,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize,
+    WebviewWindow, WindowEvent,
 };
 
 use crate::logging;
 
 const STATE_FILE_NAME: &str = "window-state.json";
+const PREVIEW_STATE_FILE_NAME: &str = "image-preview-window-state.json";
+const MEDIA_PREVIEW_STATE_FILE_NAME: &str = "media-preview-window-state.json";
+const PREVIEW_MIN_SIZE: (u32, u32) = (1, 1);
 const STATE_VERSION: u8 = 2;
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
 const MONITOR_DETECTION_TIMEOUT: Duration = Duration::from_millis(150);
@@ -88,7 +92,7 @@ enum PersistSignal {
 }
 
 pub(crate) fn restore_track_and_show(app: &AppHandle, window: &WebviewWindow) {
-    let path = state_path(app);
+    let path = state_path(app, STATE_FILE_NAME);
     let saved_state = match load(&path) {
         Ok(Some(saved)) if saved.version == STATE_VERSION => Some(saved),
         Ok(Some(_)) => {
@@ -163,8 +167,73 @@ pub(crate) fn restore_track_and_show(app: &AppHandle, window: &WebviewWindow) {
         if should_maximize {
             maximize_without_fullscreen(&worker_app, &worker_window);
         }
-        track(&worker_app, &worker_window, path);
+        track(&worker_app, &worker_window, path, (MIN_WIDTH, MIN_HEIGHT));
     });
+}
+
+pub(crate) fn media_preview_state_path(app: &AppHandle) -> PathBuf {
+    state_path(app, MEDIA_PREVIEW_STATE_FILE_NAME)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RestoredPreviewGeometry {
+    position: tauri::Position,
+    pub(crate) size: LogicalSize<f64>,
+}
+
+impl RestoredPreviewGeometry {
+    pub(crate) fn apply_position(&self, window: &WebviewWindow) {
+        let _ = window.set_position(self.position);
+    }
+}
+
+pub(crate) fn image_preview_geometry(
+    app: &AppHandle,
+    main: &WebviewWindow,
+) -> Option<RestoredPreviewGeometry> {
+    let saved = load(&state_path(app, PREVIEW_STATE_FILE_NAME)).ok()??;
+    if saved.version != STATE_VERSION {
+        return None;
+    }
+    let snapshot = detect_monitors(main).ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        let logical = restored_logical_bounds(
+            &saved,
+            &snapshot.work_areas,
+            snapshot.primary,
+            PREVIEW_MIN_SIZE,
+        )?;
+        return Some(RestoredPreviewGeometry {
+            position: tauri::Position::Logical(LogicalPosition::new(
+                f64::from(logical.x),
+                f64::from(logical.y),
+            )),
+            size: LogicalSize::new(f64::from(logical.width), f64::from(logical.height)),
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (bounds, scale) = restored_geometry(
+            &saved,
+            &snapshot.work_areas,
+            snapshot.primary,
+            PREVIEW_MIN_SIZE,
+        )?;
+        Some(RestoredPreviewGeometry {
+            position: tauri::Position::Physical(PhysicalPosition::new(bounds.x, bounds.y)),
+            size: PhysicalSize::new(bounds.width, bounds.height).to_logical(scale),
+        })
+    }
+}
+
+pub(crate) fn track_image_preview(app: &AppHandle, window: &WebviewWindow) {
+    track(
+        app,
+        window,
+        state_path(app, PREVIEW_STATE_FILE_NAME),
+        PREVIEW_MIN_SIZE,
+    );
 }
 
 pub(crate) fn recover_if_unreachable(window: &WebviewWindow) {
@@ -212,8 +281,21 @@ fn apply_initial_bounds(
     };
 
     if let Some(saved) = saved {
-        match restored_bounds(&saved, &snapshot.work_areas, snapshot.primary) {
+        #[cfg(target_os = "macos")]
+        let restored = restored_logical_bounds(
+            &saved,
+            &snapshot.work_areas,
+            snapshot.primary,
+            (MIN_WIDTH, MIN_HEIGHT),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let restored = restored_bounds(&saved, &snapshot.work_areas, snapshot.primary);
+
+        match restored {
             Some(bounds) => {
+                #[cfg(target_os = "macos")]
+                set_logical_bounds(app, window, bounds, "restore");
+                #[cfg(not(target_os = "macos"))]
                 set_bounds(app, window, bounds, "restore");
                 return false;
             }
@@ -281,6 +363,7 @@ fn screen_bounds(area: WorkArea) -> WindowBounds {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn set_bounds(app: &AppHandle, window: &WebviewWindow, bounds: WindowBounds, action: &str) {
     if let Err(error) = window.set_size(PhysicalSize::new(bounds.width, bounds.height)) {
         logging::write_app_log(
@@ -302,7 +385,35 @@ fn set_bounds(app: &AppHandle, window: &WebviewWindow, bounds: WindowBounds, act
     }
 }
 
-fn track(app: &AppHandle, window: &WebviewWindow, path: PathBuf) {
+#[cfg(target_os = "macos")]
+fn set_logical_bounds(app: &AppHandle, window: &WebviewWindow, bounds: WindowBounds, action: &str) {
+    if let Err(error) = window.set_size(LogicalSize::new(
+        f64::from(bounds.width),
+        f64::from(bounds.height),
+    )) {
+        logging::write_app_log(
+            app,
+            "warn",
+            "window-state",
+            "Failed to apply window size",
+            Some(&serde_json::json!({ "action": action, "error": error.to_string() })),
+        );
+    }
+    if let Err(error) = window.set_position(LogicalPosition::new(
+        f64::from(bounds.x),
+        f64::from(bounds.y),
+    )) {
+        logging::write_app_log(
+            app,
+            "warn",
+            "window-state",
+            "Failed to apply window position",
+            Some(&serde_json::json!({ "action": action, "error": error.to_string() })),
+        );
+    }
+}
+
+fn track(app: &AppHandle, window: &WebviewWindow, path: PathBuf, minimum: (u32, u32)) {
     let (Ok(position), Ok(size), Ok(scale_factor)) = (
         window.outer_position(),
         window.inner_size(),
@@ -329,17 +440,17 @@ fn track(app: &AppHandle, window: &WebviewWindow, path: PathBuf) {
                 match receiver.recv_timeout(WRITE_DEBOUNCE) {
                     Ok(PersistSignal::Changed) => {}
                     Ok(PersistSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                        persist_latest(&worker_app, &path, &worker_state);
+                        persist_latest(&worker_app, &path, &worker_state, minimum);
                         return;
                     }
                     Err(RecvTimeoutError::Timeout) => {
-                        persist_latest(&worker_app, &path, &worker_state);
+                        persist_latest(&worker_app, &path, &worker_state, minimum);
                         break;
                     }
                 }
             },
             Ok(PersistSignal::Shutdown) | Err(_) => {
-                persist_latest(&worker_app, &path, &worker_state);
+                persist_latest(&worker_app, &path, &worker_state, minimum);
                 return;
             }
         }
@@ -401,9 +512,14 @@ fn signal_change(sender: &SyncSender<PersistSignal>) {
     }
 }
 
-fn persist_latest(app: &AppHandle, path: &Path, state: &Mutex<TrackedWindowState>) {
+fn persist_latest(
+    app: &AppHandle,
+    path: &Path,
+    state: &Mutex<TrackedWindowState>,
+    minimum: (u32, u32),
+) {
     let state = *state.lock().unwrap_or_else(|error| error.into_inner());
-    if !is_plausible(state.bounds) || !is_valid_scale_factor(state.scale_factor) {
+    if !is_plausible(state.bounds, minimum) || !is_valid_scale_factor(state.scale_factor) {
         return;
     }
     let state = PersistedWindowState {
@@ -422,11 +538,11 @@ fn persist_latest(app: &AppHandle, path: &Path, state: &Mutex<TrackedWindowState
     }
 }
 
-fn state_path(app: &AppHandle) -> PathBuf {
+fn state_path(app: &AppHandle, filename: &str) -> PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir().join("snack"))
-        .join(STATE_FILE_NAME)
+        .join(filename)
 }
 
 fn load(path: &Path) -> Result<Option<PersistedWindowState>, String> {
@@ -448,12 +564,22 @@ fn persist(path: &Path, state: &PersistedWindowState) -> Result<(), String> {
     fs::write(path, bytes).map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn safe_restored_bounds(
     saved: WindowBounds,
     work_areas: &[WorkArea],
     primary: Option<WorkArea>,
 ) -> Option<WindowBounds> {
-    if !is_plausible(saved) {
+    safe_restored_bounds_with_minimum(saved, work_areas, primary, (MIN_WIDTH, MIN_HEIGHT))
+}
+
+fn safe_restored_bounds_with_minimum(
+    saved: WindowBounds,
+    work_areas: &[WorkArea],
+    primary: Option<WorkArea>,
+    minimum: (u32, u32),
+) -> Option<WindowBounds> {
+    if !is_plausible(saved, minimum) {
         return None;
     }
 
@@ -467,11 +593,32 @@ fn safe_restored_bounds(
     primary.map(|area| centered_bounds(saved, area))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn restored_bounds(
     saved: &PersistedWindowState,
     work_areas: &[WorkArea],
     primary: Option<WorkArea>,
 ) -> Option<WindowBounds> {
+    restored_bounds_with_minimum(saved, work_areas, primary, (MIN_WIDTH, MIN_HEIGHT))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn restored_bounds_with_minimum(
+    saved: &PersistedWindowState,
+    work_areas: &[WorkArea],
+    primary: Option<WorkArea>,
+    minimum: (u32, u32),
+) -> Option<WindowBounds> {
+    restored_geometry(saved, work_areas, primary, minimum).map(|(bounds, _)| bounds)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn restored_geometry(
+    saved: &PersistedWindowState,
+    work_areas: &[WorkArea],
+    primary: Option<WorkArea>,
+    minimum: (u32, u32),
+) -> Option<(WindowBounds, f64)> {
     if !is_valid_scale_factor(saved.scale_factor) {
         return None;
     }
@@ -481,7 +628,57 @@ fn restored_bounds(
         .find(|area| has_reachable_title_bar(saved.bounds, &[*area]))
         .or(primary)?;
     let bounds = rescale_size(saved.bounds, saved.scale_factor, target.scale_factor)?;
-    safe_restored_bounds(bounds, work_areas, primary)
+    safe_restored_bounds_with_minimum(bounds, work_areas, primary, minimum)
+        .map(|bounds| (bounds, target.scale_factor))
+}
+
+/// Normalize physical bounds and work areas into unified logical points so mixed-DPI
+/// multi-monitor setups (e.g. 2x Retina primary + 1x external display) don't misplace windows.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn restored_logical_bounds(
+    saved: &PersistedWindowState,
+    work_areas: &[WorkArea],
+    primary: Option<WorkArea>,
+    minimum: (u32, u32),
+) -> Option<WindowBounds> {
+    if !is_valid_scale_factor(saved.scale_factor) {
+        return None;
+    }
+    let logical_saved = to_logical_bounds(saved.bounds, saved.scale_factor)?;
+    let logical_areas = work_areas
+        .iter()
+        .copied()
+        .filter_map(to_logical_work_area)
+        .collect::<Vec<_>>();
+    let logical_primary = primary.and_then(to_logical_work_area);
+    safe_restored_bounds_with_minimum(logical_saved, &logical_areas, logical_primary, minimum)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn to_logical_bounds(bounds: WindowBounds, scale_factor: f64) -> Option<WindowBounds> {
+    if !is_valid_scale_factor(scale_factor) {
+        return None;
+    }
+    Some(WindowBounds {
+        x: (f64::from(bounds.x) / scale_factor).round() as i32,
+        y: (f64::from(bounds.y) / scale_factor).round() as i32,
+        width: (f64::from(bounds.width) / scale_factor).round() as u32,
+        height: (f64::from(bounds.height) / scale_factor).round() as u32,
+    })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn to_logical_work_area(area: WorkArea) -> Option<WorkArea> {
+    if !is_valid_scale_factor(area.scale_factor) {
+        return None;
+    }
+    Some(WorkArea {
+        x: (f64::from(area.x) / area.scale_factor).round() as i32,
+        y: (f64::from(area.y) / area.scale_factor).round() as i32,
+        width: (f64::from(area.width) / area.scale_factor).round() as u32,
+        height: (f64::from(area.height) / area.scale_factor).round() as u32,
+        scale_factor: 1.0,
+    })
 }
 
 fn rescale_size(
@@ -502,9 +699,9 @@ fn is_valid_scale_factor(scale_factor: f64) -> bool {
     scale_factor.is_finite() && (MIN_SCALE_FACTOR..=MAX_SCALE_FACTOR).contains(&scale_factor)
 }
 
-fn is_plausible(bounds: WindowBounds) -> bool {
-    bounds.width >= MIN_WIDTH
-        && bounds.height >= MIN_HEIGHT
+fn is_plausible(bounds: WindowBounds, minimum: (u32, u32)) -> bool {
+    bounds.width >= minimum.0
+        && bounds.height >= minimum.1
         && bounds.width <= MAX_DIMENSION
         && bounds.height <= MAX_DIMENSION
         && bounds.x.unsigned_abs() <= MAX_COORDINATE as u32
@@ -574,6 +771,46 @@ mod tests {
         height: 1080,
         scale_factor: 1.0,
     };
+
+    #[test]
+    fn preview_restores_compact_bounds_on_external_display_and_recovers_when_disconnected() {
+        let external = WorkArea {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 2.0,
+        };
+        let saved = PersistedWindowState {
+            version: STATE_VERSION,
+            bounds: WindowBounds {
+                x: -2100,
+                y: 130,
+                width: 800,
+                height: 600,
+            },
+            scale_factor: 2.0,
+        };
+        let restore = |areas: &[WorkArea]| {
+            super::restored_bounds_with_minimum(
+                &saved,
+                areas,
+                Some(PRIMARY),
+                super::PREVIEW_MIN_SIZE,
+            )
+        };
+
+        assert_eq!(restore(&[PRIMARY, external]), Some(saved.bounds));
+        assert_eq!(
+            restore(&[PRIMARY]),
+            Some(WindowBounds {
+                x: 760,
+                y: 390,
+                width: 400,
+                height: 300
+            })
+        );
+    }
 
     #[test]
     fn startup_bounds_match_the_current_screen_work_area() {
@@ -783,6 +1020,68 @@ mod tests {
         assert_eq!(loaded.version, STATE_VERSION);
         assert_eq!(loaded.bounds, expected);
         assert_eq!(loaded.scale_factor, 1.25);
+    }
+
+    #[test]
+    fn restores_logical_bounds_accurately_across_mixed_dpi_extended_displays() {
+        // Primary: 1440x900 logical @ 2.0x -> physical (0, 0, 2880, 1800)
+        let retina_primary = WorkArea {
+            x: 0,
+            y: 0,
+            width: 2880,
+            height: 1800,
+            scale_factor: 2.0,
+        };
+        // External on right: 1920x1080 logical @ 1.0x -> physical (1440, 0, 1920, 1080)
+        let external_1x = WorkArea {
+            x: 1440,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        // Saved on external 1.0x display at logical (1600, 120, 960, 720)
+        let saved = PersistedWindowState {
+            version: STATE_VERSION,
+            bounds: WindowBounds {
+                x: 1600,
+                y: 120,
+                width: 960,
+                height: 720,
+            },
+            scale_factor: 1.0,
+        };
+
+        assert_eq!(
+            super::restored_logical_bounds(
+                &saved,
+                &[retina_primary, external_1x],
+                Some(retina_primary),
+                super::PREVIEW_MIN_SIZE,
+            ),
+            Some(WindowBounds {
+                x: 1600,
+                y: 120,
+                width: 960,
+                height: 720,
+            })
+        );
+
+        // When external display is disconnected, center on the 1440x900 logical primary.
+        assert_eq!(
+            super::restored_logical_bounds(
+                &saved,
+                &[retina_primary],
+                Some(retina_primary),
+                super::PREVIEW_MIN_SIZE,
+            ),
+            Some(WindowBounds {
+                x: 240,
+                y: 90,
+                width: 960,
+                height: 720,
+            })
+        );
     }
 
     #[test]
