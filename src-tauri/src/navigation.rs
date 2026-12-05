@@ -9,31 +9,54 @@ pub(crate) fn handle_new_window_request(
     url: Url,
     features: tauri::webview::NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
-    if let Some(id) = url
-        .as_str()
-        .strip_prefix("about:blank#snack-image-preview-")
-    {
+    if let Some(id) = image_preview_id(&url) {
         let Some(label) = preview_label(id) else {
             return NewWindowResponse::Deny;
         };
-        let target = url.clone();
+        let target = Url::parse(&format!("about:blank#snack-image-preview-{id}"))
+            .expect("validated image preview URL");
         // Only an empty, opener-related view. Never grant it native command permissions.
-        let trusted = app
+        let Some(main) = app
             .get_webview_window("main")
-            .and_then(|w| w.url().ok())
-            .is_some_and(|u| is_allowed_web_origin(&u));
-        if !trusted {
+            .filter(|window| window.url().is_ok_and(|url| is_allowed_web_origin(&url)))
+        else {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "[image-preview] id={id} denied: main window origin is unavailable or untrusted"
+            );
             return NewWindowResponse::Deny;
+        };
+        let geometry = crate::window_state::image_preview_geometry(app, &main);
+        let size = geometry.map_or(tauri::LogicalSize::new(960., 720.), |g| g.size);
+        #[cfg(debug_assertions)]
+        eprintln!("[image-preview] id={id} creating window");
+        let result = tauri::WebviewWindowBuilder::new(
+            app,
+            label,
+            tauri::WebviewUrl::External(target.clone()),
+        )
+        .window_features(features)
+        .title("Snack")
+        .inner_size(size.width, size.height)
+        .center()
+        .visible(false)
+        .on_navigation(move |u| u.as_str() == "about:blank" || u == &target)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build();
+        #[cfg(debug_assertions)]
+        match &result {
+            Ok(window) => eprintln!("[image-preview] label={} created", window.label()),
+            Err(error) => eprintln!("[image-preview] create failed: {error}"),
         }
-        return tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(url))
-            .window_features(features)
-            .title("Snack")
-            .inner_size(960., 720.)
-            .center()
-            .on_navigation(move |u| u.as_str() == "about:blank" || u == &target)
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .build()
-            .map(|window| NewWindowResponse::Create { window })
+        return result
+            .map(|window| {
+                if let Some(geometry) = geometry {
+                    geometry.apply_position(&window);
+                }
+                crate::window_state::track_image_preview(app, &window);
+                let _ = window.show();
+                NewWindowResponse::Create { window }
+            })
             .unwrap_or(NewWindowResponse::Deny);
     }
     if is_allowed_web_origin(&url) {
@@ -54,6 +77,16 @@ pub(crate) fn close_image_previews(app: &AppHandle) {
             let _ = window.destroy();
         }
     }
+}
+
+fn image_preview_id(url: &Url) -> Option<&str> {
+    // WKWebView can pass the fragment delimiter percent-encoded in the about URL.
+    url.as_str()
+        .strip_prefix("about:blank#snack-image-preview-")
+        .or_else(|| {
+            url.as_str()
+                .strip_prefix("about:blank%23snack-image-preview-")
+        })
 }
 
 fn preview_label(id: &str) -> Option<String> {
@@ -83,4 +116,21 @@ fn is_supported_external_web_url(url: &Url) -> bool {
 
 pub(crate) fn navigate_back(window: &WebviewWindow) {
     let _ = window.eval("window.history.back();");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_image_preview_id_from_webkit_encoded_delimiter() {
+        let id = "01672c7b-17c8-4630-8883-1e4c8b2736da";
+        for delimiter in ["#", "%23"] {
+            let url =
+                Url::parse(&format!("about:blank{delimiter}snack-image-preview-{id}")).unwrap();
+            assert_eq!(image_preview_id(&url), Some(id));
+        }
+        let blank = Url::parse("about:blank").unwrap();
+        assert_eq!(image_preview_id(&blank), None);
+    }
 }

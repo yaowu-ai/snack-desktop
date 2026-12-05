@@ -25,6 +25,7 @@ impl PermissionAccess {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn is_granted(self) -> bool {
         self == Self::Granted
     }
@@ -75,6 +76,7 @@ pub(crate) fn microphone_permission_at_recording_end() -> PermissionAccess {
     PermissionAccess::Unknown
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn system_audio_access_from_preflight(status: i32) -> PermissionAccess {
     match status {
         0 => PermissionAccess::Granted,
@@ -143,18 +145,6 @@ async fn request_microphone_permission(app: &AppHandle) -> Result<PermissionAcce
         Ok(Err(_)) => Err("麦克风权限请求未完成".to_string()),
         Err(_) => Ok(PermissionAccess::Denied),
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn check_mac_permissions() -> (bool, bool) {
-    (false, false)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) async fn request_mac_permissions(
-    _app: &tauri::AppHandle,
-) -> Result<(PermissionAccess, PermissionAccess), String> {
-    Ok((PermissionAccess::Denied, PermissionAccess::Denied))
 }
 
 #[cfg(test)]

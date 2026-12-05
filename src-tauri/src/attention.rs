@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, UserAttentionType, WebviewWindow};
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 use crate::constants::{TRAY_ATTENTION_ICON, TRAY_DEFAULT_ICON, TRAY_ID};
+#[cfg(windows)]
+use crate::constants::{TRAY_DEFAULT_ICON, TRAY_ID};
 
 #[cfg(windows)]
 pub(crate) struct DesktopAttentionState {

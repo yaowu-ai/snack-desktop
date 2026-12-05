@@ -54,10 +54,55 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_macos_notification();
         build_audio_tap();
         build_file_preview();
+        build_media_preview();
     }
     tauri_build::build()
+}
+
+fn build_media_preview() {
+    use std::{path::PathBuf, process::Command};
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    println!("cargo:rerun-if-changed=src/media_preview.m");
+    let object = out.join("media_preview.o");
+    assert!(Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=12.3",
+            "-Wall",
+            "-Werror",
+            "-c",
+            "src/media_preview.m",
+            "-o"
+        ])
+        .arg(&object)
+        .status()
+        .expect("compile native media preview")
+        .success());
+    assert!(Command::new("xcrun")
+        .args(["ar", "crs"])
+        .arg(out.join("libsnack_media_preview.a"))
+        .arg(object)
+        .status()
+        .expect("archive native media preview")
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_media_preview");
+    println!("cargo:rustc-link-lib=framework=AVKit");
+    println!("cargo:rustc-link-lib=framework=AVFoundation");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
+    println!("cargo:rustc-link-lib=framework=AppKit");
 }
 
 fn build_file_preview() {
@@ -165,4 +210,28 @@ fn build_audio_tap() {
     println!("cargo:rustc-link-lib=static=snack_audio_tap");
     println!("cargo:rustc-link-lib=framework=CoreAudio");
     println!("cargo:rustc-link-lib=framework=Foundation");
+}
+
+fn build_macos_notification() {
+    use std::{path::PathBuf, process::Command};
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let object = out.join("macos_notification.o");
+    println!("cargo:rerun-if-changed=src/macos_notification.m");
+    assert!(Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-arch", arch,
+            "-mmacosx-version-min=10.15", "-Wall", "-Werror", "-c",
+            "src/macos_notification.m", "-o"])
+        .arg(&object).status().expect("compile macOS notification bridge").success());
+    assert!(Command::new("xcrun").args(["ar", "crs"])
+        .arg(out.join("libsnack_macos_notification.a")).arg(&object)
+        .status().expect("archive macOS notification bridge").success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_macos_notification");
+    println!("cargo:rustc-link-lib=framework=UserNotifications");
 }
