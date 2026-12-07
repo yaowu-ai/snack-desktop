@@ -85,6 +85,7 @@ pub fn run() {
             media_preview::media_preview_download,
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,
+            media_preview::media_preview_report_dimensions,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,

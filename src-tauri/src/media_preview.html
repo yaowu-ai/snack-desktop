@@ -24,6 +24,30 @@
     justify-content: center;
     overflow: hidden;
   }
+  #loading {
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  .spinner {
+    width: 28px;
+    height: 28px;
+    border: 2.5px solid rgba(255, 255, 255, 0.2);
+    border-top-color: rgba(255, 255, 255, 0.9);
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  #error {
+    display: none;
+    max-width: 80%;
+    text-align: center;
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.78);
+    line-height: 1.5;
+  }
   #img {
     display: none;
     max-width: 100%;
@@ -71,14 +95,17 @@
     color: rgba(255, 255, 255, 0.92);
     cursor: pointer;
   }
-  #toolbar button:hover { background: rgba(255, 255, 255, 0.14); }
-  #toolbar button:active { background: rgba(255, 255, 255, 0.22); }
+  #toolbar button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); }
+  #toolbar button:active:not(:disabled) { background: rgba(255, 255, 255, 0.22); }
+  #toolbar button:disabled { opacity: 0.35; cursor: default; }
   #toolbar button[hidden] { display: none; }
   svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 </style>
 </head>
 <body>
   <div id="stage">
+    <div id="loading" aria-label="Loading"><div class="spinner"></div></div>
+    <div id="error" role="status"></div>
     <img id="img" alt="" />
     <video id="video" controls autoplay playsinline></video>
   </div>
@@ -104,15 +131,20 @@
   </div>
 <script>
 (() => {
+  const loading = document.getElementById('loading');
+  const errorBox = document.getElementById('error');
   const img = document.getElementById('img');
   const video = document.getElementById('video');
   const btnOut = document.getElementById('btn-zoom-out');
   const btnIn = document.getElementById('btn-zoom-in');
   const btnReset = document.getElementById('btn-zoom-reset');
+  const btnDock = document.getElementById('btn-dock');
   const btnDownload = document.getElementById('btn-download');
   const btnExternal = document.getElementById('btn-external');
 
   let isVideo = false;
+  let isReady = false;
+  let activeRequestId = 0;
   let scale = 1;
   let tx = 0;
   let ty = 0;
@@ -128,7 +160,6 @@
       : Promise.resolve();
   }
 
-  const btnDock = document.getElementById('btn-dock');
   btnDock.addEventListener('click', () => invoke('media_preview_close', { dock: true }));
 
   function applyTransform() {
@@ -144,15 +175,34 @@
   }
 
   function zoomBy(factor) {
-    if (isVideo) return;
+    if (isVideo || !isReady) return;
     scale = Math.min(8, Math.max(0.25, scale * factor));
     if (scale <= 1.01) { tx = 0; ty = 0; }
     applyTransform();
   }
 
+  function setActionButtonsEnabled(enabled) {
+    btnOut.disabled = !enabled;
+    btnIn.disabled = !enabled;
+    btnReset.disabled = !enabled;
+    btnDownload.disabled = !enabled;
+    btnExternal.disabled = !enabled;
+  }
+
+  function reportDimensions(requestId, width, height) {
+    if (requestId !== activeRequestId) return;
+    if (width > 0 && height > 0) {
+      invoke('media_preview_report_dimensions', {
+        requestId,
+        width: Math.round(width),
+        height: Math.round(height),
+      }).catch(() => {});
+    }
+  }
+
   async function refresh() {
     const state = await invoke('media_preview_get_state');
-    if (!state || !state.mediaUrl) return;
+    if (!state) return;
     if (state.labels) {
       btnDock.title = state.labels.dock || btnDock.title;
       btnOut.title = state.labels.zoomOut || btnOut.title;
@@ -162,14 +212,52 @@
       btnExternal.title = state.labels.openExternal || btnExternal.title;
     }
     isVideo = Boolean(state.isVideo);
+    activeRequestId = Number(state.requestId || 0);
     btnOut.hidden = isVideo;
     btnIn.hidden = isVideo;
     btnReset.hidden = isVideo;
     resetZoom();
+
+    if (state.status === 'loading') {
+      isReady = false;
+      setActionButtonsEnabled(false);
+      video.pause();
+      video.removeAttribute('src');
+      video.style.display = 'none';
+      img.style.display = 'none';
+      img.removeAttribute('src');
+      errorBox.style.display = 'none';
+      loading.style.display = 'flex';
+      return;
+    }
+
+    if (state.status === 'error' || !state.mediaUrl) {
+      isReady = false;
+      setActionButtonsEnabled(false);
+      video.pause();
+      video.removeAttribute('src');
+      video.style.display = 'none';
+      img.style.display = 'none';
+      img.removeAttribute('src');
+      loading.style.display = 'none';
+      errorBox.textContent = state.errorMessage || (state.labels && state.labels.loadFailed) || 'Failed to load';
+      errorBox.style.display = 'block';
+      return;
+    }
+
+    const reqId = activeRequestId;
+    isReady = true;
+    setActionButtonsEnabled(true);
+    loading.style.display = 'none';
+    errorBox.style.display = 'none';
+
     if (isVideo) {
       img.style.display = 'none';
       img.removeAttribute('src');
       video.style.display = 'block';
+      video.onloadedmetadata = () => {
+        reportDimensions(reqId, video.videoWidth, video.videoHeight);
+      };
       video.src = state.mediaUrl;
       video.load();
       video.play().catch(() => {});
@@ -177,6 +265,17 @@
       video.pause();
       video.removeAttribute('src');
       video.style.display = 'none';
+      img.onload = () => {
+        reportDimensions(reqId, img.naturalWidth, img.naturalHeight);
+      };
+      img.onerror = () => {
+        if (reqId !== activeRequestId) return;
+        isReady = false;
+        setActionButtonsEnabled(false);
+        img.style.display = 'none';
+        errorBox.textContent = (state.labels && state.labels.loadFailed) || 'Failed to load';
+        errorBox.style.display = 'block';
+      };
       img.style.display = 'block';
       img.src = state.mediaUrl;
     }
@@ -185,16 +284,17 @@
   btnOut.addEventListener('click', () => zoomBy(1 / 1.25));
   btnIn.addEventListener('click', () => zoomBy(1.25));
   btnReset.addEventListener('click', resetZoom);
-  btnDownload.addEventListener('click', () => { invoke('media_preview_download'); });
-  btnExternal.addEventListener('click', () => { invoke('media_preview_open_external'); });
+  btnDownload.addEventListener('click', () => { if (isReady) invoke('media_preview_download'); });
+  btnExternal.addEventListener('click', () => { if (isReady) invoke('media_preview_open_external'); });
 
   img.addEventListener('dblclick', () => {
+    if (!isReady) return;
     if (scale > 1.05) resetZoom();
     else { scale = 2; applyTransform(); }
   });
 
   img.addEventListener('mousedown', (e) => {
-    if (scale <= 1.01) return;
+    if (!isReady || scale <= 1.01) return;
     e.preventDefault();
     dragging = true;
     startX = e.clientX;
@@ -218,7 +318,7 @@
   });
 
   window.addEventListener('wheel', (e) => {
-    if (isVideo) return;
+    if (isVideo || !isReady) return;
     e.preventDefault();
     zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);
   }, { passive: false });
@@ -226,13 +326,13 @@
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       invoke('media_preview_close');
-    } else if (!isVideo && (e.key === '+' || e.key === '=')) {
+    } else if (!isVideo && isReady && (e.key === '+' || e.key === '=')) {
       zoomBy(1.25);
-    } else if (!isVideo && e.key === '-') {
+    } else if (!isVideo && isReady && e.key === '-') {
       zoomBy(1 / 1.25);
-    } else if (!isVideo && e.key === '0') {
+    } else if (!isVideo && isReady && e.key === '0') {
       resetZoom();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    } else if (isReady && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       invoke('media_preview_download');
     }
