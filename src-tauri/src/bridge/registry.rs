@@ -30,6 +30,142 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getPage",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_page_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.upsertMessages",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_upsert_messages_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.applyOps",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_apply_ops_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getMeta",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_meta_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.setMeta",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_set_meta_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.resolveSessionIdByTeamId",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_resolve_session_id_by_team_id_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.upsertTeamSessionMap",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_upsert_team_session_map_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getDraft",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_draft_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.saveDraft",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_save_draft_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.deleteDraft",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_delete_draft_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.listDraftSummaries",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_list_draft_summaries_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getRecallEditable",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_recall_editable_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.saveRecallEditable",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_save_recall_editable_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.deleteRecallEditable",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_delete_recall_editable_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.evict",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_evict_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.clear",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_clear_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.stats",
+            introduced_contract_revision: 10,
+            api_versions: &[1],
+        },
+        handler: msgdb_stats_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "media.preview",
             introduced_contract_revision: 9,
             api_versions: &[1],
@@ -149,6 +285,122 @@ const METHODS: &[BridgeMethodRegistration] = &[
         handler: recording_overlay_sync_handler,
     },
 ];
+
+fn msgdb_dispatch(
+    context: BridgeContext,
+    method: &'static str,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        crate::msgdb::handle_bridge_call(&context.app, &context.window, method, payload)
+            .await
+            .map_err(|error| BridgeHandlerError {
+                code: error.code,
+                message: error.message,
+            })
+    })
+}
+
+fn msgdb_get_page_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getPage", payload)
+}
+
+fn msgdb_upsert_messages_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.upsertMessages", payload)
+}
+
+fn msgdb_apply_ops_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.applyOps", payload)
+}
+
+fn msgdb_get_meta_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getMeta", payload)
+}
+
+fn msgdb_set_meta_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.setMeta", payload)
+}
+
+fn msgdb_resolve_session_id_by_team_id_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.resolveSessionIdByTeamId", payload)
+}
+
+fn msgdb_upsert_team_session_map_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.upsertTeamSessionMap", payload)
+}
+
+fn msgdb_get_draft_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getDraft", payload)
+}
+
+fn msgdb_save_draft_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.saveDraft", payload)
+}
+
+fn msgdb_delete_draft_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.deleteDraft", payload)
+}
+
+fn msgdb_list_draft_summaries_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.listDraftSummaries", payload)
+}
+
+fn msgdb_get_recall_editable_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getRecallEditable", payload)
+}
+
+fn msgdb_save_recall_editable_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.saveRecallEditable", payload)
+}
+
+fn msgdb_delete_recall_editable_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.deleteRecallEditable", payload)
+}
+
+fn msgdb_evict_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.evict", payload)
+}
+
+fn msgdb_clear_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.clear", payload)
+}
+
+fn msgdb_stats_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.stats", payload)
+}
 
 fn video_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
     Box::pin(async move {
@@ -536,7 +788,30 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 15);
+        assert_eq!(descriptors().len(), 32);
+        for msgdb_method in [
+            "msgdb.getPage",
+            "msgdb.upsertMessages",
+            "msgdb.applyOps",
+            "msgdb.getMeta",
+            "msgdb.setMeta",
+            "msgdb.resolveSessionIdByTeamId",
+            "msgdb.upsertTeamSessionMap",
+            "msgdb.getDraft",
+            "msgdb.saveDraft",
+            "msgdb.deleteDraft",
+            "msgdb.listDraftSummaries",
+            "msgdb.getRecallEditable",
+            "msgdb.saveRecallEditable",
+            "msgdb.deleteRecallEditable",
+            "msgdb.evict",
+            "msgdb.clear",
+            "msgdb.stats",
+        ] {
+            let reg = find(msgdb_method).expect(msgdb_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 10);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
         assert!(find("media.preview").is_some());
         assert!(find("video.prepare").is_some());
         assert!(find("browser.open").is_some());

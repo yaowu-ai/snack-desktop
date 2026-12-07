@@ -10,6 +10,7 @@ mod i18n;
 mod logging;
 mod media_preview;
 mod meeting;
+mod msgdb;
 mod navigation;
 #[cfg(target_os = "macos")]
 mod macos_notification;
@@ -154,6 +155,7 @@ pub fn run() {
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             bridge::initialize(app.handle());
+            msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;

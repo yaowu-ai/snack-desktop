@@ -1,0 +1,1037 @@
+pub(crate) mod key;
+pub(crate) mod schema;
+pub(crate) mod store;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
+use tauri::{AppHandle, Manager, Url, WebviewWindow};
+
+use self::key::{KeyProvider, SystemKeyringProvider};
+use self::store::{
+    ClearScope, ConvMetaPatch, EvictionPolicy, MessageOp, MessagePageQuery, RecallEditable,
+    ScopeWorkerHandle, StoreCommand, StoreError, StoredDraft, StoredMessage, TeamSessionEntry,
+};
+
+pub(crate) fn initialize(app: &AppHandle) {
+    let db_dir = resolve_msgdb_dir(app);
+    let app_for_log = app.clone();
+    let on_recovery: Arc<dyn Fn(&str, &str) + Send + Sync> =
+        Arc::new(move |scope_key: &str, reason: &str| {
+            crate::logging::write_app_log(
+                &app_for_log,
+                "warn",
+                "msgdb",
+                "Recreated encrypted message database after unrecoverable state",
+                Some(&serde_json::json!({
+                    "scopeKeyPrefix": &scope_key[..scope_key.len().min(8)],
+                    "reason": reason,
+                })),
+            );
+        });
+    app.manage(MsgDbManager::new(
+        db_dir,
+        Arc::new(SystemKeyringProvider),
+        on_recovery,
+    ));
+}
+
+fn resolve_msgdb_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().app_data_dir() {
+        return dir.join("msgdb");
+    }
+    if let Ok(home) = app.path().home_dir() {
+        return home.join(".snack").join("msgdb");
+    }
+    std::env::temp_dir().join("snack").join("msgdb")
+}
+
+pub(crate) struct MsgDbManager {
+    db_dir: PathBuf,
+    key_provider: Arc<dyn KeyProvider>,
+    on_recovery: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    workers: Mutex<HashMap<String, Arc<ScopeWorkerHandle>>>,
+}
+
+impl MsgDbManager {
+    pub(crate) fn new(
+        db_dir: PathBuf,
+        key_provider: Arc<dyn KeyProvider>,
+        on_recovery: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    ) -> Self {
+        Self {
+            db_dir,
+            key_provider,
+            on_recovery,
+            workers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        scope_key: &str,
+        command: StoreCommand,
+    ) -> Result<serde_json::Value, StoreError> {
+        let is_drop = matches!(
+            command,
+            StoreCommand::Clear {
+                scope: ClearScope {
+                    drop_db: Some(true),
+                    ..
+                }
+            }
+        );
+
+        let worker = self.get_or_spawn_worker(scope_key)?;
+        let result = worker.execute(command).await;
+
+        if is_drop {
+            if let Ok(mut guard) = self.workers.lock() {
+                guard.remove(scope_key);
+            }
+        }
+        result
+    }
+
+    fn get_or_spawn_worker(&self, scope_key: &str) -> Result<Arc<ScopeWorkerHandle>, StoreError> {
+        let mut guard = self
+            .workers
+            .lock()
+            .map_err(|_| StoreError::new("WORKER_LOCK_POISONED", "msgdb worker lock poisoned"))?;
+        if let Some(existing) = guard.get(scope_key) {
+            return Ok(Arc::clone(existing));
+        }
+        let handle = Arc::new(ScopeWorkerHandle::spawn(
+            self.db_dir.clone(),
+            scope_key.to_string(),
+            Arc::clone(&self.key_provider),
+            Arc::clone(&self.on_recovery),
+        )?);
+        guard.insert(scope_key.to_string(), Arc::clone(&handle));
+        Ok(handle)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopeIdentity {
+    pub(crate) origin: Option<String>,
+    pub(crate) tenant_id: String,
+    pub(crate) owner_type: String,
+    pub(crate) user_id: String,
+    pub(crate) scope_key: Option<String>,
+}
+
+pub(crate) fn extract_origin(url: &Url) -> Result<String, StoreError> {
+    let Some(host) = url.host_str() else {
+        return Err(StoreError::new(
+            "SCOPE_MISMATCH",
+            "main webview url has no valid host",
+        ));
+    };
+    let origin = match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
+    };
+    Ok(origin)
+}
+
+pub(crate) fn compute_scope_key(
+    origin: &str,
+    tenant_id: &str,
+    owner_type: &str,
+    user_id: &str,
+) -> String {
+    let raw = format!("{origin}|{tenant_id}|{owner_type}|{user_id}");
+    let hex = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    hex[..32].to_ascii_lowercase()
+}
+
+pub(crate) fn verify_scope_for_origin(
+    window_origin: &str,
+    scope: &ScopeIdentity,
+) -> Result<String, StoreError> {
+    let tenant_id = scope.tenant_id.trim();
+    let user_id = scope.user_id.trim();
+    let owner_type = scope.owner_type.trim();
+    if tenant_id.is_empty() || user_id.is_empty() {
+        return Err(StoreError::new(
+            "SCOPE_MISMATCH",
+            "tenantId and userId must be non-empty",
+        ));
+    }
+    if owner_type != "internal" && owner_type != "external" {
+        return Err(StoreError::new(
+            "SCOPE_MISMATCH",
+            "ownerType must be internal or external",
+        ));
+    }
+    if let Some(claimed_origin) = scope.origin.as_deref() {
+        if !claimed_origin.is_empty() && claimed_origin != window_origin {
+            return Err(StoreError::new(
+                "SCOPE_MISMATCH",
+                "claimed origin does not match main webview origin",
+            ));
+        }
+    }
+    let computed = compute_scope_key(window_origin, tenant_id, owner_type, user_id);
+    if let Some(claimed_key) = scope.scope_key.as_deref() {
+        if !claimed_key.is_empty() && !claimed_key.eq_ignore_ascii_case(&computed) {
+            return Err(StoreError::new(
+                "SCOPE_MISMATCH",
+                "claimed scopeKey does not match computed host scope",
+            ));
+        }
+    }
+    Ok(computed)
+}
+
+fn resolve_window_scope(
+    window: &WebviewWindow,
+    scope: &ScopeIdentity,
+) -> Result<String, StoreError> {
+    let url = window
+        .url()
+        .map_err(|err| StoreError::new("SCOPE_MISMATCH", err.to_string()))?;
+    let origin = extract_origin(&url)?;
+    verify_scope_for_origin(&origin, scope)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetPageRequest {
+    scope: ScopeIdentity,
+    conv_id: String,
+    query: MessagePageQuery,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertMessagesRequest {
+    scope: ScopeIdentity,
+    conv_id: String,
+    messages: Vec<StoredMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyOpsRequest {
+    scope: ScopeIdentity,
+    ops: Vec<MessageOp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvRequest {
+    scope: ScopeIdentity,
+    conv_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetMetaRequest {
+    scope: ScopeIdentity,
+    conv_id: String,
+    patch: ConvMetaPatch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveTeamRequest {
+    scope: ScopeIdentity,
+    team_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertTeamMapRequest {
+    scope: ScopeIdentity,
+    entries: Vec<TeamSessionEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveDraftRequest {
+    scope: ScopeIdentity,
+    conv_id: String,
+    draft: StoredDraft,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeOnlyRequest {
+    scope: ScopeIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveRecallEditableRequest {
+    scope: ScopeIdentity,
+    item: RecallEditable,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvictRequest {
+    scope: ScopeIdentity,
+    policy: EvictionPolicy,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearRequest {
+    scope: ScopeIdentity,
+    #[serde(flatten)]
+    clear_scope: ClearScope,
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(payload: serde_json::Value) -> Result<T, StoreError> {
+    serde_json::from_value(payload)
+        .map_err(|err| StoreError::new("INVALID_PAYLOAD", err.to_string()))
+}
+
+pub(crate) async fn handle_bridge_call(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    method: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, StoreError> {
+    let manager = app.state::<MsgDbManager>();
+    match method {
+        "msgdb.getPage" => {
+            let req: GetPageRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::GetPage {
+                        conv_id: req.conv_id,
+                        query: req.query,
+                    },
+                )
+                .await
+        }
+        "msgdb.upsertMessages" => {
+            let req: UpsertMessagesRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::UpsertMessages {
+                        conv_id: req.conv_id,
+                        messages: req.messages,
+                    },
+                )
+                .await
+        }
+        "msgdb.applyOps" => {
+            let req: ApplyOpsRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::ApplyOps { ops: req.ops })
+                .await
+        }
+        "msgdb.getMeta" => {
+            let req: ConvRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::GetMeta {
+                        conv_id: req.conv_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.setMeta" => {
+            let req: SetMetaRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::SetMeta {
+                        conv_id: req.conv_id,
+                        patch: req.patch,
+                    },
+                )
+                .await
+        }
+        "msgdb.resolveSessionIdByTeamId" => {
+            let req: ResolveTeamRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::ResolveSessionIdByTeamId {
+                        team_id: req.team_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.upsertTeamSessionMap" => {
+            let req: UpsertTeamMapRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::UpsertTeamSessionMap {
+                        entries: req.entries,
+                    },
+                )
+                .await
+        }
+        "msgdb.getDraft" => {
+            let req: ConvRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::GetDraft {
+                        conv_id: req.conv_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.saveDraft" => {
+            let req: SaveDraftRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::SaveDraft {
+                        conv_id: req.conv_id,
+                        draft: req.draft,
+                    },
+                )
+                .await
+        }
+        "msgdb.deleteDraft" => {
+            let req: ConvRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::DeleteDraft {
+                        conv_id: req.conv_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.listDraftSummaries" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::ListDraftSummaries)
+                .await
+        }
+        "msgdb.getRecallEditable" => {
+            let req: ConvRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::GetRecallEditable {
+                        conv_id: req.conv_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.saveRecallEditable" => {
+            let req: SaveRecallEditableRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::SaveRecallEditable { item: req.item },
+                )
+                .await
+        }
+        "msgdb.deleteRecallEditable" => {
+            let req: ConvRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::DeleteRecallEditable {
+                        conv_id: req.conv_id,
+                    },
+                )
+                .await
+        }
+        "msgdb.evict" => {
+            let req: EvictRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::Evict { policy: req.policy })
+                .await
+        }
+        "msgdb.clear" => {
+            let req: ClearRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::Clear {
+                        scope: req.clear_scope,
+                    },
+                )
+                .await
+        }
+        "msgdb.stats" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager.execute(&scope_key, StoreCommand::Stats).await
+        }
+        _ => Err(StoreError::new(
+            "METHOD_OR_API_UNSUPPORTED",
+            format!("unknown msgdb method: {method}"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::key::{generate_hex_key, KeyError, KeyProvider};
+    use super::store::{
+        apply_ops, db_file_path, evict, get_draft, get_meta, get_page, get_recall_editable,
+        open_or_recover, resolve_session_id_by_team_id, save_draft, save_recall_editable,
+        set_meta, stats, upsert_messages, upsert_team_session_map, ClearScope, ConvMetaPatch,
+        EvictionPolicy, MessageOp, MessagePageQuery, RecallEditable, StoreCommand, StoredDraft,
+        StoredMessage, TeamSessionEntry,
+    };
+    use super::*;
+
+    #[derive(Default)]
+    struct MockKeyProvider {
+        keys: Mutex<HashMap<String, String>>,
+        force_access_denied: Mutex<bool>,
+    }
+
+    impl MockKeyProvider {
+        fn set_raw(&self, account: &str, key: &str) {
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), key.to_string());
+        }
+
+        fn get_raw(&self, account: &str) -> Option<String> {
+            self.keys.lock().unwrap().get(account).cloned()
+        }
+
+        fn set_access_denied(&self, denied: bool) {
+            *self.force_access_denied.lock().unwrap() = denied;
+        }
+    }
+
+    impl KeyProvider for MockKeyProvider {
+        fn get_key(&self, account: &str) -> Result<String, KeyError> {
+            if *self.force_access_denied.lock().unwrap() {
+                return Err(KeyError::AccessDenied("keychain locked".to_string()));
+            }
+            self.keys
+                .lock()
+                .unwrap()
+                .get(account)
+                .cloned()
+                .ok_or(KeyError::NotFound)
+        }
+
+        fn set_key(&self, account: &str, secret_hex: &str) -> Result<(), KeyError> {
+            if *self.force_access_denied.lock().unwrap() {
+                return Err(KeyError::AccessDenied("keychain locked".to_string()));
+            }
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), secret_hex.to_string());
+            Ok(())
+        }
+
+        fn delete_key(&self, account: &str) -> Result<(), KeyError> {
+            if *self.force_access_denied.lock().unwrap() {
+                return Err(KeyError::AccessDenied("keychain locked".to_string()));
+            }
+            self.keys.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
+
+    fn make_message(conv_id: &str, id: &str, seq: i64, version: i64, content: &str) -> StoredMessage {
+        StoredMessage {
+            conv_id: conv_id.to_string(),
+            id: id.to_string(),
+            seq,
+            version,
+            sender_id: "u1".to_string(),
+            is_mine: true,
+            message_role: "user".to_string(),
+            message_type: "text".to_string(),
+            state: "completed".to_string(),
+            create_time: "2026-12-07T00:00:00Z".to_string(),
+            body: serde_json::json!({
+                "id": id,
+                "content": content,
+                "attachments": [{ "id": "a1", "name": "secret.pdf" }],
+                "sender": { "id": "u1", "name": "Alice" }
+            }),
+            layout: None,
+            cached_at: 1000,
+        }
+    }
+
+    #[test]
+    fn sqlcipher_encrypts_database_without_plaintext_leakage() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = compute_scope_key("https://snack.mechlabs.cn", "t1", "internal", "u1");
+        let db_path = db_file_path(dir.path(), &scope_key);
+
+        let secret_marker = "TOP_SECRET_SNACK_CHAT_PLAINTEXT_987654321";
+        {
+            let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+            assert!(recovered.is_none());
+            upsert_messages(
+                &mut conn,
+                "conv_1",
+                vec![make_message("conv_1", "1001", 1, 1, secret_marker)],
+            )
+            .unwrap();
+            // 强制将 WAL checkpoint 到主库文件，确保数据落盘后检验二进制内容
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        let db_bytes = fs::read(&db_path).unwrap();
+        assert!(!db_bytes.is_empty());
+        // SQLite 明文文件头是 "SQLite format 3\0"；SQLCipher 加密文件绝不应包含此头
+        assert!(!db_bytes.starts_with(b"SQLite format 3\0"));
+        assert!(
+            !db_bytes
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker.as_bytes()),
+            "encrypted .db file must not contain plaintext chat content"
+        );
+    }
+
+    #[test]
+    fn version_idempotent_merge_derived_fields_and_recall_scrub() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "a".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        let msg1 = make_message("c1", "100", 1, 2, "initial v2");
+        upsert_messages(&mut conn, "c1", vec![msg1]).unwrap();
+
+        // 低版本写入被忽略
+        let older = make_message("c1", "100", 1, 1, "stale v1");
+        upsert_messages(&mut conn, "c1", vec![older]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].version, 2);
+        assert_eq!(page[0].body["content"], "initial v2");
+
+        // 同版本仅更新衍生字段（readReceipt / sender），不覆盖正文
+        let mut same_ver = make_message("c1", "100", 1, 2, "should not overwrite content");
+        same_ver.body["readReceipt"] = serde_json::json!({ "readCount": 3 });
+        same_ver.body["sender"] = serde_json::json!({ "id": "u1", "name": "Alice Updated" });
+        upsert_messages(&mut conn, "c1", vec![same_ver]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].body["content"], "initial v2");
+        assert_eq!(page[0].body["readReceipt"]["readCount"], 3);
+        assert_eq!(page[0].body["sender"]["name"], "Alice Updated");
+
+        // 高版本全量覆盖
+        let higher = make_message("c1", "100", 1, 3, "updated v3");
+        upsert_messages(&mut conn, "c1", vec![higher]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].version, 3);
+        assert_eq!(page[0].body["content"], "updated v3");
+
+        // 插入一条引用 msg 100 的消息
+        let mut reply = make_message("c1", "101", 2, 1, "replying to 100");
+        reply.body["quoteMessageId"] = serde_json::json!("100");
+        reply.body["quote"] = serde_json::json!({
+            "messageId": "100",
+            "senderName": "Alice",
+            "previewText": "updated v3"
+        });
+        upsert_messages(&mut conn, "c1", vec![reply]).unwrap();
+
+        // 执行撤回：物理清空正文/附件，同时清空引用快照
+        apply_ops(
+            &mut conn,
+            vec![MessageOp::Recall {
+                conv_id: "c1".to_string(),
+                message_id: "100".to_string(),
+                version: 4,
+                recalled_at: Some("2026-12-07T01:00:00Z".to_string()),
+            }],
+        )
+        .unwrap();
+
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].state, "recalled");
+        assert_eq!(page[0].version, 4);
+        assert_eq!(page[0].body["content"], "消息已撤回");
+        assert_eq!(page[0].body["attachments"], serde_json::json!([]));
+        assert_eq!(page[1].body["quote"]["recalled"], true);
+        assert_eq!(page[1].body["quote"]["previewText"], "[引用消息已撤回]");
+
+        // 同版本非 recalled 不得回退已撤回消息
+        let mut stale_normal = make_message("c1", "100", 1, 4, "attempt revert");
+        stale_normal.body["sender"] = serde_json::json!({ "id": "u1", "name": "Alice New" });
+        upsert_messages(&mut conn, "c1", vec![stale_normal]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].state, "recalled");
+        assert_eq!(page[0].body["content"], "消息已撤回");
+        assert_eq!(page[0].body["sender"]["name"], "Alice New");
+    }
+
+    #[test]
+    fn two_level_eviction_at_2000_preserves_drafts_and_team_map() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "b".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        // 15 个会话，每个 160 条 = 2400 条 > 2000
+        for conv_idx in 0..15 {
+            let conv_id = format!("conv_{conv_idx}");
+            set_meta(
+                &mut conn,
+                &conv_id,
+                ConvMetaPatch {
+                    kind: Some("team_chat".to_string()),
+                    team_id: Some(Some(format!("team_{conv_idx}"))),
+                    local_min_seq: Some(1),
+                    local_max_seq: Some(160),
+                    has_more_older: Some(false),
+                    last_access: Some(1000 + conv_idx as i64),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // 分两批写入（每批 <= 100）
+            let batch1: Vec<_> = (1..=80)
+                .map(|s| make_message(&conv_id, &format!("{conv_idx}_{s}"), s, 1, "hello"))
+                .collect();
+            let batch2: Vec<_> = (81..=160)
+                .map(|s| make_message(&conv_id, &format!("{conv_idx}_{s}"), s, 1, "hello"))
+                .collect();
+            upsert_messages(&mut conn, &conv_id, batch1).unwrap();
+            upsert_messages(&mut conn, &conv_id, batch2).unwrap();
+        }
+
+        // 在最旧的会话 conv_0 保存草稿与撤回可编辑快照
+        save_draft(
+            &conn,
+            "conv_0",
+            StoredDraft {
+                conv_id: "conv_0".to_string(),
+                editor_json: None,
+                plain_text: "unsent draft".to_string(),
+                input_v2: None,
+                quote: None,
+                attachments: None,
+                skill_tags: None,
+                updated_at: 9999,
+            },
+        )
+        .unwrap();
+        save_recall_editable(
+            &conn,
+            RecallEditable {
+                conv_id: "conv_0".to_string(),
+                message_id: "m1".to_string(),
+                editor_json: None,
+                plain_text: "reedit".to_string(),
+                input_v2: None,
+                quote: None,
+                recalled_at: 1000,
+                expires_at: i64::MAX / 2,
+            },
+        )
+        .unwrap();
+
+        // 执行原生规格两级淘汰：{ maxTotal: 2000, keepPerConv: 150 }
+        // 第一级后：15 * 150 = 2250 > 2000
+        // 第二级淘汰最老的 2 个非活跃会话（conv_0, conv_1），剩余 13 * 150 = 1950 <= 2000
+        evict(
+            &mut conn,
+            &EvictionPolicy {
+                max_total: 2000,
+                keep_per_conv: 150,
+                active_conv_ids: vec!["conv_14".to_string()],
+            },
+        )
+        .unwrap();
+
+        let s = stats(&conn).unwrap();
+        assert_eq!(s.message_count, 1950);
+        assert_eq!(s.draft_count, 1);
+
+        // 草稿、撤回可编辑快照与 teamId 映射完整保留
+        assert_eq!(get_draft(&conn, "conv_0").unwrap().unwrap().plain_text, "unsent draft");
+        assert!(get_recall_editable(&conn, "conv_0").unwrap().is_some());
+        assert_eq!(
+            resolve_session_id_by_team_id(&conn, "team_0").unwrap().as_deref(),
+            Some("conv_0")
+        );
+
+        // 被第一级裁剪的会话 localMinSeq 更新为 11 且 hasMoreOlder = true
+        let meta_mid = get_meta(&conn, "conv_5").unwrap().unwrap();
+        assert_eq!(meta_mid.local_min_seq, 11);
+        assert!(meta_mid.has_more_older);
+
+        // 验证 upsertTeamSessionMap
+        upsert_team_session_map(
+            &mut conn,
+            vec![TeamSessionEntry {
+                team_id: "team_new".to_string(),
+                session_id: "conv_new".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_session_id_by_team_id(&conn, "team_new").unwrap().as_deref(),
+            Some("conv_new")
+        );
+    }
+
+    #[test]
+    fn tampered_key_and_missing_key_recreate_db_while_busy_and_locked_preserve_db() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "c".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+
+        // 1. 首次建库并写入数据
+        {
+            let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+            assert!(recovered.is_none());
+            upsert_messages(
+                &mut conn,
+                "c1",
+                vec![make_message("c1", "1", 1, 1, "original data")],
+            )
+            .unwrap();
+        }
+        let original_key = keys.get_raw(&scope_key).unwrap();
+
+        // 2. 模拟凭据库锁屏 / 权限拒绝：绝不删库、绝不轮换密钥
+        keys.set_access_denied(true);
+        let err = open_or_recover(&db_path, &scope_key, &keys).unwrap_err();
+        assert_eq!(err.code, "KEY_UNAVAILABLE");
+        keys.set_access_denied(false);
+        assert_eq!(keys.get_raw(&scope_key).unwrap(), original_key);
+        assert!(db_path.exists());
+
+        // 3. 模拟 SQLITE_BUSY（另一连接持有 EXCLUSIVE 排他锁，阻断新连接读取与 WAL 初始化）：绝不删库、绝不轮换密钥
+        {
+            let lock_conn = Connection::open(&db_path).unwrap();
+            lock_conn
+                .execute_batch(&format!(
+                    "PRAGMA key = \"x'{original_key}'\";
+                     PRAGMA locking_mode = EXCLUSIVE;
+                     BEGIN EXCLUSIVE;
+                     INSERT OR REPLACE INTO drafts (conv_id, plain_text, updated_at) VALUES ('_lock', 'x', 1);"
+                ))
+                .unwrap();
+
+            let err = open_or_recover(&db_path, &scope_key, &keys).unwrap_err();
+            assert_eq!(err.code, "DB_BUSY");
+            assert_eq!(keys.get_raw(&scope_key).unwrap(), original_key);
+            assert!(db_path.exists());
+
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+        }
+
+        // 确认原数据完好无损
+        {
+            let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+            assert!(recovered.is_none());
+            assert_eq!(stats(&conn).unwrap().message_count, 1);
+        }
+
+        // 4. 篡改密钥触发 NotADatabase -> 自动删库重建并生成新密钥
+        let wrong_key = generate_hex_key();
+        assert_ne!(wrong_key, original_key);
+        keys.set_raw(&scope_key, &wrong_key);
+        {
+            let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+            assert!(recovered.is_some());
+            assert_eq!(stats(&conn).unwrap().message_count, 0);
+            let rotated_key = keys.get_raw(&scope_key).unwrap();
+            assert_ne!(rotated_key, wrong_key);
+            assert_ne!(rotated_key, original_key);
+        }
+
+        // 5. 手动删除 keyring 条目（模拟用户在系统凭据管理器删除）-> 自动重建
+        keys.delete_key(&scope_key).unwrap();
+        {
+            let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+            assert!(recovered.is_some());
+            assert_eq!(stats(&conn).unwrap().message_count, 0);
+            assert!(keys.get_raw(&scope_key).is_some());
+        }
+    }
+
+    #[test]
+    fn scope_verification_and_drop_db_cleanup() {
+        let valid_key = compute_scope_key("https://snack.mechlabs.cn", "t1", "internal", "42");
+        assert_eq!(valid_key.len(), 32);
+
+        let ok = verify_scope_for_origin(
+            "https://snack.mechlabs.cn",
+            &ScopeIdentity {
+                origin: Some("https://snack.mechlabs.cn".to_string()),
+                tenant_id: "t1".to_string(),
+                owner_type: "internal".to_string(),
+                user_id: "42".to_string(),
+                scope_key: Some(valid_key.clone()),
+            },
+        );
+        assert_eq!(ok.unwrap(), valid_key);
+
+        // Origin 不一致直接拒绝
+        let bad_origin = verify_scope_for_origin(
+            "https://snack.mechlabs.cn",
+            &ScopeIdentity {
+                origin: Some("https://qasnack.mechlabs.cn".to_string()),
+                tenant_id: "t1".to_string(),
+                owner_type: "internal".to_string(),
+                user_id: "42".to_string(),
+                scope_key: None,
+            },
+        );
+        assert_eq!(bad_origin.unwrap_err().code, "SCOPE_MISMATCH");
+
+        // scopeKey 不一致直接拒绝
+        let bad_key = verify_scope_for_origin(
+            "https://snack.mechlabs.cn",
+            &ScopeIdentity {
+                origin: None,
+                tenant_id: "t1".to_string(),
+                owner_type: "internal".to_string(),
+                user_id: "42".to_string(),
+                scope_key: Some("0".repeat(32)),
+            },
+        );
+        assert_eq!(bad_key.unwrap_err().code, "SCOPE_MISMATCH");
+
+        // 验证通过专用工作线程执行写入与 dropDb 清理
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = TempDir::new().unwrap();
+            let keys = Arc::new(MockKeyProvider::default());
+            let manager = MsgDbManager::new(
+                dir.path().to_path_buf(),
+                keys.clone(),
+                Arc::new(|_, _| {}),
+            );
+            manager
+                .execute(
+                    &valid_key,
+                    StoreCommand::UpsertMessages {
+                        conv_id: "c1".to_string(),
+                        messages: vec![make_message("c1", "1", 1, 1, "hi")],
+                    },
+                )
+                .await
+                .unwrap();
+
+            let db_path = db_file_path(dir.path(), &valid_key);
+            assert!(db_path.exists());
+            assert!(keys.get_raw(&valid_key).is_some());
+
+            // 退出登录清理：关闭连接、删库文件、删密钥
+            manager
+                .execute(
+                    &valid_key,
+                    StoreCommand::Clear {
+                        scope: ClearScope {
+                            all: Some(true),
+                            drop_db: Some(true),
+                            conv_id: None,
+                            kind: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+
+            assert!(!db_path.exists());
+            assert!(keys.get_raw(&valid_key).is_none());
+        });
+    }
+}
