@@ -258,6 +258,65 @@ pub(crate) struct StorageStats {
     pub(crate) estimated_message_bytes: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedConversationSummary {
+    pub(crate) conv_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) team_id: Option<String>,
+    pub(crate) message_count: usize,
+    pub(crate) estimated_bytes: usize,
+    pub(crate) last_access: i64,
+    pub(crate) has_draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PurgeExpiredResult {
+    pub(crate) cleared_conv_count: usize,
+    pub(crate) cleared_message_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MediaEntry {
+    pub(crate) hash: String,
+    pub(crate) kind: String,
+    pub(crate) mime_type: String,
+    pub(crate) size: u64,
+    pub(crate) path: String,
+    pub(crate) last_access: i64,
+    pub(crate) ref_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MediaKindStats {
+    pub(crate) count: usize,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MediaStats {
+    pub(crate) total_count: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) thumb: MediaKindStats,
+    pub(crate) image: MediaKindStats,
+    pub(crate) cover: MediaKindStats,
+    pub(crate) video: MediaKindStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MediaClearDbResult {
+    pub(crate) deleted_paths: Vec<String>,
+    pub(crate) deleted_count: usize,
+    pub(crate) freed_bytes: u64,
+}
+
 pub(crate) enum StoreCommand {
     GetPage {
         conv_id: String,
@@ -310,6 +369,30 @@ pub(crate) enum StoreCommand {
         scope: ClearScope,
     },
     Stats,
+    ListConversations,
+    PurgeExpired {
+        older_than_ms: i64,
+        active_conv_ids: Vec<String>,
+    },
+    MediaGet {
+        hash: String,
+        kind: String,
+    },
+    MediaTouch {
+        hash: String,
+        kind: String,
+        accessed_at: i64,
+    },
+    MediaUpsert {
+        entry: MediaEntry,
+        quota_bytes: u64,
+    },
+    MediaStats,
+    MediaClear {
+        kinds: Option<Vec<String>>,
+        older_than_ms: Option<i64>,
+        all: bool,
+    },
 }
 
 struct WorkerEnvelope {
@@ -595,6 +678,45 @@ pub(crate) fn execute_on_connection(
         }
         StoreCommand::Stats => {
             let result = stats(conn)?;
+            serialize_json(result)
+        }
+        StoreCommand::ListConversations => {
+            let result = list_conversations(conn)?;
+            serialize_json(result)
+        }
+        StoreCommand::PurgeExpired {
+            older_than_ms,
+            active_conv_ids,
+        } => {
+            let result = purge_expired_conversations(conn, older_than_ms, &active_conv_ids)?;
+            serialize_json(result)
+        }
+        StoreCommand::MediaGet { hash, kind } => {
+            let result = media_get(conn, &hash, &kind)?;
+            serialize_json(result)
+        }
+        StoreCommand::MediaTouch {
+            hash,
+            kind,
+            accessed_at,
+        } => {
+            media_touch(conn, &hash, &kind, accessed_at)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        StoreCommand::MediaUpsert { entry, quota_bytes } => {
+            let evicted_paths = media_upsert_and_evict(conn, &entry, quota_bytes)?;
+            serialize_json(evicted_paths)
+        }
+        StoreCommand::MediaStats => {
+            let result = media_stats(conn)?;
+            serialize_json(result)
+        }
+        StoreCommand::MediaClear {
+            kinds,
+            older_than_ms,
+            all,
+        } => {
+            let result = media_clear(conn, kinds.as_deref(), older_than_ms, all)?;
             serialize_json(result)
         }
     }
@@ -1663,6 +1785,304 @@ pub(crate) fn stats(conn: &Connection) -> Result<StorageStats, StoreError> {
         conv_count: conv_count.max(0) as usize,
         draft_count: draft_count.max(0) as usize,
         estimated_message_bytes: estimated_message_bytes.max(0) as usize,
+    })
+}
+
+pub(crate) fn list_conversations(
+    conn: &Connection,
+) -> Result<Vec<CachedConversationSummary>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.conv_id,
+                    cm.kind,
+                    cm.team_id,
+                    COUNT(*) AS msg_count,
+                    COALESCE(SUM(LENGTH(CAST(m.body_json AS BLOB))), 0) AS est_bytes,
+                    COALESCE(cm.last_access, MAX(m.cached_at), 0) AS last_access,
+                    EXISTS(SELECT 1 FROM drafts d WHERE d.conv_id = m.conv_id) AS has_draft
+             FROM messages m
+             LEFT JOIN conv_meta cm ON cm.conv_id = m.conv_id
+             GROUP BY m.conv_id
+             ORDER BY est_bytes DESC, last_access DESC",
+        )
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CachedConversationSummary {
+                conv_id: row.get(0)?,
+                kind: row.get(1)?,
+                team_id: row.get(2)?,
+                message_count: row.get::<_, i64>(3)?.max(0) as usize,
+                estimated_bytes: row.get::<_, i64>(4)?.max(0) as usize,
+                last_access: row.get(5)?,
+                has_draft: row.get::<_, i64>(6)? != 0,
+            })
+        })
+        .map_err(StoreError::from_sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from_sqlite)?;
+    Ok(rows)
+}
+
+/// 清理超过指定截止时间未访问的会话消息缓存，严格保留 drafts 与 team_id 映射。
+pub(crate) fn purge_expired_conversations(
+    conn: &mut Connection,
+    older_than_ms: i64,
+    active_conv_ids: &[String],
+) -> Result<PurgeExpiredResult, StoreError> {
+    let active: HashSet<&str> = active_conv_ids.iter().map(String::as_str).collect();
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    let expired_convs: Vec<(String, usize)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT m.conv_id, COUNT(*) AS cnt, COALESCE(cm.last_access, MAX(m.cached_at), 0) AS la
+                 FROM messages m
+                 LEFT JOIN conv_meta cm ON cm.conv_id = m.conv_id
+                 GROUP BY m.conv_id
+                 HAVING la < ?1",
+            )
+            .map_err(StoreError::from_sqlite)?;
+        let iter = stmt
+            .query_map(params![older_than_ms], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+            })
+            .map_err(StoreError::from_sqlite)?;
+        iter.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from_sqlite)?
+    };
+
+    let mut cleared_conv_count = 0usize;
+    let mut cleared_message_count = 0usize;
+    for (conv_id, msg_count) in expired_convs {
+        if active.contains(conv_id.as_str()) {
+            continue;
+        }
+        tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
+            .map_err(StoreError::from_sqlite)?;
+        tx.execute(
+            "UPDATE conv_meta
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL
+             WHERE conv_id = ?1",
+            params![conv_id],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        cleared_conv_count += 1;
+        cleared_message_count += msg_count;
+    }
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(PurgeExpiredResult {
+        cleared_conv_count,
+        cleared_message_count,
+    })
+}
+
+pub(crate) fn media_get(
+    conn: &Connection,
+    hash: &str,
+    kind: &str,
+) -> Result<Option<MediaEntry>, StoreError> {
+    conn.query_row(
+        "SELECT hash, kind, mime_type, size, path, last_access, ref_count
+         FROM media
+         WHERE hash = ?1 AND kind = ?2",
+        params![hash, kind],
+        |row| {
+            Ok(MediaEntry {
+                hash: row.get(0)?,
+                kind: row.get(1)?,
+                mime_type: row.get(2)?,
+                size: row.get::<_, i64>(3)?.max(0) as u64,
+                path: row.get(4)?,
+                last_access: row.get(5)?,
+                ref_count: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from_sqlite)
+}
+
+pub(crate) fn media_touch(
+    conn: &Connection,
+    hash: &str,
+    kind: &str,
+    accessed_at: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE media SET last_access = ?3 WHERE hash = ?1 AND kind = ?2",
+        params![hash, kind, accessed_at],
+    )
+    .map_err(StoreError::from_sqlite)?;
+    Ok(())
+}
+
+/// 写入或更新媒体缓存记录，并在超出该 kind 配额时执行 LRU 淘汰（优先淘汰 ref_count = 0，再按 last_access 升序）。
+/// 返回需要从磁盘物理删除的文件路径列表。
+pub(crate) fn media_upsert_and_evict(
+    conn: &mut Connection,
+    entry: &MediaEntry,
+    quota_bytes: u64,
+) -> Result<Vec<String>, StoreError> {
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    tx.execute(
+        "INSERT INTO media (hash, kind, mime_type, size, path, last_access, ref_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(hash, kind) DO UPDATE SET
+            mime_type = excluded.mime_type,
+            size = excluded.size,
+            path = excluded.path,
+            last_access = excluded.last_access,
+            ref_count = MAX(media.ref_count, excluded.ref_count)",
+        params![
+            entry.hash,
+            entry.kind,
+            entry.mime_type,
+            entry.size as i64,
+            entry.path,
+            entry.last_access,
+            entry.ref_count,
+        ],
+    )
+    .map_err(StoreError::from_sqlite)?;
+
+    let mut total_bytes: u64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM media WHERE kind = ?1",
+            params![entry.kind],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(StoreError::from_sqlite)?
+        .max(0) as u64;
+
+    let mut evicted_paths = Vec::new();
+    if quota_bytes > 0 && total_bytes > quota_bytes {
+        // 优先淘汰 ref_count = 0 的孤儿记录，仍超限时按 last_access 升序淘汰最久未读记录；不淘汰刚写入的当前条目
+        let candidates: Vec<(String, u64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT hash, size, path
+                     FROM media
+                     WHERE kind = ?1 AND hash != ?2
+                     ORDER BY CASE WHEN ref_count <= 0 THEN 0 ELSE 1 END ASC, last_access ASC",
+                )
+                .map_err(StoreError::from_sqlite)?;
+            let iter = stmt
+                .query_map(params![entry.kind, entry.hash], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(StoreError::from_sqlite)?;
+            iter.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from_sqlite)?
+        };
+
+        for (cand_hash, cand_size, cand_path) in candidates {
+            if total_bytes <= quota_bytes {
+                break;
+            }
+            tx.execute(
+                "DELETE FROM media WHERE hash = ?1 AND kind = ?2",
+                params![cand_hash, entry.kind],
+            )
+            .map_err(StoreError::from_sqlite)?;
+            total_bytes = total_bytes.saturating_sub(cand_size);
+            evicted_paths.push(cand_path);
+        }
+    }
+
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(evicted_paths)
+}
+
+pub(crate) fn media_stats(conn: &Connection) -> Result<MediaStats, StoreError> {
+    let mut result = MediaStats::default();
+    let mut stmt = conn
+        .prepare("SELECT kind, COUNT(*), COALESCE(SUM(size), 0) FROM media GROUP BY kind")
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+                row.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })
+        .map_err(StoreError::from_sqlite)?;
+
+    for item in rows {
+        let (kind, count, bytes) = item.map_err(StoreError::from_sqlite)?;
+        result.total_count += count;
+        result.total_bytes += bytes;
+        match kind.as_str() {
+            "thumb" => result.thumb = MediaKindStats { count, bytes },
+            "image" => result.image = MediaKindStats { count, bytes },
+            "cover" => result.cover = MediaKindStats { count, bytes },
+            "video" => result.video = MediaKindStats { count, bytes },
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn media_clear(
+    conn: &mut Connection,
+    kinds: Option<&[String]>,
+    older_than_ms: Option<i64>,
+    all: bool,
+) -> Result<MediaClearDbResult, StoreError> {
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    let kind_filter: Option<HashSet<&str>> = kinds.map(|ks| ks.iter().map(String::as_str).collect());
+
+    let matched: Vec<(String, String, u64, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT hash, kind, size, path, last_access FROM media")
+            .map_err(StoreError::from_sqlite)?;
+        let iter = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(StoreError::from_sqlite)?;
+        let mut items = Vec::new();
+        for row in iter {
+            let (hash, kind, size, path, last_access) = row.map_err(StoreError::from_sqlite)?;
+            let kind_ok = all
+                || kind_filter
+                    .as_ref()
+                    .is_none_or(|set| set.contains(kind.as_str()));
+            let age_ok = older_than_ms.is_none_or(|cutoff| last_access < cutoff);
+            if kind_ok && age_ok {
+                items.push((hash, kind, size, path));
+            }
+        }
+        items
+    };
+
+    let mut deleted_paths = Vec::with_capacity(matched.len());
+    let mut freed_bytes = 0u64;
+    for (hash, kind, size, path) in matched {
+        tx.execute(
+            "DELETE FROM media WHERE hash = ?1 AND kind = ?2",
+            params![hash, kind],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        freed_bytes += size;
+        deleted_paths.push(path);
+    }
+    let deleted_count = deleted_paths.len();
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(MediaClearDbResult {
+        deleted_paths,
+        deleted_count,
+        freed_bytes,
     })
 }
 

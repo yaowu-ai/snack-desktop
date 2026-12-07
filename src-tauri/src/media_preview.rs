@@ -37,6 +37,14 @@ pub(crate) struct MediaPreviewRequest {
     filename: String,
     kind: MediaKind,
     mime_type: Option<String>,
+    #[serde(default)]
+    original_url: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    original_state: Option<String>,
+    #[serde(default)]
+    local_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -126,12 +134,23 @@ pub(crate) async fn preview(
         }
     });
 
-    let (file, mime, session_token) = if request.url.starts_with("data:") {
+    let (primary_url, fallback_url) = resolve_preferred_preview_url(&request);
+
+    let (file, mime, session_token) = if let Some(local_source) = resolve_safe_local_path(request.local_path.as_deref()) {
+        let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
+        let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
+        let file = build_preview_file_path(&folder, &sanitized_name, ext);
+        if let Err(err) = tokio::fs::copy(&local_source, &file).await {
+            let _ = tokio::fs::remove_dir_all(&folder).await;
+            return Err(format!("LOCAL_PREVIEW_COPY_FAILED: {err}"));
+        }
+        (file, mime, None)
+    } else if primary_url.starts_with("data:") {
         if is_video {
             let _ = tokio::fs::remove_dir_all(&folder).await;
             return Err("UNSUPPORTED_PREVIEW_TYPE".into());
         }
-        let (ext, mime, bytes) = decode_data_image_url(&request.url)?;
+        let (ext, mime, bytes) = decode_data_image_url(primary_url)?;
         let file = build_preview_file_path(&folder, &sanitized_name, ext);
         if let Err(err) = write_bytes(&file, &bytes).await {
             let _ = tokio::fs::remove_dir_all(&folder).await;
@@ -139,7 +158,7 @@ pub(crate) async fn preview(
         }
         (file, mime, None)
     } else {
-        let url = resolve_snack_file_url(&current_url, &request.url)?;
+        let url = resolve_snack_file_url(&current_url, primary_url)?;
         if url.origin() != current_url.origin() {
             let _ = tokio::fs::remove_dir_all(&folder).await;
             return Err("INVALID_PREVIEW_ORIGIN".into());
@@ -155,8 +174,22 @@ pub(crate) async fn preview(
             MAX_IMAGE_BYTES
         };
         if let Err(error) = download(&file, url, &token, limit).await {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err(error);
+            // Smooth fallback to preview URL if original download fails
+            let mut recovered = false;
+            if let Some(fb) = fallback_url {
+                if let Ok(fb_url) = resolve_snack_file_url(&current_url, fb) {
+                    if fb_url.origin() == current_url.origin()
+                        && ensure_supported_file_endpoint(&fb_url).is_ok()
+                        && download(&file, fb_url, &token, limit).await.is_ok()
+                    {
+                        recovered = true;
+                    }
+                }
+            }
+            if !recovered {
+                let _ = tokio::fs::remove_dir_all(&folder).await;
+                return Err(error);
+            }
         }
         let same_session = window.url().ok().is_some_and(|u| {
             u.origin() == current_url.origin()
@@ -969,6 +1002,116 @@ fn create_preview_folder(app: &AppHandle) -> Result<PathBuf, String> {
     let folder = root.join(format!("{}-{id}", std::process::id()));
     std::fs::create_dir(&folder).map_err(|_| "PREVIEW_CACHE_UNAVAILABLE")?;
     Ok(folder)
+}
+
+/// Prefer `original_url` when `original_state == "ready"` (with `preview_url`/`url` as smooth fallback);
+/// otherwise open `preview_url` (or `url`) immediately without blocking on background original upload.
+fn resolve_preferred_preview_url(request: &MediaPreviewRequest) -> (&str, Option<&str>) {
+    let preview = request
+        .preview_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(request.url.as_str());
+    let original = request
+        .original_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ready = request.original_state.as_deref() == Some("ready")
+        || (request.original_state.is_none() && original.is_some());
+    if ready {
+        if let Some(orig) = original {
+            let fallback = if orig != preview { Some(preview) } else { None };
+            return (orig, fallback);
+        }
+    }
+    (preview, None)
+}
+
+fn resolve_safe_local_path(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let path = PathBuf::from(normalized);
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod progressive_preview_tests {
+    use super::*;
+
+    fn req(
+        url: &str,
+        original_url: Option<&str>,
+        preview_url: Option<&str>,
+        original_state: Option<&str>,
+    ) -> MediaPreviewRequest {
+        MediaPreviewRequest {
+            url: url.to_string(),
+            filename: "photo.jpg".to_string(),
+            kind: MediaKind::Image,
+            mime_type: Some("image/jpeg".to_string()),
+            original_url: original_url.map(str::to_string),
+            preview_url: preview_url.map(str::to_string),
+            original_state: original_state.map(str::to_string),
+            local_path: None,
+        }
+    }
+
+    #[test]
+    fn prefers_original_url_when_ready_with_preview_fallback() {
+        let r = req(
+            "/api/snack/files/101/content",
+            Some("/api/snack/files/201/content"),
+            Some("/api/snack/files/101/content"),
+            Some("ready"),
+        );
+        assert_eq!(
+            resolve_preferred_preview_url(&r),
+            ("/api/snack/files/201/content", Some("/api/snack/files/101/content"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_preview_when_original_uploading_or_degraded() {
+        let uploading = req(
+            "/api/snack/files/101/content",
+            Some("/api/snack/files/201/content"),
+            Some("/api/snack/files/101/content"),
+            Some("uploading"),
+        );
+        assert_eq!(
+            resolve_preferred_preview_url(&uploading),
+            ("/api/snack/files/101/content", None)
+        );
+
+        let degraded = req(
+            "/api/snack/files/101/content",
+            None,
+            Some("/api/snack/files/101/content"),
+            Some("degraded"),
+        );
+        assert_eq!(
+            resolve_preferred_preview_url(&degraded),
+            ("/api/snack/files/101/content", None)
+        );
+    }
+
+    #[test]
+    fn rejects_parent_traversal_in_local_path() {
+        assert!(resolve_safe_local_path(Some("../secret.jpg")).is_none());
+        assert!(resolve_safe_local_path(Some("file:///tmp/../secret.jpg")).is_none());
+    }
 }
 
 async fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {

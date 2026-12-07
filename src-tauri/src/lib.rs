@@ -62,6 +62,18 @@ pub fn run() {
                 });
             },
         )
+        .register_asynchronous_uri_scheme_protocol(
+            msgdb::media::MEDIA_CACHE_SCHEME,
+            |ctx, request, responder| {
+                let app = ctx.app_handle().clone();
+                let webview_label = ctx.webview_label().to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response =
+                        msgdb::media::handle_protocol_request(&app, &webview_label, request);
+                    responder.respond(response);
+                });
+            },
+        )
         .plugin(notification_plugin)
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()

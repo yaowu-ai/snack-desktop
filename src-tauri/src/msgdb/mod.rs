@@ -1,4 +1,5 @@
 pub(crate) mod key;
+pub(crate) mod media;
 pub(crate) mod schema;
 pub(crate) mod store;
 
@@ -35,6 +36,10 @@ pub(crate) fn initialize(app: &AppHandle) {
         db_dir,
         Arc::new(SystemKeyringProvider),
         on_recovery,
+    ));
+    app.manage(media::MediaCacheManager::new(
+        media::resolve_media_cache_root(app),
+        Arc::new(media::HttpMediaDownloader),
     ));
 }
 
@@ -287,6 +292,49 @@ struct ClearRequest {
     clear_scope: ClearScope,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgeExpiredRequest {
+    scope: ScopeIdentity,
+    older_than_ms: i64,
+    #[serde(default)]
+    active_conv_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaResolveRequest {
+    scope: ScopeIdentity,
+    hash: String,
+    kind: String,
+    remote_url: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaClearRequest {
+    scope: ScopeIdentity,
+    #[serde(default)]
+    kinds: Option<Vec<String>>,
+    #[serde(default)]
+    older_than_ms: Option<i64>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaImportLocalRequest {
+    scope: ScopeIdentity,
+    hash: String,
+    kind: String,
+    local_path: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(payload: serde_json::Value) -> Result<T, StoreError> {
     serde_json::from_value(payload)
         .map_err(|err| StoreError::new("INVALID_PAYLOAD", err.to_string()))
@@ -470,19 +518,110 @@ pub(crate) async fn handle_bridge_call(
         "msgdb.clear" => {
             let req: ClearRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
-            manager
+            let is_drop = req.clear_scope.drop_db.unwrap_or(false);
+            let res = manager
                 .execute(
                     &scope_key,
                     StoreCommand::Clear {
                         scope: req.clear_scope,
                     },
                 )
-                .await
+                .await?;
+            if is_drop {
+                if let Some(cache) = app.try_state::<media::MediaCacheManager>() {
+                    cache.remove_scope_cache(&scope_key);
+                }
+            }
+            Ok(res)
         }
         "msgdb.stats" => {
             let req: ScopeOnlyRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
+            if let Some(cache) = app.try_state::<media::MediaCacheManager>() {
+                cache.set_active_scope(&scope_key);
+            }
             manager.execute(&scope_key, StoreCommand::Stats).await
+        }
+        "msgdb.listConversations" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            if let Some(cache) = app.try_state::<media::MediaCacheManager>() {
+                cache.set_active_scope(&scope_key);
+            }
+            manager
+                .execute(&scope_key, StoreCommand::ListConversations)
+                .await
+        }
+        "msgdb.purgeExpired" => {
+            let req: PurgeExpiredRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::PurgeExpired {
+                        older_than_ms: req.older_than_ms,
+                        active_conv_ids: req.active_conv_ids,
+                    },
+                )
+                .await
+        }
+        "msgdb.media.resolve" => {
+            let req: MediaResolveRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            let cache = app.state::<media::MediaCacheManager>();
+            cache.set_active_scope(&scope_key);
+            let (resolved_url, cookie_token) =
+                media::resolve_remote_download_auth(window, &req.remote_url)?;
+            let res = cache
+                .resolve_media(
+                    &manager,
+                    &scope_key,
+                    &req.hash,
+                    &req.kind,
+                    &resolved_url,
+                    req.mime_type.as_deref(),
+                    cookie_token,
+                )
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
+        }
+        "msgdb.media.stats" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            let cache = app.state::<media::MediaCacheManager>();
+            cache.set_active_scope(&scope_key);
+            let res = cache.stats(&manager, &scope_key).await?;
+            serde_json::to_value(res)
+                .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
+        }
+        "msgdb.media.clear" => {
+            let req: MediaClearRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            let cache = app.state::<media::MediaCacheManager>();
+            let res = cache
+                .clear(&manager, &scope_key, req.kinds, req.older_than_ms, req.all)
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
+        }
+        "msgdb.media.importLocal" => {
+            let req: MediaImportLocalRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            let cache = app.state::<media::MediaCacheManager>();
+            cache.set_active_scope(&scope_key);
+            let res = cache
+                .import_local(
+                    &manager,
+                    &scope_key,
+                    &req.hash,
+                    &req.kind,
+                    &req.local_path,
+                    req.mime_type.as_deref(),
+                )
+                .await?;
+            serde_json::to_value(res)
+                .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
         _ => Err(StoreError::new(
             "METHOD_OR_API_UNSUPPORTED",
@@ -1033,5 +1172,355 @@ mod tests {
             assert!(!db_path.exists());
             assert!(keys.get_raw(&valid_key).is_none());
         });
+    }
+
+    #[test]
+    fn schema_v1_to_v2_migration_preserves_messages_and_drafts() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "d".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let hex_key = generate_hex_key();
+        keys.set_raw(&scope_key, &hex_key);
+
+        // 模拟 Iter 4 上线时的 user_version = 1 数据库（不含 media 表）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA key = \"x'{hex_key}'\";
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE messages (
+                    conv_id TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 0, sender_id TEXT NOT NULL DEFAULT '',
+                    is_mine INTEGER NOT NULL DEFAULT 0, message_role TEXT NOT NULL DEFAULT 'user',
+                    message_type TEXT NOT NULL DEFAULT 'text', state TEXT NOT NULL DEFAULT 'completed',
+                    create_time TEXT NOT NULL DEFAULT '', body_json TEXT NOT NULL,
+                    layout_json TEXT, cached_at INTEGER NOT NULL, PRIMARY KEY (conv_id, id)
+                 );
+                 CREATE TABLE conv_meta (
+                    conv_id TEXT PRIMARY KEY, kind TEXT, team_id TEXT UNIQUE,
+                    local_min_seq INTEGER NOT NULL DEFAULT 0, local_max_seq INTEGER NOT NULL DEFAULT 0,
+                    has_more_older INTEGER NOT NULL DEFAULT 0, last_access INTEGER NOT NULL DEFAULT 0,
+                    last_read_seq INTEGER, legacy_min_id TEXT
+                 );
+                 CREATE TABLE drafts (
+                    conv_id TEXT PRIMARY KEY, editor_json TEXT, plain_text TEXT NOT NULL DEFAULT '',
+                    input_v2_json TEXT, quote_json TEXT, attachments_json TEXT,
+                    skill_tags_json TEXT, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE recall_editable (
+                    conv_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, editor_json TEXT,
+                    plain_text TEXT NOT NULL DEFAULT '', input_v2_json TEXT, quote_json TEXT,
+                    recalled_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+                 );
+                 INSERT INTO messages (conv_id, id, seq, version, body_json, cached_at)
+                 VALUES ('c1', '100', 1, 1, '{{\"content\":\"keep me\"}}', 1000);
+                 INSERT INTO drafts (conv_id, plain_text, updated_at)
+                 VALUES ('c1', 'important draft', 2000);
+                 PRAGMA user_version = 1;"
+            ))
+            .unwrap();
+        }
+
+        // 通过 open_or_recover 平滑迁移至 user_version = 2
+        let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovered.is_none());
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+
+        // 原有消息与草稿完好无损
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].body["content"], "keep me");
+        assert_eq!(
+            get_draft(&conn, "c1").unwrap().unwrap().plain_text,
+            "important draft"
+        );
+
+        // media 表已创建且可正常查询统计
+        let mstats = super::store::media_stats(&conn).unwrap();
+        assert_eq!(mstats.total_count, 0);
+    }
+
+    struct MockMediaDownloader {
+        calls: std::sync::atomic::AtomicUsize,
+        payload: Vec<u8>,
+        delay_ms: u64,
+    }
+
+    impl media::MediaDownloader for MockMediaDownloader {
+        fn download_to_file(
+            &self,
+            _url: String,
+            _cookie_token: Option<String>,
+            dest: PathBuf,
+            _max_bytes: u64,
+        ) -> media::DownloadFuture {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bytes = self.payload.clone();
+            let delay = self.delay_ms;
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                tokio::fs::write(&dest, &bytes).await.map_err(|e| e.to_string())?;
+                Ok(media::DownloadedMedia {
+                    size: bytes.len() as u64,
+                    mime_type: "image/png".to_string(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn media_resolve_singleflight_atomic_write_and_lru_eviction() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let db_dir = TempDir::new().unwrap();
+            let cache_dir = TempDir::new().unwrap();
+            let keys = Arc::new(MockKeyProvider::default());
+            let db = Arc::new(MsgDbManager::new(
+                db_dir.path().to_path_buf(),
+                keys,
+                Arc::new(|_, _| {}),
+            ));
+            let downloader = Arc::new(MockMediaDownloader {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                payload: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6],
+                delay_ms: 40,
+            });
+            let cache = Arc::new(media::MediaCacheManager::new(
+                cache_dir.path().to_path_buf(),
+                downloader.clone(),
+            ));
+            let scope_key = "e".repeat(32);
+            let hash1 = blake3::hash(b"same-image-bytes").to_hex().to_string();
+
+            // 1. 并发 10 次 resolve 同一个 blake3，仅发起 1 次网络下载
+            let mut handles = Vec::new();
+            for _ in 0..10 {
+                let db_c = Arc::clone(&db);
+                let cache_c = Arc::clone(&cache);
+                let scope_c = scope_key.clone();
+                let hash_c = hash1.clone();
+                handles.push(tokio::spawn(async move {
+                    cache_c
+                        .resolve_media(
+                            &db_c,
+                            &scope_c,
+                            &hash_c,
+                            "image",
+                            "https://cdn.example.com/img.png",
+                            Some("image/png"),
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                }));
+            }
+            let mut results = Vec::new();
+            for h in handles {
+                results.push(h.await.unwrap());
+            }
+            assert_eq!(downloader.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(results.len(), 10);
+            let expected_path = PathBuf::from(&results[0].local_path);
+            assert!(expected_path.is_file());
+            assert_eq!(fs::read(&expected_path).unwrap(), downloader.payload);
+
+            // 验证缓存目录中仅存 1 份物理文件且无 .tmp. 残留
+            let entries: Vec<_> = fs::read_dir(cache_dir.path().join(&scope_key).join("image"))
+                .unwrap()
+                .flatten()
+                .collect();
+            assert_eq!(entries.len(), 1);
+
+            // 2. 再次 resolve 命中本地缓存，不再触发下载
+            let hit_res = cache
+                .resolve_media(
+                    &db,
+                    &scope_key,
+                    &hash1,
+                    "image",
+                    "https://cdn.example.com/img.png",
+                    Some("image/png"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(hit_res.hit);
+            assert_eq!(downloader.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 3. 测试 LRU 淘汰：设置 image 配额为 20 字节（每个文件 10 字节，最多留 2 个）
+            // 先手动将 hash1 标为 ref_count = 1，再插入一个 ref_count = 0 的孤儿和第三个文件，应优先淘汰孤儿
+            cache.set_quota_for_test("image", 20);
+            let orphan_hash = blake3::hash(b"orphan-image").to_hex().to_string();
+            let orphan_path = cache.build_file_path(&scope_key, "image", &orphan_hash, "png");
+            fs::write(&orphan_path, &downloader.payload).unwrap();
+            db.execute(
+                &scope_key,
+                StoreCommand::MediaUpsert {
+                    entry: super::store::MediaEntry {
+                        hash: orphan_hash.clone(),
+                        kind: "image".to_string(),
+                        mime_type: "image/png".to_string(),
+                        size: 10,
+                        path: orphan_path.to_string_lossy().to_string(),
+                        last_access: 9_999_999_999_999, // 访问时间更新，但 ref_count = 0 应优先淘汰
+                        ref_count: 0,
+                    },
+                    quota_bytes: 20,
+                },
+            )
+            .await
+            .unwrap();
+
+            let hash3 = blake3::hash(b"third-image").to_hex().to_string();
+            let res3 = cache
+                .resolve_media(
+                    &db,
+                    &scope_key,
+                    &hash3,
+                    "image",
+                    "https://cdn.example.com/3.png",
+                    Some("image/png"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(PathBuf::from(&res3.local_path).is_file());
+            assert!(!orphan_path.exists(), "ref_count=0 orphan must be evicted first");
+            assert!(expected_path.exists(), "referenced hash1 must remain");
+
+            let mstats = cache.stats(&db, &scope_key).await.unwrap();
+            assert_eq!(mstats.image.count, 2);
+            assert_eq!(mstats.image.bytes, 20);
+        });
+    }
+
+    #[test]
+    fn media_protocol_range_and_purge_expired_preserve_drafts() {
+        let scope_key = "f".repeat(32);
+        let hash = blake3::hash(b"video-content-0123456789").to_hex().to_string();
+
+        // 1. 协议 URI 解析兼容 macOS/Linux 与 Windows 格式，拒绝非法输入
+        let mac_uri: tauri::http::Uri = format!("snack-media-cache://{scope_key}/video/{hash}")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            media::parse_protocol_uri(&mac_uri),
+            Some((scope_key.clone(), "video".to_string(), hash.clone()))
+        );
+        let win_uri: tauri::http::Uri =
+            format!("http://snack-media-cache.localhost/{scope_key}/video/{hash}")
+                .parse()
+                .unwrap();
+        assert_eq!(
+            media::parse_protocol_uri(&win_uri),
+            Some((scope_key.clone(), "video".to_string(), hash.clone()))
+        );
+        let bad_uri: tauri::http::Uri = format!("snack-media-cache://{scope_key}/../etc/{hash}")
+            .parse()
+            .unwrap();
+        assert!(media::parse_protocol_uri(&bad_uri).is_none());
+
+        // 2. HTTP Range 206 分段读取
+        let tmp = TempDir::new().unwrap();
+        let video_file = tmp.path().join("sample.mp4");
+        fs::write(&video_file, b"0123456789abcdefghij").unwrap();
+        let resp = media::serve_cached_media_file(
+            &video_file,
+            "video/mp4",
+            true,
+            &tauri::http::Method::GET,
+            Some(Ok("bytes=4-9")),
+        );
+        assert_eq!(resp.status(), 206);
+        assert_eq!(resp.body().as_slice(), b"456789");
+
+        // 3. 7/30 天自动清理与一键清理严格保留 drafts
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        set_meta(
+            &mut conn,
+            "old_conv",
+            ConvMetaPatch {
+                last_access: Some(1_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_meta(
+            &mut conn,
+            "fresh_conv",
+            ConvMetaPatch {
+                last_access: Some(100_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_messages(&mut conn, "old_conv", vec![make_message("old_conv", "1", 1, 1, "old")]).unwrap();
+        upsert_messages(&mut conn, "fresh_conv", vec![make_message("fresh_conv", "2", 1, 1, "new")]).unwrap();
+        save_draft(
+            &conn,
+            "old_conv",
+            StoredDraft {
+                conv_id: "old_conv".to_string(),
+                editor_json: None,
+                plain_text: "never delete my draft".to_string(),
+                input_v2: None,
+                quote: None,
+                attachments: None,
+                skill_tags: None,
+                updated_at: 500,
+            },
+        )
+        .unwrap();
+
+        let purged = super::store::purge_expired_conversations(&mut conn, 50_000, &[]).unwrap();
+        assert_eq!(purged.cleared_conv_count, 1);
+        assert_eq!(purged.cleared_message_count, 1);
+        assert_eq!(stats(&conn).unwrap().message_count, 1);
+        assert_eq!(
+            get_draft(&conn, "old_conv").unwrap().unwrap().plain_text,
+            "never delete my draft"
+        );
+
+        // 一键清理所有消息缓存同样保留草稿
+        super::store::clear(
+            &mut conn,
+            &ClearScope {
+                all: Some(true),
+                drop_db: None,
+                conv_id: None,
+                kind: Some("messages".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(stats(&conn).unwrap().message_count, 0);
+        assert_eq!(
+            get_draft(&conn, "old_conv").unwrap().unwrap().plain_text,
+            "never delete my draft"
+        );
     }
 }

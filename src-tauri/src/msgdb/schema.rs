@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 1;
+pub(crate) const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS messages (
@@ -63,6 +63,20 @@ CREATE TABLE IF NOT EXISTS recall_editable (
 CREATE INDEX IF NOT EXISTS idx_recall_editable_expires_at ON recall_editable (expires_at);
 "#;
 
+const SCHEMA_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS media (
+    hash TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    last_access INTEGER NOT NULL,
+    ref_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hash, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_media_kind_access ON media (kind, last_access);
+"#;
+
 #[derive(Debug)]
 pub(crate) enum SchemaInitError {
     /// 密钥错误、文件头损坏或降级（user_version > SCHEMA_VERSION），允许删库重建。
@@ -108,9 +122,15 @@ pub(crate) fn configure_and_migrate(
     )
     .map_err(classify_sqlite_error)?;
 
-    if user_version < SCHEMA_VERSION {
+    if user_version < 1 {
         conn.execute_batch(SCHEMA_V1_SQL)
             .map_err(classify_sqlite_error)?;
+    }
+    if user_version < 2 {
+        conn.execute_batch(SCHEMA_V2_SQL)
+            .map_err(classify_sqlite_error)?;
+    }
+    if user_version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(classify_sqlite_error)?;
     }

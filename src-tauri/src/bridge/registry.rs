@@ -166,6 +166,54 @@ const METHODS: &[BridgeMethodRegistration] = &[
     },
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "msgdb.listConversations",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_list_conversations_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.purgeExpired",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_purge_expired_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.media.resolve",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_media_resolve_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.media.stats",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_media_stats_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.media.clear",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_media_clear_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.media.importLocal",
+            introduced_contract_revision: 11,
+            api_versions: &[1],
+        },
+        handler: msgdb_media_import_local_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "media.preview",
             introduced_contract_revision: 9,
             api_versions: &[1],
@@ -400,6 +448,48 @@ fn msgdb_clear_handler(context: BridgeContext, payload: serde_json::Value) -> Br
 
 fn msgdb_stats_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
     msgdb_dispatch(context, "msgdb.stats", payload)
+}
+
+fn msgdb_list_conversations_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.listConversations", payload)
+}
+
+fn msgdb_purge_expired_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.purgeExpired", payload)
+}
+
+fn msgdb_media_resolve_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.media.resolve", payload)
+}
+
+fn msgdb_media_stats_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.media.stats", payload)
+}
+
+fn msgdb_media_clear_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.media.clear", payload)
+}
+
+fn msgdb_media_import_local_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.media.importLocal", payload)
 }
 
 fn video_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
@@ -788,7 +878,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 32);
+        assert_eq!(descriptors().len(), 38);
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
@@ -810,6 +900,18 @@ mod tests {
         ] {
             let reg = find(msgdb_method).expect(msgdb_method);
             assert_eq!(reg.descriptor.introduced_contract_revision, 10);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
+        for v11_method in [
+            "msgdb.listConversations",
+            "msgdb.purgeExpired",
+            "msgdb.media.resolve",
+            "msgdb.media.stats",
+            "msgdb.media.clear",
+            "msgdb.media.importLocal",
+        ] {
+            let reg = find(v11_method).expect(v11_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 11);
             assert_eq!(reg.descriptor.api_versions, &[1]);
         }
         assert!(find("media.preview").is_some());
