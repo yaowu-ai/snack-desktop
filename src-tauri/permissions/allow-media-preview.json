@@ -9,7 +9,8 @@
           "media_preview_get_state",
           "media_preview_download",
           "media_preview_open_external",
-          "media_preview_close"
+          "media_preview_close",
+          "media_preview_report_dimensions"
         ],
         "deny": []
       }

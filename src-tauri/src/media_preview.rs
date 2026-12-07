@@ -4,7 +4,8 @@ use reqwest::header::{COOKIE, LOCATION};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::io::AsyncWriteExt;
@@ -22,6 +23,7 @@ const MAX_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 2048 * 1024 * 1024;
 const MAX_DATA_URL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MEDIA_DIMENSION: u32 = 65_535;
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,6 +47,10 @@ pub(crate) struct MediaPreviewRequest {
     original_state: Option<String>,
     #[serde(default)]
     local_path: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -63,6 +69,15 @@ pub(crate) struct MediaPreviewLabels {
     zoom_in: &'static str,
     zoom_out: &'static str,
     zoom_reset: &'static str,
+    load_failed: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum MediaLoadStatus {
+    Loading,
+    Ready,
+    Error(String),
 }
 
 #[derive(Clone)]
@@ -72,27 +87,71 @@ struct ActiveMediaItem {
     mime: String,
     is_video: bool,
     version: u64,
+    request_id: u64,
+    status: MediaLoadStatus,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    hint_size: Option<(u32, u32)>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    resized_for_actual: bool,
     opened_externally: bool,
     source_label: String,
 }
 
-#[derive(Default)]
 pub(crate) struct MediaPreviewState {
     active: Mutex<Option<ActiveMediaItem>>,
+    active_request_id: AtomicU64,
+    next_request_id: AtomicU64,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     next_version: Mutex<u64>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    programmatic_move: Arc<AtomicBool>,
+}
+
+impl Default for MediaPreviewState {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+            active_request_id: AtomicU64::new(0),
+            next_request_id: AtomicU64::new(1),
+            next_version: Mutex::new(0),
+            programmatic_move: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MediaPreviewWindowState {
+    status: &'static str,
+    request_id: u64,
     media_url: Option<String>,
+    error_message: Option<String>,
     is_video: bool,
     labels: MediaPreviewLabels,
 }
 
+enum MediaLoadSource {
+    LocalFile {
+        source_path: PathBuf,
+    },
+    DataUrl {
+        raw_url: String,
+    },
+    RemoteUrl {
+        url: tauri::Url,
+        fallback_url: Option<tauri::Url>,
+        token: String,
+        current_url: tauri::Url,
+        limit: u64,
+    },
+}
+
 pub(crate) fn initialize(app: &AppHandle) {
     app.manage(MediaPreviewState::default());
+    #[cfg(target_os = "macos")]
+    {
+        *MAC_APP_HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+    }
 }
 
 fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
@@ -104,6 +163,7 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             zoom_in: "放大",
             zoom_out: "缩小",
             zoom_reset: "重置缩放",
+            load_failed: "加载失败",
         },
         Locale::En => MediaPreviewLabels {
             open_external: "Open with System App",
@@ -112,12 +172,40 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             zoom_in: "Zoom In",
             zoom_out: "Zoom Out",
             zoom_reset: "Reset Zoom",
+            load_failed: "Failed to load",
         },
     }
 }
 
-/// Authenticate using the main WebView, download/decode media to a private cache directory,
-/// and show it in a pure native preview window (macOS AppKit/AVKit; Windows lightweight shell).
+fn normalize_hint_size(width: Option<u32>, height: Option<u32>) -> Option<(u32, u32)> {
+    match (width, height) {
+        (Some(w), Some(h))
+            if w > 0 && h > 0 && w <= MAX_MEDIA_DIMENSION && h <= MAX_MEDIA_DIMENSION =>
+        {
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn is_request_current(app: &AppHandle, request_id: u64) -> bool {
+    app.try_state::<MediaPreviewState>()
+        .is_some_and(|state| state.active_request_id.load(Ordering::SeqCst) == request_id)
+}
+
+fn invalidate_request_id(app: &AppHandle, request_id: u64) {
+    if let Some(state) = app.try_state::<MediaPreviewState>() {
+        let _ = state.active_request_id.compare_exchange(
+            request_id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+/// Immediately open the native preview container in a loading state with the target size/position,
+/// then download/decode the media in the background and transition to the ready state.
 pub(crate) async fn preview(
     app: AppHandle,
     window: WebviewWindow,
@@ -126,6 +214,7 @@ pub(crate) async fn preview(
     let current_url = window.url().map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
     let folder = create_preview_folder(&app)?;
     let is_video = request.kind == MediaKind::Video;
+    let hint_size = normalize_hint_size(request.width, request.height);
     let sanitized_name = sanitize_filename(&request.filename).unwrap_or_else(|_| {
         if is_video {
             "video.mp4".to_string()
@@ -136,103 +225,240 @@ pub(crate) async fn preview(
 
     let (primary_url, fallback_url) = resolve_preferred_preview_url(&request);
 
-    let (file, mime, session_token) = if let Some(local_source) = resolve_safe_local_path(request.local_path.as_deref()) {
-        let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
-        let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
-        let file = build_preview_file_path(&folder, &sanitized_name, ext);
-        if let Err(err) = tokio::fs::copy(&local_source, &file).await {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err(format!("LOCAL_PREVIEW_COPY_FAILED: {err}"));
-        }
-        (file, mime, None)
-    } else if primary_url.starts_with("data:") {
-        if is_video {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err("UNSUPPORTED_PREVIEW_TYPE".into());
-        }
-        let (ext, mime, bytes) = decode_data_image_url(primary_url)?;
-        let file = build_preview_file_path(&folder, &sanitized_name, ext);
-        if let Err(err) = write_bytes(&file, &bytes).await {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err(err);
-        }
-        (file, mime, None)
-    } else {
-        let url = resolve_snack_file_url(&current_url, primary_url)?;
-        if url.origin() != current_url.origin() {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err("INVALID_PREVIEW_ORIGIN".into());
-        }
-        ensure_supported_file_endpoint(&url)?;
-        let token = read_auth_token_cookie(&window, url.clone())?;
-        let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
-        let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
-        let file = build_preview_file_path(&folder, &sanitized_name, ext);
-        let limit = if is_video {
-            MAX_VIDEO_BYTES
-        } else {
-            MAX_IMAGE_BYTES
-        };
-        if let Err(error) = download(&file, url, &token, limit).await {
-            // Smooth fallback to preview URL if original download fails
-            let mut recovered = false;
-            if let Some(fb) = fallback_url {
-                if let Ok(fb_url) = resolve_snack_file_url(&current_url, fb) {
-                    if fb_url.origin() == current_url.origin()
-                        && ensure_supported_file_endpoint(&fb_url).is_ok()
-                        && download(&file, fb_url, &token, limit).await.is_ok()
-                    {
-                        recovered = true;
-                    }
-                }
+    let (file, mime, source) =
+        if let Some(local_source) = resolve_safe_local_path(request.local_path.as_deref()) {
+            let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
+            let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
+            let file = build_preview_file_path(&folder, &sanitized_name, ext);
+            (
+                file,
+                mime,
+                MediaLoadSource::LocalFile {
+                    source_path: local_source,
+                },
+            )
+        } else if primary_url.starts_with("data:") {
+            if is_video {
+                let _ = tokio::fs::remove_dir_all(&folder).await;
+                return Err("UNSUPPORTED_PREVIEW_TYPE".into());
             }
-            if !recovered {
+            let (ext, mime) = match parse_data_image_header(primary_url) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = tokio::fs::remove_dir_all(&folder).await;
+                    return Err(error);
+                }
+            };
+            let file = build_preview_file_path(&folder, &sanitized_name, ext);
+            (
+                file,
+                mime,
+                MediaLoadSource::DataUrl {
+                    raw_url: primary_url.to_string(),
+                },
+            )
+        } else {
+            let url = match resolve_snack_file_url(&current_url, primary_url) {
+                Ok(url) => url,
+                Err(error) => {
+                    let _ = tokio::fs::remove_dir_all(&folder).await;
+                    return Err(error);
+                }
+            };
+            if url.origin() != current_url.origin() {
+                let _ = tokio::fs::remove_dir_all(&folder).await;
+                return Err("INVALID_PREVIEW_ORIGIN".into());
+            }
+            if let Err(error) = ensure_supported_file_endpoint(&url) {
                 let _ = tokio::fs::remove_dir_all(&folder).await;
                 return Err(error);
             }
-        }
-        let same_session = window.url().ok().is_some_and(|u| {
-            u.origin() == current_url.origin()
-                && read_auth_token_cookie(&window, u).ok().as_deref() == Some(token.as_str())
-        });
-        if !same_session {
-            let _ = tokio::fs::remove_dir_all(&folder).await;
-            return Err("PREVIEW_SESSION_CHANGED".into());
-        }
-        (file, mime, Some(token))
+            let token = match read_auth_token_cookie(&window, url.clone()) {
+                Ok(token) => token,
+                Err(error) => {
+                    let _ = tokio::fs::remove_dir_all(&folder).await;
+                    return Err(error);
+                }
+            };
+            let resolved_fallback_url = fallback_url
+                .and_then(|fb| resolve_snack_file_url(&current_url, fb).ok())
+                .filter(|fb_url| {
+                    fb_url.origin() == current_url.origin()
+                        && ensure_supported_file_endpoint(fb_url).is_ok()
+                });
+            let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
+            let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
+            let file = build_preview_file_path(&folder, &sanitized_name, ext);
+            let limit = if is_video {
+                MAX_VIDEO_BYTES
+            } else {
+                MAX_IMAGE_BYTES
+            };
+            (
+                file,
+                mime,
+                MediaLoadSource::RemoteUrl {
+                    url,
+                    fallback_url: resolved_fallback_url,
+                    token,
+                    current_url,
+                    limit,
+                },
+            )
+        };
+
+    let request_id = {
+        let state = app.state::<MediaPreviewState>();
+        let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
+        state.active_request_id.store(id, Ordering::SeqCst);
+        id
     };
 
     let labels = labels_for_locale(crate::i18n::snapshot(&app).locale);
-    let opened = open_native_viewer(
+    let preview_id = folder
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    if let Err(error) = begin_native_viewer(
         app.clone(),
         window.clone(),
+        request_id,
         file.clone(),
         sanitized_name,
         mime,
         is_video,
-        labels,
+        hint_size,
+        labels.clone(),
     )
-    .await;
-
-    if let Err(error) = opened {
+    .await
+    {
+        invalidate_request_id(&app, request_id);
         let _ = tokio::fs::remove_dir_all(&folder).await;
         return Err(error);
     }
 
-    if let Some(token) = session_token {
-        watch_session(app, window, token, file);
-    }
+    let bg_app = app.clone();
+    let bg_window = window.clone();
+    let bg_file = file.clone();
+    let bg_folder = folder.clone();
+    let load_failed_label = labels.load_failed;
+    tauri::async_runtime::spawn(async move {
+        let session_token = match source {
+            MediaLoadSource::LocalFile { source_path } => {
+                if tokio::fs::copy(&source_path, &bg_file).await.is_err() {
+                    if is_request_current(&bg_app, request_id) {
+                        fail_native_viewer(&bg_app, request_id, load_failed_label);
+                    }
+                    let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                    return;
+                }
+                None
+            }
+            MediaLoadSource::DataUrl { raw_url } => {
+                let decode_result = tokio::task::spawn_blocking(move || decode_data_image_url(&raw_url))
+                    .await
+                    .map_err(|_| "PREVIEW_DOWNLOAD_FAILED".to_string())
+                    .and_then(|res| res);
+                let bytes = match decode_result {
+                    Ok((_, _, bytes)) => bytes,
+                    Err(_) => {
+                        if is_request_current(&bg_app, request_id) {
+                            fail_native_viewer(&bg_app, request_id, load_failed_label);
+                        }
+                        let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                        return;
+                    }
+                };
+                if !is_request_current(&bg_app, request_id) {
+                    let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                    return;
+                }
+                if write_bytes(&bg_file, &bytes).await.is_err() {
+                    if is_request_current(&bg_app, request_id) {
+                        fail_native_viewer(&bg_app, request_id, load_failed_label);
+                    }
+                    let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                    return;
+                }
+                None
+            }
+            MediaLoadSource::RemoteUrl {
+                url,
+                fallback_url,
+                token,
+                current_url,
+                limit,
+            } => {
+                if download(&bg_file, url, &token, limit, &bg_app, request_id)
+                    .await
+                    .is_err()
+                {
+                    let recovered = if let Some(fb_url) = fallback_url {
+                        is_request_current(&bg_app, request_id)
+                            && download(&bg_file, fb_url, &token, limit, &bg_app, request_id)
+                                .await
+                                .is_ok()
+                    } else {
+                        false
+                    };
+                    if !recovered {
+                        if is_request_current(&bg_app, request_id) {
+                            fail_native_viewer(&bg_app, request_id, load_failed_label);
+                        }
+                        let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                        return;
+                    }
+                }
+                if !is_request_current(&bg_app, request_id) {
+                    let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                    return;
+                }
+                let same_session = bg_window.url().ok().is_some_and(|u| {
+                    u.origin() == current_url.origin()
+                        && read_auth_token_cookie(&bg_window, u).ok().as_deref()
+                            == Some(token.as_str())
+                });
+                if !same_session {
+                    if is_request_current(&bg_app, request_id) {
+                        close_all(&bg_app);
+                    }
+                    let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+                    return;
+                }
+                Some(token)
+            }
+        };
+
+        if !is_request_current(&bg_app, request_id) {
+            let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+            return;
+        }
+
+        let shown = finish_native_viewer(bg_app.clone(), request_id, bg_file.clone(), is_video)
+            .await
+            .unwrap_or(false);
+        if !shown {
+            let _ = tokio::fs::remove_dir_all(&bg_folder).await;
+            return;
+        }
+
+        if let Some(token) = session_token {
+            watch_session(bg_app, bg_window, token, bg_file);
+        }
+    });
+
     Ok(MediaPreviewResult {
         status: "opened",
-        preview_id: folder
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
+        preview_id,
     })
 }
 
 pub(crate) fn close_all(app: &AppHandle) {
+    if let Some(state) = app.try_state::<MediaPreviewState>() {
+        state.active_request_id.store(0, Ordering::SeqCst);
+    }
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -322,6 +548,9 @@ fn dock_to_source(source: &WebviewWindow, file: &Path) -> Result<(), String> {
 static MAC_DOCK_TARGET: Mutex<Option<(WebviewWindow, PathBuf)>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
+static MAC_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
 extern "C" fn dock_mac_preview() -> bool {
     let target = MAC_DOCK_TARGET
         .lock()
@@ -331,35 +560,51 @@ extern "C" fn dock_mac_preview() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-async fn open_native_viewer(
+extern "C" fn on_mac_preview_closed(request_id: u64) {
+    if let Some(app) = MAC_APP_HANDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        invalidate_request_id(&app, request_id);
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn begin_native_viewer(
     app: AppHandle,
     main_window: WebviewWindow,
+    request_id: u64,
     file: PathBuf,
     filename: String,
     _mime: String,
     is_video: bool,
+    hint_size: Option<(u32, u32)>,
     labels: MediaPreviewLabels,
 ) -> Result<(), String> {
-    use std::ffi::CString;
+    use std::ffi::{c_void, CString};
     extern "C" {
-        fn snack_open_media_preview(
-            file_path: *const std::ffi::c_char,
+        fn snack_begin_media_preview(
+            request_id: u64,
             filename: *const std::ffi::c_char,
             state_path: *const std::ffi::c_char,
             is_video: bool,
+            hint_width: u32,
+            hint_height: u32,
+            host_ns_window: *mut c_void,
             open_external_label: *const std::ffi::c_char,
             download_label: *const std::ffi::c_char,
             zoom_in_label: *const std::ffi::c_char,
             zoom_out_label: *const std::ffi::c_char,
             zoom_reset_label: *const std::ffi::c_char,
             dock_label: *const std::ffi::c_char,
+            load_failed_label: *const std::ffi::c_char,
             dock: extern "C" fn() -> bool,
+            close_callback: extern "C" fn(u64),
         ) -> bool;
     }
 
     let state_path = crate::window_state::media_preview_state_path(&app);
-    let c_file =
-        CString::new(file.to_string_lossy().as_bytes()).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_name = CString::new(filename.as_bytes()).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_state = CString::new(state_path.to_string_lossy().as_bytes())
         .map_err(|_| "PREVIEW_PATH_INVALID")?;
@@ -369,22 +614,32 @@ async fn open_native_viewer(
     let c_zoom_in = CString::new(labels.zoom_in).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_zoom_out = CString::new(labels.zoom_out).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_zoom_reset = CString::new(labels.zoom_reset).map_err(|_| "PREVIEW_PATH_INVALID")?;
+    let c_load_failed = CString::new(labels.load_failed).map_err(|_| "PREVIEW_PATH_INVALID")?;
+    let (hint_width, hint_height) = hint_size.unwrap_or((0, 0));
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
+        let host_ns_window = main_window
+            .ns_window()
+            .unwrap_or(std::ptr::null_mut());
         let ok = unsafe {
-            snack_open_media_preview(
-                c_file.as_ptr(),
+            snack_begin_media_preview(
+                request_id,
                 c_name.as_ptr(),
                 c_state.as_ptr(),
                 is_video,
+                hint_width,
+                hint_height,
+                host_ns_window,
                 c_open.as_ptr(),
                 c_download.as_ptr(),
                 c_zoom_in.as_ptr(),
                 c_zoom_out.as_ptr(),
                 c_zoom_reset.as_ptr(),
                 c_dock.as_ptr(),
+                c_load_failed.as_ptr(),
                 dock_mac_preview,
+                on_mac_preview_closed,
             )
         };
         if ok {
@@ -401,17 +656,59 @@ async fn open_native_viewer(
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn finish_native_viewer(
+    app: AppHandle,
+    request_id: u64,
+    file: PathBuf,
+    is_video: bool,
+) -> Result<bool, String> {
+    use std::ffi::CString;
+    extern "C" {
+        fn snack_finish_media_preview(
+            request_id: u64,
+            file_path: *const std::ffi::c_char,
+            is_video: bool,
+        ) -> bool;
+    }
+
+    let c_file =
+        CString::new(file.to_string_lossy().as_bytes()).map_err(|_| "PREVIEW_PATH_INVALID")?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let ok = unsafe { snack_finish_media_preview(request_id, c_file.as_ptr(), is_video) };
+        let _ = sender.send(ok);
+    })
+    .map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
+    Ok(receiver.await.unwrap_or(false))
+}
+
+#[cfg(target_os = "macos")]
+fn fail_native_viewer(app: &AppHandle, request_id: u64, message: &'static str) {
+    use std::ffi::CString;
+    extern "C" {
+        fn snack_fail_media_preview(request_id: u64, message: *const std::ffi::c_char);
+    }
+    if let Ok(c_msg) = CString::new(message) {
+        let _ = app.run_on_main_thread(move || unsafe {
+            snack_fail_media_preview(request_id, c_msg.as_ptr());
+        });
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
-async fn open_native_viewer(
+async fn begin_native_viewer(
     app: AppHandle,
     main_window: WebviewWindow,
+    request_id: u64,
     file: PathBuf,
     filename: String,
     mime: String,
     is_video: bool,
+    hint_size: Option<(u32, u32)>,
     _labels: MediaPreviewLabels,
 ) -> Result<(), String> {
-    let previous = {
+    let (previous, programmatic_move) = {
         let state = app.state::<MediaPreviewState>();
         let version = {
             let mut next = state.next_version.lock().unwrap_or_else(|e| e.into_inner());
@@ -419,15 +716,20 @@ async fn open_native_viewer(
             *next
         };
         let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.replace(ActiveMediaItem {
+        let prev = active.replace(ActiveMediaItem {
             path: file,
             filename,
             mime,
             is_video,
             version,
+            request_id,
+            status: MediaLoadStatus::Loading,
+            hint_size,
+            resized_for_actual: false,
             opened_externally: false,
             source_label: main_window.label().to_owned(),
-        })
+        });
+        (prev, Arc::clone(&state.programmatic_move))
     };
 
     if let Some(prev) = previous {
@@ -439,6 +741,13 @@ async fn open_native_viewer(
     }
 
     if let Some(existing) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) {
+        crate::window_state::media_preview_resize_keeping_center(
+            &app,
+            &existing,
+            Some(&main_window),
+            hint_size,
+            &programmatic_move,
+        );
         let _ =
             existing.eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
         let _ = existing.show();
@@ -446,8 +755,8 @@ async fn open_native_viewer(
         return Ok(());
     }
 
-    let geometry = crate::window_state::image_preview_geometry(&app, &main_window);
-    let size = geometry.map_or(tauri::LogicalSize::new(960., 720.), |g| g.size);
+    let frame = crate::window_state::media_preview_frame_for_open(&app, &main_window, hint_size);
+    let size = frame.map_or(tauri::LogicalSize::new(640., 480.), |f| f.logical_size);
     let url = tauri::Url::parse(&format!("{MEDIA_PREVIEW_SCHEME}://localhost/index.html"))
         .map_err(|_| "PREVIEW_URL_INVALID")?;
 
@@ -459,20 +768,24 @@ async fn open_native_viewer(
     .title("")
     .inner_size(size.width, size.height)
     .min_inner_size(360., 260.)
-    .center()
     .visible(false)
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .build()
     .map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
 
-    if let Some(geometry) = geometry {
-        geometry.apply_position(&window);
+    if let Some(frame) = frame {
+        crate::window_state::apply_media_preview_frame(&window, frame, &programmatic_move);
+    } else {
+        let _ = window.center();
     }
-    crate::window_state::track_image_preview(&app, &window);
+    crate::window_state::track_media_preview_center(&app, &window, programmatic_move);
 
     let cleanup_app = app.clone();
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(state) = cleanup_app.try_state::<MediaPreviewState>() {
+                state.active_request_id.store(0, Ordering::SeqCst);
+            }
             cleanup_active_state(&cleanup_app, None);
         }
     });
@@ -480,6 +793,62 @@ async fn open_native_viewer(
     let _ = window.show();
     let _ = window.set_focus();
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn finish_native_viewer(
+    app: AppHandle,
+    request_id: u64,
+    _file: PathBuf,
+    _is_video: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) else {
+        return Ok(false);
+    };
+    let updated = {
+        let state = app.state::<MediaPreviewState>();
+        let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = active.as_mut() {
+            if item.request_id == request_id {
+                item.status = MediaLoadStatus::Ready;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if !updated {
+        return Ok(false);
+    }
+    let _ = win.eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
+    Ok(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fail_native_viewer(app: &AppHandle, request_id: u64, message: &'static str) {
+    let updated = {
+        let Some(state) = app.try_state::<MediaPreviewState>() else {
+            return;
+        };
+        let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = active.as_mut() {
+            if item.request_id == request_id {
+                item.status = MediaLoadStatus::Error(message.to_string());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if updated {
+        if let Some(win) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) {
+            let _ = win.eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -557,6 +926,9 @@ fn serve_media_request(
     let Some(item) = active else {
         return text_response(404, "not found");
     };
+    if item.status != MediaLoadStatus::Ready {
+        return text_response(404, "not found");
+    }
     let Some(requested_version) = parse_media_version(request.uri().query()) else {
         return text_response(404, "not found");
     };
@@ -782,17 +1154,94 @@ pub(crate) fn media_preview_get_state(
         .try_state::<MediaPreviewState>()
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
     Ok(match item {
-        Some(item) => MediaPreviewWindowState {
-            media_url: Some(media_url_for_version(item.version)),
-            is_video: item.is_video,
-            labels,
+        Some(item) => match item.status {
+            MediaLoadStatus::Loading => MediaPreviewWindowState {
+                status: "loading",
+                request_id: item.request_id,
+                media_url: None,
+                error_message: None,
+                is_video: item.is_video,
+                labels,
+            },
+            MediaLoadStatus::Ready => MediaPreviewWindowState {
+                status: "ready",
+                request_id: item.request_id,
+                media_url: Some(media_url_for_version(item.version)),
+                error_message: None,
+                is_video: item.is_video,
+                labels,
+            },
+            MediaLoadStatus::Error(message) => MediaPreviewWindowState {
+                status: "error",
+                request_id: item.request_id,
+                media_url: None,
+                error_message: Some(message),
+                is_video: item.is_video,
+                labels,
+            },
         },
         None => MediaPreviewWindowState {
+            status: "error",
+            request_id: 0,
             media_url: None,
+            error_message: None,
             is_video: false,
             labels,
         },
     })
+}
+
+#[tauri::command]
+pub(crate) fn media_preview_report_dimensions(
+    app: AppHandle,
+    window: WebviewWindow,
+    request_id: u64,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
+        return Err("unauthorized".into());
+    }
+    let Some(actual) = normalize_hint_size(Some(width), Some(height)) else {
+        return Ok(());
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (should_resize, source_label, programmatic_move) = {
+            let state = app.state::<MediaPreviewState>();
+            let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(item) = active.as_mut() else {
+                return Ok(());
+            };
+            if item.request_id != request_id || item.resized_for_actual {
+                return Ok(());
+            }
+            let matches_hint = item.hint_size.is_some_and(|(hw, hh)| {
+                hw.abs_diff(actual.0) <= 2 && hh.abs_diff(actual.1) <= 2
+            });
+            item.resized_for_actual = true;
+            (
+                !matches_hint,
+                item.source_label.clone(),
+                Arc::clone(&state.programmatic_move),
+            )
+        };
+        if should_resize {
+            let source = app.get_webview_window(&source_label);
+            crate::window_state::media_preview_resize_keeping_center(
+                &app,
+                &window,
+                source.as_ref(),
+                Some(actual),
+                &programmatic_move,
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (app, request_id, actual);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -807,6 +1256,9 @@ pub(crate) async fn media_preview_download(
         .try_state::<MediaPreviewState>()
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()))
         .ok_or("no active media")?;
+    if item.status != MediaLoadStatus::Ready {
+        return Err("media not ready".into());
+    }
     let target = rfd::AsyncFileDialog::new()
         .set_file_name(&item.filename)
         .save_file()
@@ -831,6 +1283,9 @@ pub(crate) fn media_preview_open_external(
         let state = app.state::<MediaPreviewState>();
         let mut active = state.active.lock().unwrap_or_else(|e| e.into_inner());
         let item = active.as_mut().ok_or("no active media")?;
+        if item.status != MediaLoadStatus::Ready {
+            return Err("media not ready".into());
+        }
         item.opened_externally = true;
         item.path.clone()
     };
@@ -858,7 +1313,7 @@ pub(crate) fn media_preview_close(window: WebviewWindow, dock: Option<bool>) -> 
     window.close().map_err(|_| "failed to close preview".into())
 }
 
-fn decode_data_image_url(raw: &str) -> Result<(&'static str, String, Vec<u8>), String> {
+fn parse_data_image_header(raw: &str) -> Result<(&'static str, String), String> {
     let rest = raw
         .strip_prefix("data:")
         .ok_or("INVALID_PREVIEW_DATA_URL")?;
@@ -882,6 +1337,15 @@ fn decode_data_image_url(raw: &str) -> Result<(&'static str, String, Vec<u8>), S
     if payload.len() > MAX_DATA_URL_IMAGE_BYTES.saturating_mul(4) / 3 + 4 {
         return Err("PREVIEW_TOO_LARGE".into());
     }
+    Ok((ext, mime))
+}
+
+fn decode_data_image_url(raw: &str) -> Result<(&'static str, String, Vec<u8>), String> {
+    let (ext, mime) = parse_data_image_header(raw)?;
+    let (_, payload) = raw
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .ok_or("INVALID_PREVIEW_DATA_URL")?;
     let bytes = BASE64_STANDARD
         .decode(payload)
         .map_err(|_| "INVALID_PREVIEW_DATA_URL")?;
@@ -1065,6 +1529,8 @@ mod progressive_preview_tests {
             preview_url: preview_url.map(str::to_string),
             original_state: original_state.map(str::to_string),
             local_path: None,
+            width: None,
+            height: None,
         }
     }
 
@@ -1126,7 +1592,14 @@ async fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|_| "PREVIEW_CACHE_UNAVAILABLE".into())
 }
 
-async fn download(path: &Path, url: tauri::Url, token: &str, limit: u64) -> Result<(), String> {
+async fn download(
+    path: &Path,
+    url: tauri::Url,
+    token: &str,
+    limit: u64,
+    app: &AppHandle,
+    request_id: u64,
+) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
@@ -1139,6 +1612,9 @@ async fn download(path: &Path, url: tauri::Url, token: &str, limit: u64) -> Resu
         .send()
         .await
         .map_err(|_| "PREVIEW_DOWNLOAD_FAILED")?;
+    if !is_request_current(app, request_id) {
+        return Err("PREVIEW_CANCELLED".into());
+    }
     let response = if first.status().is_redirection() {
         let location = first
             .headers()
@@ -1172,6 +1648,9 @@ async fn download(path: &Path, url: tauri::Url, token: &str, limit: u64) -> Resu
     let mut stream = response.bytes_stream();
     let mut size = 0_u64;
     while let Some(chunk) = stream.next().await {
+        if !is_request_current(app, request_id) {
+            return Err("PREVIEW_CANCELLED".into());
+        }
         let chunk = chunk.map_err(|_| "PREVIEW_DOWNLOAD_FAILED")?;
         size += chunk.len() as u64;
         if size > limit {
@@ -1192,6 +1671,34 @@ async fn download(path: &Path, url: tauri::Url, token: &str, limit: u64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deserializes_media_preview_request_with_and_without_dimensions() {
+        let legacy: MediaPreviewRequest = serde_json::from_value(serde_json::json!({
+            "url": "/api/snack/files/1/content",
+            "filename": "photo.png",
+            "kind": "image"
+        }))
+        .unwrap();
+        assert_eq!(legacy.width, None);
+        assert_eq!(legacy.height, None);
+        assert_eq!(normalize_hint_size(legacy.width, legacy.height), None);
+
+        let sized: MediaPreviewRequest = serde_json::from_value(serde_json::json!({
+            "url": "/api/snack/files/2/content",
+            "filename": "clip.mp4",
+            "kind": "video",
+            "width": 1920,
+            "height": 1080
+        }))
+        .unwrap();
+        assert_eq!(
+            normalize_hint_size(sized.width, sized.height),
+            Some((1920, 1080))
+        );
+        assert_eq!(normalize_hint_size(Some(0), Some(1080)), None);
+        assert_eq!(normalize_hint_size(Some(70_000), Some(1080)), None);
+    }
 
     #[test]
     fn builds_relative_media_url_for_custom_protocol_origin() {
@@ -1317,7 +1824,6 @@ mod tests {
         let total = MAX_MEDIA_CHUNK_BYTES + 1024;
         temp.as_file().set_len(total).unwrap();
 
-        // Open-ended Range request on a large video must be capped to MAX_MEDIA_CHUNK_BYTES.
         let open_range = serve_media_file(
             temp.path(),
             "video/mp4",
@@ -1332,7 +1838,6 @@ mod tests {
             format!("bytes 0-{}/{total}", MAX_MEDIA_CHUNK_BYTES - 1).as_str()
         );
 
-        // Even without a Range header, a large video must respond with a bounded 206 chunk.
         let no_range = serve_media_file(
             temp.path(),
             "video/mp4",
@@ -1377,6 +1882,10 @@ mod tests {
             mime: "video/mp4".into(),
             is_video: true,
             version: 1,
+            request_id: 1,
+            status: MediaLoadStatus::Ready,
+            hint_size: None,
+            resized_for_actual: false,
             opened_externally: false,
             source_label: "main".into(),
         };
@@ -1386,6 +1895,10 @@ mod tests {
             mime: "video/mp4".into(),
             is_video: true,
             version: 2,
+            request_id: 2,
+            status: MediaLoadStatus::Ready,
+            hint_size: None,
+            resized_for_actual: false,
             opened_externally: false,
             source_label: "main".into(),
         };
@@ -1399,23 +1912,19 @@ mod tests {
                 .unwrap()
         };
 
-        // Active v1 serves v1 range request normally.
         let v1_ok = serve_media_request(Some(&first_item), &make_range_request("/media?v=1"));
         assert_eq!(v1_ok.status(), 206);
         assert_eq!(v1_ok.body().as_slice(), b"FIRST");
 
-        // After switching to v2, an in-flight v1 range request must be rejected.
         let stale_v1 = serve_media_request(Some(&second_item), &make_range_request("/media?v=1"));
         assert_eq!(stale_v1.status(), 404);
 
-        // Missing or malformed version query must also be rejected.
         let missing_version = serve_media_request(Some(&second_item), &make_range_request("/media"));
         assert_eq!(missing_version.status(), 404);
         let invalid_version =
             serve_media_request(Some(&second_item), &make_range_request("/media?v=abc"));
         assert_eq!(invalid_version.status(), 404);
 
-        // Active v2 serves v2 range request normally.
         let v2_ok = serve_media_request(Some(&second_item), &make_range_request("/media?v=2"));
         assert_eq!(v2_ok.status(), 206);
         assert_eq!(v2_ok.body().as_slice(), b"SECON");
