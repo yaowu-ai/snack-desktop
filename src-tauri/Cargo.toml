@@ -38,7 +38,7 @@ notify-rust = "4.18.0"
 rand = "0.8"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "json"] }
 rfd = "0.15"
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 strfmt = "0.2"

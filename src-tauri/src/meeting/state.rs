@@ -37,6 +37,27 @@ const CURRENT_TASK_SCHEMA_VERSION: u8 = 2;
 // not observe that intermediate state as a user-deleted export.
 static TRANSCRIPT_FILE_CHANGES: Mutex<()> = Mutex::new(());
 static AUDIO_RETENTION: Mutex<()> = Mutex::new(());
+// Snapshots are built on every poll/emit; re-parsing every history JSON made
+// several open windows saturate the CPU. Writes always rename a new file, so
+// (mtime, len) reliably detects changes.
+static TASK_RECORD_CACHE: Mutex<Option<HashMap<PathBuf, (SystemTime, u64, MeetingTask)>>> =
+    Mutex::new(None);
+
+fn read_task_record_cached(path: PathBuf) -> Option<MeetingTask> {
+    let metadata = fs::metadata(&path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let len = metadata.len();
+    let mut cache = TASK_RECORD_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((cached_modified, cached_len, task)) = cache.get(&path) {
+        if *cached_modified == modified && *cached_len == len {
+            return Some(task.clone());
+        }
+    }
+    let task = serde_json::from_slice::<MeetingTask>(&fs::read(&path).ok()?).ok()?;
+    cache.insert(path, (modified, len, task.clone()));
+    Some(task)
+}
 
 pub(super) fn lock_transcript_file_changes() -> MutexGuard<'static, ()> {
     TRANSCRIPT_FILE_CHANGES
@@ -668,8 +689,7 @@ impl MeetingStore {
         let mut tasks = entries
             .flatten()
             .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<MeetingTask>(&bytes).ok())
+            .filter_map(|entry| read_task_record_cached(entry.path()))
             .collect::<Vec<_>>();
         tasks.retain(|task| !self.remove_deleted_transcript_record(task));
         for task in &mut tasks {
