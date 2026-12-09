@@ -166,13 +166,45 @@ fn text_response(status: u16, body: &str) -> tauri::http::Response<Vec<u8>> {
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+/// Show an overlay window without stealing keyboard focus from the active window.
+///
+/// On macOS, Tauri/tao's `window.show()` invokes `makeKeyAndOrderFront:`, which resigns
+/// key-window focus from Snack's main WKWebView and aborts any active IME `CompositionEvent`.
+/// `orderFrontRegardless` raises the floating window at its level without changing key focus.
+pub(crate) fn show_window_without_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let order_front = |target: &tauri::WebviewWindow| -> Result<(), String> {
+            let pointer = target.ns_window().map_err(|error| error.to_string())?;
+            let ns_window = unsafe { &*pointer.cast::<objc2_app_kit::NSWindow>() };
+            ns_window.orderFrontRegardless();
+            Ok(())
+        };
+        if objc2_foundation::MainThreadMarker::new().is_some() {
+            return order_front(window);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = tx.send(order_front(&handle));
+            })
+            .map_err(|error| error.to_string())?;
+        rx.recv()
+            .map_err(|_| "main thread overlay show cancelled".to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.show().map_err(|error| error.to_string())
+    }
+}
+
 /// Show the overlay window. Idempotent — recreates the window if missing.
 pub(crate) fn show_overlay(app: &AppHandle, state: OverlayState) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
         let _ = window.set_size(LogicalSize::new(OVERLAY_WIDTH, OVERLAY_HEIGHT));
         let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        let _ = show_window_without_focus(&window);
         update_overlay(&window, state);
         return Ok(());
     }
@@ -196,6 +228,7 @@ pub(crate) fn show_overlay(app: &AppHandle, state: OverlayState) -> Result<(), S
     .transparent(true)
     .background_color(Color(0, 0, 0, 0))
     .accept_first_mouse(true)
+    .focused(false)
     .visible(false)
     .build()
     .map_err(|error| {
@@ -215,7 +248,7 @@ pub(crate) fn show_overlay(app: &AppHandle, state: OverlayState) -> Result<(), S
     }
 
     update_overlay(&window, state);
-    let _ = window.show();
+    let _ = show_window_without_focus(&window);
     Ok(())
 }
 
@@ -225,11 +258,11 @@ pub(crate) fn update_overlay(window: &tauri::WebviewWindow, state: OverlayState)
 }
 
 /// Reassert the recording card after notifications or focused windows change
-/// the native stacking order. `show` does not steal keyboard focus here.
+/// the native stacking order without stealing keyboard focus.
 fn keep_recording_overlay_visible(window: &tauri::WebviewWindow) {
     let _ = window.set_always_on_top(true);
     if matches!(window.is_visible(), Ok(false)) {
-        let _ = window.show();
+        let _ = show_window_without_focus(window);
     }
 }
 
@@ -240,7 +273,7 @@ pub(crate) fn hide_overlay(app: &AppHandle) {
 }
 
 /// Show a Snack-owned recording reminder without stealing focus from the
-/// meeting application. The window and its assets are completely local.
+/// meeting application or Snack's main window. The window and its assets are completely local.
 #[cfg(target_os = "macos")]
 pub(crate) fn show_recording_reminder(
     app: &AppHandle,
@@ -252,7 +285,7 @@ pub(crate) fn show_recording_reminder(
         let _ = window
             .eval("window.setSnackReminderApplication && window.setSnackReminderApplication();");
         let _ = window.unminimize();
-        window.show().map_err(|error| error.to_string())?;
+        show_window_without_focus(&window)?;
         return Ok(());
     }
 
@@ -294,7 +327,7 @@ pub(crate) fn show_recording_reminder(
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
 
-    window.show().map_err(|error| error.to_string())
+    show_window_without_focus(&window)
 }
 
 #[cfg(target_os = "macos")]
