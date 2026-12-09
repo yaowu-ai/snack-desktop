@@ -11,7 +11,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +39,70 @@ const CURRENT_TASK_SCHEMA_VERSION: u8 = 2;
 // not observe that intermediate state as a user-deleted export.
 static TRANSCRIPT_FILE_CHANGES: Mutex<()> = Mutex::new(());
 static AUDIO_RETENTION: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TaskFileFingerprint {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+// Snapshots are built on every poll/emit; re-parsing every history JSON made
+// several open windows saturate the CPU. Writes always rename a new file, so
+// (mtime, len[, ino]) reliably detects changes without holding the lock over I/O.
+static TASK_RECORD_CACHE: Mutex<Option<HashMap<PathBuf, (TaskFileFingerprint, MeetingTask)>>> =
+    Mutex::new(None);
+
+fn task_file_fingerprint(metadata: &fs::Metadata) -> Option<TaskFileFingerprint> {
+    Some(TaskFileFingerprint {
+        modified: metadata.modified().ok()?,
+        len: metadata.len(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+    })
+}
+
+fn read_task_record_cached(path: &Path) -> Option<MeetingTask> {
+    let fingerprint = task_file_fingerprint(&fs::metadata(path).ok()?)?;
+    {
+        let cache = TASK_RECORD_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((cached_fingerprint, task)) = cache.as_ref().and_then(|map| map.get(path)) {
+            if *cached_fingerprint == fingerprint {
+                return Some(task.clone());
+            }
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    let task = serde_json::from_slice::<MeetingTask>(&bytes).ok()?;
+    let mut cache = TASK_RECORD_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_path_buf(), (fingerprint, task.clone()));
+    Some(task)
+}
+
+fn prune_task_record_cache(tasks_dir: &Path, seen_paths: &HashSet<PathBuf>) {
+    let mut cache = TASK_RECORD_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(map) = cache.as_mut() {
+        map.retain(|path, _| !path.starts_with(tasks_dir) || seen_paths.contains(path));
+    }
+}
+
+fn evict_task_record_cache(path: &Path) {
+    let mut cache = TASK_RECORD_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(map) = cache.as_mut() {
+        map.remove(path);
+    }
+}
 
 pub(super) fn lock_transcript_file_changes() -> MutexGuard<'static, ()> {
     TRANSCRIPT_FILE_CHANGES
@@ -662,15 +728,24 @@ impl MeetingStore {
         if let Some(task) = self.load_task() {
             self.remove_deleted_transcript_record(&task);
         }
-        let Ok(entries) = fs::read_dir(self.root.join(TASKS_DIR_NAME)) else {
+        let tasks_dir = self.root.join(TASKS_DIR_NAME);
+        let Ok(entries) = fs::read_dir(&tasks_dir) else {
+            prune_task_record_cache(&tasks_dir, &HashSet::new());
             return Vec::new();
         };
-        let mut tasks = entries
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "json"))
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<MeetingTask>(&bytes).ok())
-            .collect::<Vec<_>>();
+        let mut seen_paths = HashSet::new();
+        let mut tasks = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|extension| extension == "json") {
+                continue;
+            }
+            seen_paths.insert(path.clone());
+            if let Some(task) = read_task_record_cached(&path) {
+                tasks.push(task);
+            }
+        }
+        prune_task_record_cache(&tasks_dir, &seen_paths);
         tasks.retain(|task| !self.remove_deleted_transcript_record(task));
         for task in &mut tasks {
             self.ensure_transcript_text_file(task);
@@ -708,7 +783,11 @@ impl MeetingStore {
                 }
             }
         }
-        remove_missing_ok(&record_path)
+        let removed = remove_missing_ok(&record_path);
+        if removed {
+            evict_task_record_cache(&record_path);
+        }
+        removed
     }
 
     /// Clear completed task records only. Active recording/transcription work
@@ -2179,5 +2258,51 @@ mod tests {
             submission.server_record_id.as_deref(),
             Some("342862274794627072")
         );
+    }
+
+    #[test]
+    fn task_record_cache_tracks_updates_and_evicts_deleted_files() {
+        let root = std::env::temp_dir().join(format!(
+            "snack-meeting-cache-{}",
+            super::unix_millis()
+        ));
+        let state_root = root.join("state");
+        let recordings_root = root.join("recordings");
+        fs::create_dir_all(state_root.join(super::TASKS_DIR_NAME)).unwrap();
+        let store = MeetingStore {
+            root: state_root.clone(),
+            default_recordings_root: recordings_root,
+        };
+
+        let mut task = MeetingTask::new("cached-rec".to_string(), "zh".to_string());
+        task.display_name = Some("初始标题".to_string());
+        store.save_task_record(&task).unwrap();
+        let record_path = store.task_record_path("cached-rec");
+
+        let first = store.load_task_records();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].display_name.as_deref(), Some("初始标题"));
+        assert!(super::TASK_RECORD_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&record_path)));
+
+        task.display_name = Some("更新后标题".to_string());
+        store.save_task_record(&task).unwrap();
+        let updated = store.load_task_records();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].display_name.as_deref(), Some("更新后标题"));
+
+        fs::remove_file(&record_path).unwrap();
+        let after_delete = store.load_task_records();
+        assert!(after_delete.is_empty());
+        assert!(!super::TASK_RECORD_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&record_path)));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1058,7 +1058,7 @@ fn refresh_on_main_thread(app: &AppHandle, reset_position: bool) -> Result<(), S
     hide_notice(app);
     let emitted = window.emit(STATE_EVENT, &state).is_ok();
     if !window.is_visible().unwrap_or(false) {
-        window.show().map_err(|error| error.to_string())?;
+        super::overlay::show_window_without_focus(&window)?;
     }
     // A failed native show/emit must not consume the five-second result opportunity.
     if emitted && window.is_visible().unwrap_or(false) {
