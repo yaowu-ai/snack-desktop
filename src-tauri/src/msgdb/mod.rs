@@ -12,8 +12,9 @@ use tauri::{AppHandle, Manager, Url, WebviewWindow};
 
 use self::key::{KeyProvider, SystemKeyringProvider};
 use self::store::{
-    ClearScope, ConvMetaPatch, EvictionPolicy, MessageOp, MessagePageQuery, RecallEditable,
-    ScopeWorkerHandle, StoreCommand, StoreError, StoredDraft, StoredMessage, TeamSessionEntry,
+    ClearScope, ConvMetaPatch, EvictionPolicy, MessageOp, MessagePageQuery, MessageRewriteItem,
+    MessageScanCursor, RecallEditable, ScopeWorkerHandle, StoreCommand, StoreError, StoredDraft,
+    StoredMessage, TeamSessionEntry,
 };
 
 pub(crate) fn initialize(app: &AppHandle) {
@@ -335,6 +336,42 @@ struct MediaImportLocalRequest {
     mime_type: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetKvMetaRequest {
+    scope: ScopeIdentity,
+    #[serde(default)]
+    keys: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetKvMetaRequest {
+    scope: ScopeIdentity,
+    entries: HashMap<String, Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanMessagesRequest {
+    scope: ScopeIdentity,
+    #[serde(default)]
+    cursor: Option<MessageScanCursor>,
+    #[serde(default = "default_scan_limit")]
+    limit: usize,
+}
+
+fn default_scan_limit() -> usize {
+    store::MAX_BATCH_SIZE
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RewriteMessagesRequest {
+    scope: ScopeIdentity,
+    items: Vec<MessageRewriteItem>,
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(payload: serde_json::Value) -> Result<T, StoreError> {
     serde_json::from_value(payload)
         .map_err(|err| StoreError::new("INVALID_PAYLOAD", err.to_string()))
@@ -623,6 +660,60 @@ pub(crate) async fn handle_bridge_call(
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
+        "msgdb.getCapabilities" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::GetCapabilities)
+                .await
+        }
+        "msgdb.getKvMeta" => {
+            let req: GetKvMetaRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::GetKvMeta { keys: req.keys })
+                .await
+        }
+        "msgdb.setKvMeta" => {
+            let req: SetKvMetaRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::SetKvMeta {
+                        entries: req.entries,
+                    },
+                )
+                .await
+        }
+        "msgdb.scanMessages" => {
+            let req: ScanMessagesRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::ScanMessages {
+                        cursor: req.cursor,
+                        limit: req.limit,
+                    },
+                )
+                .await
+        }
+        "msgdb.rewriteMessages" => {
+            let req: RewriteMessagesRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::RewriteMessages { items: req.items },
+                )
+                .await
+        }
+        "msgdb.listDrafts" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager.execute(&scope_key, StoreCommand::ListDrafts).await
+        }
         _ => Err(StoreError::new(
             "METHOD_OR_API_UNSUPPORTED",
             format!("unknown msgdb method: {method}"),
@@ -724,6 +815,8 @@ mod tests {
             }),
             layout: None,
             cached_at: 1000,
+            metadata: None,
+            schema_version: None,
         }
     }
 
@@ -1222,13 +1315,13 @@ mod tests {
             .unwrap();
         }
 
-        // 通过 open_or_recover 平滑迁移至 user_version = 2
+        // 通过 open_or_recover 平滑迁移至 user_version = 3（含 media 与 kv_meta）
         let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
         assert!(recovered.is_none());
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, schema::SCHEMA_VERSION);
 
         // 原有消息与草稿完好无损
         let page = get_page(
@@ -1522,5 +1615,226 @@ mod tests {
             get_draft(&conn, "old_conv").unwrap().unwrap().plain_text,
             "never delete my draft"
         );
+    }
+
+    #[test]
+    fn schema_evolution_kv_meta_scan_rewrite_and_draft_salvage() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "a".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+
+        // 1. 打开新库应处于 Schema v3 并正确返回 capabilities
+        let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovered.is_none());
+        let caps = store::get_capabilities(&conn).unwrap();
+        assert_eq!(caps.engine, "tauri-sqlite");
+        assert_eq!(caps.schema_version, schema::SCHEMA_VERSION);
+        assert_eq!(
+            caps.contract_revision,
+            crate::bridge::protocol::BRIDGE_CONTRACT_REVISION
+        );
+        assert!(caps.message_columns.iter().any(|c| c == "body_json"));
+        assert!(caps.features.iter().any(|f| f == "kv_meta"));
+        assert!(caps.features.iter().any(|f| f == "migration_rewrite"));
+
+        // 2. kv_meta 写入、查询与删除
+        store::set_kv_meta(
+            &mut conn,
+            HashMap::from([
+                ("storage.cache_epoch".to_string(), Some("1".to_string())),
+                ("storage.payload_version".to_string(), Some("2".to_string())),
+            ]),
+        )
+        .unwrap();
+        let kv = store::get_kv_meta(&conn, None).unwrap();
+        assert_eq!(kv.get("storage.cache_epoch").map(String::as_str), Some("1"));
+        assert_eq!(
+            kv.get("storage.payload_version").map(String::as_str),
+            Some("2")
+        );
+        store::set_kv_meta(
+            &mut conn,
+            HashMap::from([("storage.payload_version".to_string(), None)]),
+        )
+        .unwrap();
+        let kv_after = store::get_kv_meta(
+            &conn,
+            Some(&[
+                "storage.cache_epoch".to_string(),
+                "storage.payload_version".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(kv_after.len(), 1);
+        assert!(kv_after.contains_key("storage.cache_epoch"));
+
+        // 3. scanMessages 游标分页遍历全部会话消息
+        upsert_messages(
+            &mut conn,
+            "conv_a",
+            vec![
+                make_message("conv_a", "m1", 1, 1, "raw-1"),
+                make_message("conv_a", "m2", 2, 1, "raw-2"),
+            ],
+        )
+        .unwrap();
+        upsert_messages(
+            &mut conn,
+            "conv_b",
+            vec![make_message("conv_b", "m3", 1, 2, "raw-3")],
+        )
+        .unwrap();
+        apply_ops(
+            &mut conn,
+            vec![MessageOp::Recall {
+                conv_id: "conv_a".to_string(),
+                message_id: "m2".to_string(),
+                version: 2,
+                recalled_at: Some("2026-12-09T00:00:00Z".to_string()),
+            }],
+        )
+        .unwrap();
+
+        let page1 = store::scan_messages(&conn, None, 2).unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert!(page1.next_cursor.is_some());
+        let page2 = store::scan_messages(&conn, page1.next_cursor.as_ref(), 2).unwrap();
+        assert_eq!(page2.items.len(), 1);
+        assert!(page2.next_cursor.is_none());
+
+        // 4. rewriteMessages 原地清洗：同版本可清洗、版本不匹配跳过、recalled 不可恢复原文
+        let mut cleaned_m1 = page1.items[0].clone();
+        cleaned_m1.body["content"] = serde_json::json!("cleaned-1");
+        let mut bad_recall_attempt = make_message("conv_a", "m2", 2, 2, "leaked-content");
+        bad_recall_attempt.state = "completed".to_string();
+        let mut stale_m3 = page2.items[0].clone();
+        stale_m3.body["content"] = serde_json::json!("stale-overwrite");
+
+        let rewrite_res = store::rewrite_messages(
+            &mut conn,
+            vec![
+                store::MessageRewriteItem {
+                    conv_id: "conv_a".to_string(),
+                    id: "m1".to_string(),
+                    expected_version: 1,
+                    next: cleaned_m1,
+                },
+                store::MessageRewriteItem {
+                    conv_id: "conv_a".to_string(),
+                    id: "m2".to_string(),
+                    expected_version: 2,
+                    next: bad_recall_attempt,
+                },
+                store::MessageRewriteItem {
+                    conv_id: "conv_b".to_string(),
+                    id: "m3".to_string(),
+                    expected_version: 1, // 实际 version=2，乐观锁应跳过
+                    next: stale_m3,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(rewrite_res.updated_count, 1);
+        assert_eq!(rewrite_res.skipped_count, 2);
+
+        let conv_a_rows = get_page(
+            &conn,
+            "conv_a",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(conv_a_rows[0].body["content"], "cleaned-1");
+        assert_eq!(conv_a_rows[1].state, "recalled");
+        assert_eq!(conv_a_rows[1].body["content"], "消息已撤回");
+
+        // 5. listDrafts 与降级重建时的草稿抢救（salvage_drafts）
+        save_draft(
+            &conn,
+            "conv_a",
+            StoredDraft {
+                conv_id: "conv_a".to_string(),
+                editor_json: Some(serde_json::json!({"type": "doc"})),
+                plain_text: "precious unsent draft".to_string(),
+                input_v2: None,
+                quote: None,
+                attachments: None,
+                skill_tags: None,
+                updated_at: 9999,
+            },
+        )
+        .unwrap();
+        assert_eq!(store::list_drafts(&conn).unwrap().len(), 1);
+
+        // 模拟客户端降级（user_version = 99 > SCHEMA_VERSION），触发重建并验证草稿完整抢救
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(conn);
+
+        let (rebuilt_conn, recovery_reason) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovery_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("user_version 99"));
+        // 消息缓存被清空，但未发送的草稿被成功抢救回灌
+        assert_eq!(stats(&rebuilt_conn).unwrap().message_count, 0);
+        let rescued = get_draft(&rebuilt_conn, "conv_a").unwrap().unwrap();
+        assert_eq!(rescued.plain_text, "precious unsent draft");
+        let kv_rebuilt = store::get_kv_meta(&rebuilt_conn, None).unwrap();
+        assert!(kv_rebuilt.contains_key("storage.last_recovery_reason"));
+    }
+
+    #[test]
+    fn failed_migration_step_rolls_back_atomically_without_advancing_user_version() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "b".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        let hex_key = keys.get_raw(&scope_key).unwrap();
+        drop(conn);
+
+        // 注入一个中途失败的 v4 迁移步（先建表再执行非法 SQL），验证事务完整回滚
+        fn failing_v4(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+            tx.execute_batch("CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);")?;
+            tx.execute_batch("ALTER TABLE non_existent_table ADD COLUMN boom TEXT;")
+        }
+        let failing_steps = [
+            schema::MigrationStep {
+                to_version: 4,
+                name: "v4_failing_test",
+                apply: failing_v4,
+            },
+        ];
+
+        let mut raw_conn = Connection::open(&db_path).unwrap();
+        let err = schema::configure_and_migrate_with_steps(&mut raw_conn, &hex_key, &failing_steps, 4)
+            .expect_err("failing v4 step should return MigrationFailed");
+        assert!(matches!(
+            err,
+            schema::SchemaInitError::MigrationFailed {
+                target_version: 4,
+                step: "v4_failing_test",
+                ..
+            }
+        ));
+
+        let ver: i32 = raw_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, schema::SCHEMA_VERSION);
+        let leaked: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'should_rollback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "rolled-back DDL must not persist");
     }
 }

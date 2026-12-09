@@ -10,9 +10,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use super::key::{generate_hex_key, validate_hex_key, KeyError, KeyProvider};
-use super::schema::{configure_and_migrate, SchemaInitError};
+use super::schema::{
+    configure_and_migrate, configure_and_migrate_with_steps, MigrationStep, SchemaInitError,
+    MESSAGE_TABLE_COLUMNS, SCHEMA_VERSION,
+};
 
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
+const MESSAGE_SELECT_COLUMNS: &str = "conv_id, id, seq, version, sender_id, is_mine, message_role, message_type, state, create_time, body_json, layout_json, cached_at";
 const RECALLED_MESSAGE_TEXT: &str = "消息已撤回";
 const RECALLED_QUOTE_TEXT: &str = "[引用消息已撤回]";
 const DERIVED_BODY_KEYS: &[&str] = &[
@@ -80,6 +84,12 @@ pub(crate) struct StoredMessage {
     pub(crate) layout: Option<serde_json::Value>,
     #[serde(default = "now_ms")]
     pub(crate) cached_at: i64,
+    /// 预留顶层独立 metadata 槽位（供后续 Schema v4 升独立列时零破坏性过渡）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<serde_json::Value>,
+    /// 预留单条消息载荷结构版本号。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) schema_version: Option<i32>,
 }
 
 fn default_message_role() -> String {
@@ -317,6 +327,48 @@ pub(crate) struct MediaClearDbResult {
     pub(crate) freed_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StorageCapabilities {
+    pub(crate) engine: &'static str,
+    pub(crate) schema_version: i32,
+    pub(crate) contract_revision: u32,
+    pub(crate) message_columns: Vec<String>,
+    pub(crate) features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageScanCursor {
+    #[serde(default)]
+    pub(crate) after_conv_id: Option<String>,
+    #[serde(default)]
+    pub(crate) after_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageScanResult {
+    pub(crate) items: Vec<StoredMessage>,
+    pub(crate) next_cursor: Option<MessageScanCursor>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageRewriteItem {
+    pub(crate) conv_id: String,
+    pub(crate) id: String,
+    pub(crate) expected_version: i64,
+    pub(crate) next: StoredMessage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageRewriteResult {
+    pub(crate) updated_count: usize,
+    pub(crate) skipped_count: usize,
+}
+
 pub(crate) enum StoreCommand {
     GetPage {
         conv_id: String,
@@ -393,6 +445,21 @@ pub(crate) enum StoreCommand {
         older_than_ms: Option<i64>,
         all: bool,
     },
+    GetCapabilities,
+    GetKvMeta {
+        keys: Option<Vec<String>>,
+    },
+    SetKvMeta {
+        entries: HashMap<String, Option<String>>,
+    },
+    ScanMessages {
+        cursor: Option<MessageScanCursor>,
+        limit: usize,
+    },
+    RewriteMessages {
+        items: Vec<MessageRewriteItem>,
+    },
+    ListDrafts,
 }
 
 struct WorkerEnvelope {
@@ -525,6 +592,22 @@ pub(crate) fn open_or_recover(
     scope_key: &str,
     key_provider: &dyn KeyProvider,
 ) -> Result<(Connection, Option<String>), StoreError> {
+    open_or_recover_with_steps(
+        db_path,
+        scope_key,
+        key_provider,
+        super::schema::MIGRATIONS,
+        SCHEMA_VERSION,
+    )
+}
+
+pub(crate) fn open_or_recover_with_steps(
+    db_path: &Path,
+    scope_key: &str,
+    key_provider: &dyn KeyProvider,
+    steps: &[MigrationStep],
+    target_version: i32,
+) -> Result<(Connection, Option<String>), StoreError> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|err| StoreError::new("DB_DIR_ERROR", err.to_string()))?;
@@ -539,12 +622,36 @@ pub(crate) fn open_or_recover(
                     scope_key,
                     key_provider,
                     "invalid stored key format",
+                    Vec::new(),
+                    steps,
+                    target_version,
                 );
             }
-            match open_with_key(db_path, &existing_key) {
+            match open_with_key_and_steps(db_path, &existing_key, steps, target_version) {
                 Ok(conn) => Ok((conn, None)),
-                Err(SchemaInitError::CorruptOrIncompatible(reason)) => {
-                    recreate_database(db_path, scope_key, key_provider, &reason)
+                Err(SchemaInitError::CorruptOrIncompatible(reason)) => recreate_database(
+                    db_path,
+                    scope_key,
+                    key_provider,
+                    &reason,
+                    Vec::new(),
+                    steps,
+                    target_version,
+                ),
+                Err(err @ SchemaInitError::SchemaDowngrade(_))
+                | Err(err @ SchemaInitError::MigrationFailed { .. }) => {
+                    // 红线保护：降级或单步迁移失败触发重建前，尽力只读抢救 drafts 表并回灌新库。
+                    let salvaged = salvage_drafts(db_path, &existing_key);
+                    let reason = err.recovery_reason();
+                    recreate_database(
+                        db_path,
+                        scope_key,
+                        key_provider,
+                        &reason,
+                        salvaged,
+                        steps,
+                        target_version,
+                    )
                 }
                 Err(SchemaInitError::Transient(reason)) => {
                     // 红线：遇到 BUSY / LOCKED / DISK_FULL / 临时 I/O 错误时绝不删库或轮换密钥。
@@ -559,18 +666,20 @@ pub(crate) fn open_or_recover(
                     scope_key,
                     key_provider,
                     "db file exists but keyring entry not found",
+                    Vec::new(),
+                    steps,
+                    target_version,
                 )
             } else {
                 let new_key = generate_hex_key();
                 key_provider
                     .set_key(scope_key, &new_key)
                     .map_err(|err| StoreError::new("KEY_WRITE_FAILED", err.to_string()))?;
-                let conn = open_with_key(db_path, &new_key).map_err(|err| match err {
-                    SchemaInitError::Transient(msg) => StoreError::new("DB_BUSY", msg),
-                    SchemaInitError::CorruptOrIncompatible(msg) => {
-                        StoreError::new("DB_INIT_FAILED", msg)
-                    }
-                })?;
+                let conn = open_with_key_and_steps(db_path, &new_key, steps, target_version)
+                    .map_err(|err| match err {
+                        SchemaInitError::Transient(msg) => StoreError::new("DB_BUSY", msg),
+                        other => StoreError::new("DB_INIT_FAILED", other.recovery_reason()),
+                    })?;
                 Ok((conn, None))
             }
         }
@@ -582,10 +691,40 @@ pub(crate) fn open_or_recover(
     }
 }
 
-fn open_with_key(db_path: &Path, hex_key: &str) -> Result<Connection, SchemaInitError> {
-    let conn = Connection::open(db_path).map_err(super::schema::classify_sqlite_error)?;
-    configure_and_migrate(&conn, hex_key)?;
+fn open_with_key_and_steps(
+    db_path: &Path,
+    hex_key: &str,
+    steps: &[MigrationStep],
+    target_version: i32,
+) -> Result<Connection, SchemaInitError> {
+    let mut conn = Connection::open(db_path).map_err(super::schema::classify_sqlite_error)?;
+    if std::ptr::eq(steps.as_ptr(), super::schema::MIGRATIONS.as_ptr())
+        && target_version == SCHEMA_VERSION
+    {
+        configure_and_migrate(&mut conn, hex_key)?;
+    } else {
+        configure_and_migrate_with_steps(&mut conn, hex_key, steps, target_version)?;
+    }
     Ok(conn)
+}
+
+/// 在因迁移失败或降级被迫删库重建前，尝试以只读方式抢救 drafts 表全部草稿。
+fn salvage_drafts(db_path: &Path, hex_key: &str) -> Vec<StoredDraft> {
+    if !validate_hex_key(hex_key) {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open(db_path) else {
+        return Vec::new();
+    };
+    if conn
+        .execute_batch(&format!(
+            "PRAGMA key = \"x'{hex_key}'\";\nPRAGMA busy_timeout = 1000;"
+        ))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    list_drafts(&conn).unwrap_or_default()
 }
 
 fn recreate_database(
@@ -593,6 +732,9 @@ fn recreate_database(
     scope_key: &str,
     key_provider: &dyn KeyProvider,
     reason: &str,
+    salvaged_drafts: Vec<StoredDraft>,
+    steps: &[MigrationStep],
+    target_version: i32,
 ) -> Result<(Connection, Option<String>), StoreError> {
     remove_db_files(db_path)
         .map_err(|err| StoreError::new("DB_RECOVERY_FAILED", err.to_string()))?;
@@ -600,10 +742,26 @@ fn recreate_database(
     key_provider
         .set_key(scope_key, &new_key)
         .map_err(|err| StoreError::new("KEY_WRITE_FAILED", err.to_string()))?;
-    let conn = open_with_key(db_path, &new_key).map_err(|err| match err {
-        SchemaInitError::Transient(msg) => StoreError::new("DB_BUSY", msg),
-        SchemaInitError::CorruptOrIncompatible(msg) => StoreError::new("DB_RECOVERY_FAILED", msg),
-    })?;
+    let mut conn = open_with_key_and_steps(db_path, &new_key, steps, target_version).map_err(
+        |err| match err {
+            SchemaInitError::Transient(msg) => StoreError::new("DB_BUSY", msg),
+            other => StoreError::new("DB_RECOVERY_FAILED", other.recovery_reason()),
+        },
+    )?;
+    if !salvaged_drafts.is_empty() {
+        for draft in salvaged_drafts {
+            let conv_id = draft.conv_id.clone();
+            let _ = save_draft(&conn, &conv_id, draft);
+        }
+    }
+    // 记录恢复原因到 kv_meta（若表已存在）便于后续排障诊断
+    let _ = set_kv_meta(
+        &mut conn,
+        HashMap::from([(
+            "storage.last_recovery_reason".to_string(),
+            Some(reason.to_string()),
+        )]),
+    );
     Ok((conn, Some(reason.to_string())))
 }
 
@@ -719,6 +877,30 @@ pub(crate) fn execute_on_connection(
             let result = media_clear(conn, kinds.as_deref(), older_than_ms, all)?;
             serialize_json(result)
         }
+        StoreCommand::GetCapabilities => {
+            let result = get_capabilities(conn)?;
+            serialize_json(result)
+        }
+        StoreCommand::GetKvMeta { keys } => {
+            let result = get_kv_meta(conn, keys.as_deref())?;
+            serialize_json(result)
+        }
+        StoreCommand::SetKvMeta { entries } => {
+            set_kv_meta(conn, entries)?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        StoreCommand::ScanMessages { cursor, limit } => {
+            let result = scan_messages(conn, cursor.as_ref(), limit)?;
+            serialize_json(result)
+        }
+        StoreCommand::RewriteMessages { items } => {
+            let result = rewrite_messages(conn, items)?;
+            serialize_json(result)
+        }
+        StoreCommand::ListDrafts => {
+            let result = list_drafts(conn)?;
+            serialize_json(result)
+        }
     }
 }
 
@@ -778,6 +960,8 @@ fn merge_stored_message(
         body: merged_body,
         layout: incoming.layout.or_else(|| existing.layout.clone()),
         cached_at: existing.cached_at.max(incoming.cached_at),
+        metadata: existing.metadata.clone().or(incoming.metadata),
+        schema_version: incoming.schema_version.or(existing.schema_version),
     }
 }
 
@@ -848,6 +1032,7 @@ fn scrub_recalled_message(
     next.state = "recalled".to_string();
     next.body = serde_json::Value::Object(body_map);
     next.layout = None;
+    next.metadata = None;
     next.cached_at = now_ms();
     next
 }
@@ -915,6 +1100,8 @@ fn row_to_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMess
         body,
         layout,
         cached_at: row.get(12)?,
+        metadata: None,
+        schema_version: None,
     })
 }
 
@@ -926,16 +1113,14 @@ pub(crate) fn get_page(
     let limit = query.limit.clamp(1, MAX_BATCH_SIZE) as i64;
 
     if let Some(after_seq) = query.after_seq {
-        let mut stmt = conn
-            .prepare(
-                "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                        state, create_time, body_json, layout_json, cached_at
-                 FROM messages
-                 WHERE conv_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC, length(id) ASC, id ASC
-                 LIMIT ?3",
-            )
-            .map_err(StoreError::from_sqlite)?;
+        let sql = format!(
+            "SELECT {MESSAGE_SELECT_COLUMNS}
+             FROM messages
+             WHERE conv_id = ?1 AND seq > ?2
+             ORDER BY seq ASC, length(id) ASC, id ASC
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
         let rows = stmt
             .query_map(params![conv_id, after_seq, limit], row_to_stored_message)
             .map_err(StoreError::from_sqlite)?
@@ -946,17 +1131,15 @@ pub(crate) fn get_page(
 
     if let Some(before_id) = query.before_id.as_deref() {
         let before_len = before_id.len() as i64;
-        let mut stmt = conn
-            .prepare(
-                "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                        state, create_time, body_json, layout_json, cached_at
-                 FROM messages
-                 WHERE conv_id = ?1 AND seq = 0
-                   AND (length(id) < ?2 OR (length(id) = ?2 AND id < ?3))
-                 ORDER BY length(id) DESC, id DESC
-                 LIMIT ?4",
-            )
-            .map_err(StoreError::from_sqlite)?;
+        let sql = format!(
+            "SELECT {MESSAGE_SELECT_COLUMNS}
+             FROM messages
+             WHERE conv_id = ?1 AND seq = 0
+               AND (length(id) < ?2 OR (length(id) = ?2 AND id < ?3))
+             ORDER BY length(id) DESC, id DESC
+             LIMIT ?4"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
         let mut rows = stmt
             .query_map(
                 params![conv_id, before_len, before_id, limit],
@@ -973,16 +1156,14 @@ pub(crate) fn get_page(
         if before_seq <= 1 {
             return Ok(Vec::new());
         }
-        let mut stmt = conn
-            .prepare(
-                "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                        state, create_time, body_json, layout_json, cached_at
-                 FROM messages
-                 WHERE conv_id = ?1 AND seq > 0 AND seq < ?2
-                 ORDER BY seq DESC, length(id) DESC, id DESC
-                 LIMIT ?3",
-            )
-            .map_err(StoreError::from_sqlite)?;
+        let sql = format!(
+            "SELECT {MESSAGE_SELECT_COLUMNS}
+             FROM messages
+             WHERE conv_id = ?1 AND seq > 0 AND seq < ?2
+             ORDER BY seq DESC, length(id) DESC, id DESC
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
         let mut rows = stmt
             .query_map(params![conv_id, before_seq, limit], row_to_stored_message)
             .map_err(StoreError::from_sqlite)?
@@ -992,16 +1173,14 @@ pub(crate) fn get_page(
         return Ok(rows);
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                    state, create_time, body_json, layout_json, cached_at
-             FROM messages
-             WHERE conv_id = ?1
-             ORDER BY seq DESC, length(id) DESC, id DESC
-             LIMIT ?2",
-        )
-        .map_err(StoreError::from_sqlite)?;
+    let sql = format!(
+        "SELECT {MESSAGE_SELECT_COLUMNS}
+         FROM messages
+         WHERE conv_id = ?1
+         ORDER BY seq DESC, length(id) DESC, id DESC
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
     let mut rows = stmt
         .query_map(params![conv_id, limit], row_to_stored_message)
         .map_err(StoreError::from_sqlite)?
@@ -1046,16 +1225,10 @@ fn get_single_message_in_tx(
     conv_id: &str,
     id: &str,
 ) -> Result<Option<StoredMessage>, StoreError> {
-    tx.query_row(
-        "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                state, create_time, body_json, layout_json, cached_at
-         FROM messages
-         WHERE conv_id = ?1 AND id = ?2",
-        params![conv_id, id],
-        row_to_stored_message,
-    )
-    .optional()
-    .map_err(StoreError::from_sqlite)
+    let sql = format!("SELECT {MESSAGE_SELECT_COLUMNS} FROM messages WHERE conv_id = ?1 AND id = ?2");
+    tx.query_row(&sql, params![conv_id, id], row_to_stored_message)
+        .optional()
+        .map_err(StoreError::from_sqlite)
 }
 
 fn put_message_in_tx(
@@ -1071,11 +1244,12 @@ fn put_message_in_tx(
         ),
         _ => None,
     };
+    let sql = format!(
+        "INSERT OR REPLACE INTO messages ({MESSAGE_SELECT_COLUMNS})
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    );
     tx.execute(
-        "INSERT OR REPLACE INTO messages (
-            conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-            state, create_time, body_json, layout_json, cached_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        &sql,
         params![
             msg.conv_id,
             msg.id,
@@ -1188,14 +1362,8 @@ fn list_conv_messages_in_tx(
     tx: &rusqlite::Transaction<'_>,
     conv_id: &str,
 ) -> Result<Vec<StoredMessage>, StoreError> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT conv_id, id, seq, version, sender_id, is_mine, message_role, message_type,
-                    state, create_time, body_json, layout_json, cached_at
-             FROM messages
-             WHERE conv_id = ?1",
-        )
-        .map_err(StoreError::from_sqlite)?;
+    let sql = format!("SELECT {MESSAGE_SELECT_COLUMNS} FROM messages WHERE conv_id = ?1");
+    let mut stmt = tx.prepare(&sql).map_err(StoreError::from_sqlite)?;
     let rows = stmt
         .query_map(params![conv_id], row_to_stored_message)
         .map_err(StoreError::from_sqlite)?
@@ -2093,4 +2261,268 @@ fn opt_to_json_str(value: &Option<serde_json::Value>) -> Result<Option<String>, 
             .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string())),
         _ => Ok(None),
     }
+}
+
+pub(crate) fn get_capabilities(conn: &Connection) -> Result<StorageCapabilities, StoreError> {
+    let user_version: i32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(StoreError::from_sqlite)?;
+    let mut message_columns = Vec::new();
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(messages)")
+        .map_err(StoreError::from_sqlite)?;
+    let mut rows = stmt.query([]).map_err(StoreError::from_sqlite)?;
+    while let Some(row) = rows.next().map_err(StoreError::from_sqlite)? {
+        let name: String = row.get(1).map_err(StoreError::from_sqlite)?;
+        message_columns.push(name);
+    }
+    if message_columns.is_empty() {
+        message_columns = MESSAGE_TABLE_COLUMNS
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+    }
+    Ok(StorageCapabilities {
+        engine: "tauri-sqlite",
+        schema_version: user_version,
+        contract_revision: crate::bridge::protocol::BRIDGE_CONTRACT_REVISION,
+        message_columns,
+        features: vec![
+            "kv_meta".to_string(),
+            "batch_scan".to_string(),
+            "migration_rewrite".to_string(),
+            "draft_rescue".to_string(),
+        ],
+    })
+}
+
+pub(crate) fn get_kv_meta(
+    conn: &Connection,
+    keys: Option<&[String]>,
+) -> Result<HashMap<String, String>, StoreError> {
+    let mut result = HashMap::new();
+    if let Some(key_list) = keys {
+        if key_list.is_empty() {
+            return Ok(result);
+        }
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM kv_meta WHERE key = ?1")
+            .map_err(StoreError::from_sqlite)?;
+        for key in key_list {
+            if let Some((k, v)) = stmt
+                .query_row(params![key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()
+                .map_err(StoreError::from_sqlite)?
+            {
+                result.insert(k, v);
+            }
+        }
+        return Ok(result);
+    }
+
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM kv_meta")
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(StoreError::from_sqlite)?;
+    for row in rows {
+        let (k, v) = row.map_err(StoreError::from_sqlite)?;
+        result.insert(k, v);
+    }
+    Ok(result)
+}
+
+pub(crate) fn set_kv_meta(
+    conn: &mut Connection,
+    entries: HashMap<String, Option<String>>,
+) -> Result<(), StoreError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let now = now_ms();
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    for (key, value) in entries {
+        if key.trim().is_empty() {
+            continue;
+        }
+        match value {
+            Some(v) => {
+                tx.execute(
+                    "INSERT INTO kv_meta (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at",
+                    params![key, v, now],
+                )
+                .map_err(StoreError::from_sqlite)?;
+            }
+            None => {
+                tx.execute("DELETE FROM kv_meta WHERE key = ?1", params![key])
+                    .map_err(StoreError::from_sqlite)?;
+            }
+        }
+    }
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(())
+}
+
+pub(crate) fn scan_messages(
+    conn: &Connection,
+    cursor: Option<&MessageScanCursor>,
+    limit: usize,
+) -> Result<MessageScanResult, StoreError> {
+    let clamped = limit.clamp(1, MAX_BATCH_SIZE);
+    let fetch_limit = (clamped + 1) as i64;
+
+    let mut rows: Vec<StoredMessage> = match cursor.and_then(|c| {
+        c.after_conv_id
+            .as_deref()
+            .zip(c.after_id.as_deref())
+    }) {
+        Some((after_conv_id, after_id)) => {
+            let sql = format!(
+                "SELECT {MESSAGE_SELECT_COLUMNS}
+                 FROM messages
+                 WHERE (conv_id > ?1) OR (conv_id = ?1 AND id > ?2)
+                 ORDER BY conv_id ASC, id ASC
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
+            let mapped = stmt
+                .query_map(
+                    params![after_conv_id, after_id, fetch_limit],
+                    row_to_stored_message,
+                )
+                .map_err(StoreError::from_sqlite)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from_sqlite)?;
+            mapped
+        }
+        None => {
+            let sql = format!(
+                "SELECT {MESSAGE_SELECT_COLUMNS}
+                 FROM messages
+                 ORDER BY conv_id ASC, id ASC
+                 LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(StoreError::from_sqlite)?;
+            let mapped = stmt
+                .query_map(params![fetch_limit], row_to_stored_message)
+                .map_err(StoreError::from_sqlite)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from_sqlite)?;
+            mapped
+        }
+    };
+
+    let has_more = rows.len() > clamped;
+    if has_more {
+        rows.truncate(clamped);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| MessageScanCursor {
+            after_conv_id: Some(last.conv_id.clone()),
+            after_id: Some(last.id.clone()),
+        })
+    } else {
+        None
+    };
+
+    Ok(MessageScanResult {
+        items: rows,
+        next_cursor,
+    })
+}
+
+/// 专用于数据清洗/迁移的原地消息覆写：
+/// - 乐观锁校验 `existing.version == expected_version`，避免覆盖并发写入的新版本；
+/// - 严格守护撤回终态：已 `recalled` 的消息绝不允许被清洗回非撤回态。
+pub(crate) fn rewrite_messages(
+    conn: &mut Connection,
+    items: Vec<MessageRewriteItem>,
+) -> Result<MessageRewriteResult, StoreError> {
+    if items.len() > MAX_BATCH_SIZE {
+        return Err(StoreError::new(
+            "BATCH_LIMIT_EXCEEDED",
+            format!(
+                "rewriteMessages batch size {} exceeds {}",
+                items.len(),
+                MAX_BATCH_SIZE
+            ),
+        ));
+    }
+    if items.is_empty() {
+        return Ok(MessageRewriteResult {
+            updated_count: 0,
+            skipped_count: 0,
+        });
+    }
+
+    let mut updated_count = 0usize;
+    let mut skipped_count = 0usize;
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    for item in items {
+        let Some(existing) = get_single_message_in_tx(&tx, &item.conv_id, &item.id)? else {
+            skipped_count += 1;
+            continue;
+        };
+        if existing.version != item.expected_version {
+            skipped_count += 1;
+            continue;
+        }
+        if existing.state == "recalled" && item.next.state != "recalled" {
+            skipped_count += 1;
+            continue;
+        }
+        let mut sanitized = item.next;
+        sanitized.conv_id = item.conv_id;
+        sanitized.id = item.id;
+        sanitized.version = existing.version;
+        put_message_in_tx(&tx, &sanitized)?;
+        updated_count += 1;
+    }
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(MessageRewriteResult {
+        updated_count,
+        skipped_count,
+    })
+}
+
+pub(crate) fn list_drafts(conn: &Connection) -> Result<Vec<StoredDraft>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT conv_id, editor_json, plain_text, input_v2_json, quote_json,
+                    attachments_json, skill_tags_json, updated_at
+             FROM drafts
+             ORDER BY updated_at DESC",
+        )
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let editor_str: Option<String> = row.get(1)?;
+            let input_v2_str: Option<String> = row.get(3)?;
+            let quote_str: Option<String> = row.get(4)?;
+            let attachments_str: Option<String> = row.get(5)?;
+            let skill_tags_str: Option<String> = row.get(6)?;
+            Ok(StoredDraft {
+                conv_id: row.get(0)?,
+                editor_json: editor_str.and_then(|s| serde_json::from_str(&s).ok()),
+                plain_text: row.get(2)?,
+                input_v2: input_v2_str.and_then(|s| serde_json::from_str(&s).ok()),
+                quote: quote_str.and_then(|s| serde_json::from_str(&s).ok()),
+                attachments: attachments_str.and_then(|s| serde_json::from_str(&s).ok()),
+                skill_tags: skill_tags_str.and_then(|s| serde_json::from_str(&s).ok()),
+                updated_at: row.get(7)?,
+            })
+        })
+        .map_err(StoreError::from_sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from_sqlite)?;
+    Ok(rows)
 }

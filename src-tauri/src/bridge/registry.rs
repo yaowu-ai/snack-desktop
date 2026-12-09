@@ -214,6 +214,54 @@ const METHODS: &[BridgeMethodRegistration] = &[
     },
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getCapabilities",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_capabilities_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getKvMeta",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_kv_meta_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.setKvMeta",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_set_kv_meta_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.scanMessages",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_scan_messages_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.rewriteMessages",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_rewrite_messages_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.listDrafts",
+            introduced_contract_revision: 12,
+            api_versions: &[1],
+        },
+        handler: msgdb_list_drafts_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "media.preview",
             introduced_contract_revision: 9,
             api_versions: &[1],
@@ -490,6 +538,48 @@ fn msgdb_media_import_local_handler(
     payload: serde_json::Value,
 ) -> BridgeHandlerFuture {
     msgdb_dispatch(context, "msgdb.media.importLocal", payload)
+}
+
+fn msgdb_get_capabilities_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getCapabilities", payload)
+}
+
+fn msgdb_get_kv_meta_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getKvMeta", payload)
+}
+
+fn msgdb_set_kv_meta_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.setKvMeta", payload)
+}
+
+fn msgdb_scan_messages_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.scanMessages", payload)
+}
+
+fn msgdb_rewrite_messages_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.rewriteMessages", payload)
+}
+
+fn msgdb_list_drafts_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.listDrafts", payload)
 }
 
 fn video_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
@@ -878,7 +968,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 38);
+        assert_eq!(descriptors().len(), 44);
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
@@ -912,6 +1002,18 @@ mod tests {
         ] {
             let reg = find(v11_method).expect(v11_method);
             assert_eq!(reg.descriptor.introduced_contract_revision, 11);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
+        for v12_method in [
+            "msgdb.getCapabilities",
+            "msgdb.getKvMeta",
+            "msgdb.setKvMeta",
+            "msgdb.scanMessages",
+            "msgdb.rewriteMessages",
+            "msgdb.listDrafts",
+        ] {
+            let reg = find(v12_method).expect(v12_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 12);
             assert_eq!(reg.descriptor.api_versions, &[1]);
         }
         assert!(find("media.preview").is_some());

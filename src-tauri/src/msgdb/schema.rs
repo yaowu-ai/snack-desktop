@@ -1,8 +1,24 @@
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 2;
+pub(crate) const SCHEMA_VERSION: i32 = 3;
+
+pub(crate) const MESSAGE_TABLE_COLUMNS: &[&str] = &[
+    "conv_id",
+    "id",
+    "seq",
+    "version",
+    "sender_id",
+    "is_mine",
+    "message_role",
+    "message_type",
+    "state",
+    "create_time",
+    "body_json",
+    "layout_json",
+    "cached_at",
+];
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS messages (
@@ -77,17 +93,124 @@ CREATE TABLE IF NOT EXISTS media (
 CREATE INDEX IF NOT EXISTS idx_media_kind_access ON media (kind, last_access);
 "#;
 
+const SCHEMA_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS kv_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
+pub(crate) struct MigrationStep {
+    pub(crate) to_version: i32,
+    pub(crate) name: &'static str,
+    pub(crate) apply: fn(&Transaction<'_>) -> Result<(), rusqlite::Error>,
+}
+
+fn migrate_to_v1(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(SCHEMA_V1_SQL)
+}
+
+fn migrate_to_v2(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(SCHEMA_V2_SQL)
+}
+
+fn migrate_to_v3(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(SCHEMA_V3_SQL)
+}
+
+pub(crate) const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        to_version: 1,
+        name: "v1_core_tables",
+        apply: migrate_to_v1,
+    },
+    MigrationStep {
+        to_version: 2,
+        name: "v2_media_cache",
+        apply: migrate_to_v2,
+    },
+    MigrationStep {
+        to_version: 3,
+        name: "v3_kv_meta",
+        apply: migrate_to_v3,
+    },
+];
+
+/// 检查指定表是否存在（供幂等迁移步骤使用）。
+#[allow(dead_code)]
+pub(crate) fn table_exists(tx: &Transaction<'_>, table: &str) -> Result<bool, rusqlite::Error> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// 检查指定表的列是否已存在（供幂等 `ALTER TABLE ADD COLUMN` 使用）。
+#[allow(dead_code)]
+pub(crate) fn column_exists(
+    tx: &Transaction<'_>,
+    table: &str,
+    column: &str,
+) -> Result<bool, rusqlite::Error> {
+    let sanitized_table = table.replace('"', "\"\"");
+    let sql = format!("PRAGMA table_info(\"{sanitized_table}\")");
+    let mut stmt = tx.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Debug)]
 pub(crate) enum SchemaInitError {
-    /// 密钥错误、文件头损坏或降级（user_version > SCHEMA_VERSION），允许删库重建。
+    /// 密钥错误、文件头损坏，允许删库重建。
     CorruptOrIncompatible(String),
+    /// 客户端降级（user_version > SCHEMA_VERSION），重建前应尝试抢救 drafts。
+    SchemaDowngrade(String),
+    /// 某一步物理迁移失败（事务已回滚），重建前应尝试抢救 drafts。
+    MigrationFailed {
+        target_version: i32,
+        step: &'static str,
+        detail: String,
+    },
     /// 临时锁竞争（SQLITE_BUSY / SQLITE_LOCKED）或磁盘满等，严禁删库。
     Transient(String),
 }
 
+impl SchemaInitError {
+    pub(crate) fn recovery_reason(&self) -> String {
+        match self {
+            SchemaInitError::CorruptOrIncompatible(reason) => reason.clone(),
+            SchemaInitError::SchemaDowngrade(reason) => reason.clone(),
+            SchemaInitError::MigrationFailed {
+                target_version,
+                step,
+                detail,
+            } => format!("migration v{target_version} ({step}) failed: {detail}"),
+            SchemaInitError::Transient(reason) => reason.clone(),
+        }
+    }
+}
+
 pub(crate) fn configure_and_migrate(
-    conn: &Connection,
+    conn: &mut Connection,
     hex_key: &str,
+) -> Result<(), SchemaInitError> {
+    configure_and_migrate_with_steps(conn, hex_key, MIGRATIONS, SCHEMA_VERSION)
+}
+
+pub(crate) fn configure_and_migrate_with_steps(
+    conn: &mut Connection,
+    hex_key: &str,
+    steps: &[MigrationStep],
+    target_version: i32,
 ) -> Result<(), SchemaInitError> {
     if !validate_hex_key(hex_key) {
         return Err(SchemaInitError::CorruptOrIncompatible(
@@ -111,9 +234,9 @@ pub(crate) fn configure_and_migrate(
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(classify_sqlite_error)?;
 
-    if user_version > SCHEMA_VERSION {
-        return Err(SchemaInitError::CorruptOrIncompatible(format!(
-            "unsupported schema user_version {user_version} > {SCHEMA_VERSION}"
+    if user_version > target_version {
+        return Err(SchemaInitError::SchemaDowngrade(format!(
+            "unsupported schema user_version {user_version} > {target_version}"
         )));
     }
 
@@ -122,20 +245,55 @@ pub(crate) fn configure_and_migrate(
     )
     .map_err(classify_sqlite_error)?;
 
-    if user_version < 1 {
-        conn.execute_batch(SCHEMA_V1_SQL)
-            .map_err(classify_sqlite_error)?;
-    }
-    if user_version < 2 {
-        conn.execute_batch(SCHEMA_V2_SQL)
-            .map_err(classify_sqlite_error)?;
-    }
-    if user_version < SCHEMA_VERSION {
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-            .map_err(classify_sqlite_error)?;
-    }
+    run_migrations(conn, user_version, steps)
+}
 
+pub(crate) fn run_migrations(
+    conn: &mut Connection,
+    mut current_version: i32,
+    steps: &[MigrationStep],
+) -> Result<(), SchemaInitError> {
+    for step in steps {
+        if current_version >= step.to_version {
+            continue;
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(classify_sqlite_error)?;
+        if let Err(err) = (step.apply)(&tx) {
+            return Err(classify_migration_step_error(step, err));
+        }
+        if let Err(err) = tx.execute_batch(&format!("PRAGMA user_version = {};", step.to_version)) {
+            return Err(classify_migration_step_error(step, err));
+        }
+        if let Err(err) = tx.commit() {
+            return Err(classify_migration_step_error(step, err));
+        }
+        current_version = step.to_version;
+    }
     Ok(())
+}
+
+fn classify_migration_step_error(step: &MigrationStep, error: rusqlite::Error) -> SchemaInitError {
+    if let Some(code) = error.sqlite_error_code() {
+        match code {
+            ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::DiskFull
+            | ErrorCode::SystemIoFailure => {
+                return SchemaInitError::Transient(error.to_string());
+            }
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt => {
+                return SchemaInitError::CorruptOrIncompatible(error.to_string());
+            }
+            _ => {}
+        }
+    }
+    SchemaInitError::MigrationFailed {
+        target_version: step.to_version,
+        step: step.name,
+        detail: error.to_string(),
+    }
 }
 
 pub(crate) fn classify_sqlite_error(error: rusqlite::Error) -> SchemaInitError {
