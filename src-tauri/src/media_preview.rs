@@ -33,7 +33,7 @@ pub(crate) enum MediaKind {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct MediaPreviewRequest {
     url: String,
     filename: String,
@@ -51,6 +51,51 @@ pub(crate) struct MediaPreviewRequest {
     width: Option<u32>,
     #[serde(default)]
     height: Option<u32>,
+    #[serde(default)]
+    items: Vec<MediaPreviewItem>,
+    #[serde(default)]
+    initial_index: usize,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaPreviewItem {
+    url: String,
+    filename: String,
+    kind: MediaKind,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    original_url: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    original_state: Option<String>,
+    #[serde(default)]
+    local_path: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+impl MediaPreviewItem {
+    fn into_request(self, items: Vec<Self>, initial_index: usize) -> MediaPreviewRequest {
+        MediaPreviewRequest {
+            url: self.url,
+            filename: self.filename,
+            kind: self.kind,
+            mime_type: self.mime_type,
+            original_url: self.original_url,
+            preview_url: self.preview_url,
+            original_state: self.original_state,
+            local_path: self.local_path,
+            width: self.width,
+            height: self.height,
+            items,
+            initial_index,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -70,6 +115,8 @@ pub(crate) struct MediaPreviewLabels {
     zoom_out: &'static str,
     zoom_reset: &'static str,
     load_failed: &'static str,
+    previous: &'static str,
+    next: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +146,8 @@ struct ActiveMediaItem {
 
 pub(crate) struct MediaPreviewState {
     active: Mutex<Option<ActiveMediaItem>>,
+    gallery: Mutex<Option<Vec<MediaPreviewItem>>>,
+    gallery_index: Mutex<usize>,
     active_request_id: AtomicU64,
     next_request_id: AtomicU64,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -111,6 +160,8 @@ impl Default for MediaPreviewState {
     fn default() -> Self {
         Self {
             active: Mutex::new(None),
+            gallery: Mutex::new(None),
+            gallery_index: Mutex::new(0),
             active_request_id: AtomicU64::new(0),
             next_request_id: AtomicU64::new(1),
             next_version: Mutex::new(0),
@@ -127,6 +178,8 @@ pub(crate) struct MediaPreviewWindowState {
     media_url: Option<String>,
     error_message: Option<String>,
     is_video: bool,
+    gallery_index: usize,
+    gallery_length: usize,
     labels: MediaPreviewLabels,
 }
 
@@ -164,6 +217,8 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             zoom_out: "缩小",
             zoom_reset: "重置缩放",
             load_failed: "加载失败",
+            previous: "上一项",
+            next: "下一项",
         },
         Locale::En => MediaPreviewLabels {
             open_external: "Open with System App",
@@ -173,6 +228,8 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             zoom_out: "Zoom Out",
             zoom_reset: "Reset Zoom",
             load_failed: "Failed to load",
+            previous: "Previous",
+            next: "Next",
         },
     }
 }
@@ -211,6 +268,24 @@ pub(crate) async fn preview(
     window: WebviewWindow,
     request: MediaPreviewRequest,
 ) -> Result<MediaPreviewResult, String> {
+    preview_with_resize(app, window, request, true).await
+}
+
+async fn preview_with_resize(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: MediaPreviewRequest,
+    resize_for_media: bool,
+) -> Result<MediaPreviewResult, String> {
+    let mut request = request;
+    if !request.items.is_empty() {
+        if request.items.len() > 200 {
+            return Err("PREVIEW_GALLERY_TOO_LARGE".into());
+        }
+        let items = request.items.clone();
+        let index = request.initial_index.min(items.len() - 1);
+        request = items[index].clone().into_request(items, index);
+    }
     let current_url = window.url().map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
     let folder = create_preview_folder(&app)?;
     let is_video = request.kind == MediaKind::Video;
@@ -309,6 +384,15 @@ pub(crate) async fn preview(
 
     let request_id = {
         let state = app.state::<MediaPreviewState>();
+        if request.items.is_empty() {
+            *state.gallery.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) = 0;
+        } else {
+            *state.gallery.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(request.items.clone());
+            *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) =
+                request.initial_index;
+        }
         let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
         state.active_request_id.store(id, Ordering::SeqCst);
         id
@@ -330,11 +414,16 @@ pub(crate) async fn preview(
         mime,
         is_video,
         hint_size,
+        resize_for_media,
         labels.clone(),
     )
     .await
     {
         invalidate_request_id(&app, request_id);
+        if let Some(state) = app.try_state::<MediaPreviewState>() {
+            *state.gallery.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+            *state.gallery_index.lock().unwrap_or_else(|poison| poison.into_inner()) = 0;
+        }
         let _ = tokio::fs::remove_dir_all(&folder).await;
         return Err(error);
     }
@@ -436,7 +525,13 @@ pub(crate) async fn preview(
             return;
         }
 
-        let shown = finish_native_viewer(bg_app.clone(), request_id, bg_file.clone(), is_video)
+        let shown = finish_native_viewer(
+            bg_app.clone(),
+            request_id,
+            bg_file.clone(),
+            is_video,
+            resize_for_media,
+        )
             .await
             .unwrap_or(false);
         if !shown {
@@ -580,6 +675,7 @@ async fn begin_native_viewer(
     _mime: String,
     is_video: bool,
     hint_size: Option<(u32, u32)>,
+    resize_for_media: bool,
     labels: MediaPreviewLabels,
 ) -> Result<(), String> {
     use std::ffi::{c_void, CString};
@@ -591,6 +687,7 @@ async fn begin_native_viewer(
             is_video: bool,
             hint_width: u32,
             hint_height: u32,
+            resize_for_media: bool,
             host_ns_window: *mut c_void,
             open_external_label: *const std::ffi::c_char,
             download_label: *const std::ffi::c_char,
@@ -630,6 +727,7 @@ async fn begin_native_viewer(
                 is_video,
                 hint_width,
                 hint_height,
+                resize_for_media,
                 host_ns_window,
                 c_open.as_ptr(),
                 c_download.as_ptr(),
@@ -662,6 +760,7 @@ async fn finish_native_viewer(
     request_id: u64,
     file: PathBuf,
     is_video: bool,
+    resize_for_media: bool,
 ) -> Result<bool, String> {
     use std::ffi::CString;
     extern "C" {
@@ -669,6 +768,7 @@ async fn finish_native_viewer(
             request_id: u64,
             file_path: *const std::ffi::c_char,
             is_video: bool,
+            resize_for_media: bool,
         ) -> bool;
     }
 
@@ -676,7 +776,9 @@ async fn finish_native_viewer(
         CString::new(file.to_string_lossy().as_bytes()).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let ok = unsafe { snack_finish_media_preview(request_id, c_file.as_ptr(), is_video) };
+        let ok = unsafe {
+            snack_finish_media_preview(request_id, c_file.as_ptr(), is_video, resize_for_media)
+        };
         let _ = sender.send(ok);
     })
     .map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
@@ -706,6 +808,7 @@ async fn begin_native_viewer(
     mime: String,
     is_video: bool,
     hint_size: Option<(u32, u32)>,
+    resize_for_media: bool,
     _labels: MediaPreviewLabels,
 ) -> Result<(), String> {
     let (previous, programmatic_move) = {
@@ -725,7 +828,7 @@ async fn begin_native_viewer(
             request_id,
             status: MediaLoadStatus::Loading,
             hint_size,
-            resized_for_actual: false,
+            resized_for_actual: !resize_for_media,
             opened_externally: false,
             source_label: main_window.label().to_owned(),
         });
@@ -741,13 +844,15 @@ async fn begin_native_viewer(
     }
 
     if let Some(existing) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) {
-        crate::window_state::media_preview_resize_keeping_center(
-            &app,
-            &existing,
-            Some(&main_window),
-            hint_size,
-            &programmatic_move,
-        );
+        if resize_for_media {
+            crate::window_state::media_preview_resize_keeping_center(
+                &app,
+                &existing,
+                Some(&main_window),
+                hint_size,
+                &programmatic_move,
+            );
+        }
         let _ =
             existing.eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
         let _ = existing.show();
@@ -801,6 +906,7 @@ async fn finish_native_viewer(
     request_id: u64,
     _file: PathBuf,
     _is_video: bool,
+    _resize_for_media: bool,
 ) -> Result<bool, String> {
     let Some(win) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) else {
         return Ok(false);
@@ -1150,6 +1256,19 @@ pub(crate) fn media_preview_get_state(
         return Err("unauthorized".into());
     }
     let labels = labels_for_locale(crate::i18n::snapshot(&app).locale);
+    let (gallery_index, gallery_length) = app
+        .try_state::<MediaPreviewState>()
+        .map(|state| {
+            let index = *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner());
+            let length = state
+                .gallery
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map_or(1, Vec::len);
+            (index, length)
+        })
+        .unwrap_or((0, 0));
     let item = app
         .try_state::<MediaPreviewState>()
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
@@ -1161,6 +1280,8 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: None,
                 is_video: item.is_video,
+                gallery_index,
+                gallery_length,
                 labels,
             },
             MediaLoadStatus::Ready => MediaPreviewWindowState {
@@ -1169,6 +1290,8 @@ pub(crate) fn media_preview_get_state(
                 media_url: Some(media_url_for_version(item.version)),
                 error_message: None,
                 is_video: item.is_video,
+                gallery_index,
+                gallery_length,
                 labels,
             },
             MediaLoadStatus::Error(message) => MediaPreviewWindowState {
@@ -1177,6 +1300,8 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: Some(message),
                 is_video: item.is_video,
+                gallery_index,
+                gallery_length,
                 labels,
             },
         },
@@ -1186,9 +1311,51 @@ pub(crate) fn media_preview_get_state(
             media_url: None,
             error_message: None,
             is_video: false,
+            gallery_index: 0,
+            gallery_length: 0,
             labels,
         },
     })
+}
+
+#[tauri::command]
+pub(crate) async fn media_preview_navigate(
+    app: AppHandle,
+    window: WebviewWindow,
+    direction: i32,
+) -> Result<(), String> {
+    if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
+        return Err("unauthorized".into());
+    }
+    let (items, next_index, source_label) = {
+        let state = app.state::<MediaPreviewState>();
+        let items = state
+            .gallery
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or("gallery unavailable")?;
+        let current = *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner());
+        let next = current as isize + direction.signum() as isize;
+        if next < 0 || next >= items.len() as isize {
+            return Ok(());
+        }
+        let source_label = state
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|item| item.source_label.clone())
+            .ok_or("preview unavailable")?;
+        *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) = next as usize;
+        (items, next as usize, source_label)
+    };
+    let source_window = app
+        .get_webview_window(&source_label)
+        .ok_or("source window unavailable")?;
+    let request = items[next_index].clone().into_request(items, next_index);
+    preview_with_resize(app, source_window, request, false).await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1531,6 +1698,8 @@ mod progressive_preview_tests {
             local_path: None,
             width: None,
             height: None,
+            items: Vec::new(),
+            initial_index: 0,
         }
     }
 
@@ -1698,6 +1867,25 @@ mod tests {
         );
         assert_eq!(normalize_hint_size(Some(0), Some(1080)), None);
         assert_eq!(normalize_hint_size(Some(70_000), Some(1080)), None);
+    }
+
+    #[test]
+    fn deserializes_mixed_gallery_payload_and_clamps_initial_index_at_dispatch() {
+        let request: MediaPreviewRequest = serde_json::from_value(serde_json::json!({
+            "url": "/api/snack/files/2/content",
+            "filename": "clip.mp4",
+            "kind": "video",
+            "initialIndex": 1,
+            "items": [
+                { "kind": "image", "url": "/api/snack/files/1/content", "filename": "photo.png", "thumbnailUrl": "/thumb", "blake3": "hash" },
+                { "kind": "video", "url": "/api/snack/files/2/content", "filename": "clip.mp4", "posterUrl": "/poster" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(request.initial_index, 1);
+        assert_eq!(request.items[0].kind, MediaKind::Image);
+        assert_eq!(request.items[1].kind, MediaKind::Video);
     }
 
     #[test]

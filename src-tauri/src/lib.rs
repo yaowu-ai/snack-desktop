@@ -95,6 +95,7 @@ pub fn run() {
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
+            media_preview::media_preview_navigate,
             media_preview::media_preview_download,
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,

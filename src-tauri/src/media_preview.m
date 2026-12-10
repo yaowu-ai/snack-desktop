@@ -565,6 +565,7 @@ static const NSInteger kCenterStateVersion = 2;
                           isVideo:(BOOL)isVideo
                         hintWidth:(uint32_t)hintWidth
                        hintHeight:(uint32_t)hintHeight
+                   resizeForMedia:(BOOL)resizeForMedia
                     hostWindowPtr:(void *)hostWindowPtr {
   [self ensureWindow];
   [self cleanupCurrentMedia];
@@ -595,10 +596,12 @@ static const NSInteger kCenterStateVersion = 2;
   self.errorLabel.hidden = YES;
   [self.loadingSpinner startAnimation:nil];
 
-  NSRect targetFrame = [self targetFrameForMediaWidth:(CGFloat)hintWidth
-                                               height:(CGFloat)hintHeight
-                                           hostScreen:hostScreen];
-  [self applyProgrammaticFrame:targetFrame];
+  if (resizeForMedia || !self.window.isVisible) {
+    NSRect targetFrame = [self targetFrameForMediaWidth:(CGFloat)hintWidth
+                                                 height:(CGFloat)hintHeight
+                                             hostScreen:hostScreen];
+    [self applyProgrammaticFrame:targetFrame];
+  }
 
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
@@ -607,7 +610,8 @@ static const NSInteger kCenterStateVersion = 2;
 
 - (BOOL)finishPreviewWithRequestId:(uint64_t)requestId
                           filePath:(NSString *)path
-                           isVideo:(BOOL)isVideo {
+                           isVideo:(BOOL)isVideo
+                    resizeForMedia:(BOOL)resizeForMedia {
   if (!self.window || !self.window.isVisible || requestId != self.activeRequestId) {
     return NO;
   }
@@ -633,7 +637,7 @@ static const NSInteger kCenterStateVersion = 2;
     self.playerView.player = player;
     [player play];
 
-    if (!self.hasDimensionHint) {
+    if (resizeForMedia && !self.hasDimensionHint) {
       __weak typeof(self) weakSelf = self;
       [asset loadValuesAsynchronouslyForKeys:@[ @"tracks" ]
                            completionHandler:^{
@@ -675,10 +679,10 @@ static const NSInteger kCenterStateVersion = 2;
   }
 
   NSSize actualSize = [self pixelSizeForImage:image];
-  BOOL shouldResize =
+  BOOL shouldResize = resizeForMedia && (
       !self.hasDimensionHint ||
       fabs(actualSize.width - self.lastHintSize.width) > 2.0 ||
-      fabs(actualSize.height - self.lastHintSize.height) > 2.0;
+      fabs(actualSize.height - self.lastHintSize.height) > 2.0);
   if (shouldResize && actualSize.width >= 1.0 && actualSize.height >= 1.0) {
     NSRect nextFrame = [self targetFrameForMediaWidth:actualSize.width
                                                height:actualSize.height
@@ -966,6 +970,7 @@ bool snack_begin_media_preview(uint64_t request_id,
                                bool is_video,
                                uint32_t hint_width,
                                uint32_t hint_height,
+                               bool resize_for_media,
                                void *host_ns_window,
                                const char *open_external_label,
                                const char *download_label,
@@ -1012,16 +1017,21 @@ bool snack_begin_media_preview(uint64_t request_id,
                                                   isVideo:is_video
                                                 hintWidth:hint_width
                                                hintHeight:hint_height
+                                            resizeForMedia:resize_for_media
                                             hostWindowPtr:host_ns_window];
 }
 
-bool snack_finish_media_preview(uint64_t request_id, const char *file_path, bool is_video) {
+bool snack_finish_media_preview(uint64_t request_id,
+                                const char *file_path,
+                                bool is_video,
+                                bool resize_for_media) {
   if (!activeMediaController || !file_path) return false;
   NSString *nsPath = [NSString stringWithUTF8String:file_path];
   if (!nsPath) return false;
   return [activeMediaController finishPreviewWithRequestId:request_id
                                                   filePath:nsPath
-                                                   isVideo:is_video];
+                                                   isVideo:is_video
+                                            resizeForMedia:resize_for_media];
 }
 
 void snack_fail_media_preview(uint64_t request_id, const char *message) {
