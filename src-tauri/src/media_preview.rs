@@ -47,6 +47,9 @@ pub(crate) struct MediaPreviewRequest {
     original_state: Option<String>,
     #[serde(default)]
     local_path: Option<String>,
+    /// 原图内容 BLAKE3，用于命中消息多媒体缓存（msg-media/<scope>/<kind>/<blake3>）。
+    #[serde(default)]
+    blake3: Option<String>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -73,6 +76,9 @@ struct MediaPreviewItem {
     original_state: Option<String>,
     #[serde(default)]
     local_path: Option<String>,
+    /// 原图内容 BLAKE3，用于命中消息多媒体缓存（msg-media/<scope>/<kind>/<blake3>）。
+    #[serde(default)]
+    blake3: Option<String>,
     #[serde(default)]
     width: Option<u32>,
     #[serde(default)]
@@ -90,6 +96,7 @@ impl MediaPreviewItem {
             preview_url: self.preview_url,
             original_state: self.original_state,
             local_path: self.local_path,
+            blake3: self.blake3,
             width: self.width,
             height: self.height,
             items,
@@ -141,6 +148,10 @@ struct ActiveMediaItem {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     resized_for_actual: bool,
     opened_externally: bool,
+    /// true：path 位于本次预览专属临时目录，可随预览清理；false：path 指向共享缓存文件，严禁删除其父目录。
+    owned_temp: bool,
+    /// 前端停靠事件使用的预览 id；缓存命中时 path 不在预览目录下，不能再从 path.parent() 推导。
+    preview_id: String,
     source_label: String,
 }
 
@@ -196,7 +207,11 @@ enum MediaLoadSource {
         token: String,
         current_url: tauri::Url,
         limit: u64,
+        /// 下载的是原图且带 blake3 时，成功后导入消息多媒体缓存。
+        cache_import: Option<(String, &'static str)>,
     },
+    /// 已就绪（从缓存硬链接到预览目录），无需后台加载。
+    Prepared,
 }
 
 pub(crate) fn initialize(app: &AppHandle) {
@@ -300,8 +315,33 @@ async fn preview_with_resize(
 
     let (primary_url, fallback_url) = resolve_preferred_preview_url(&request);
 
+    let cache_kind: &'static str = if is_video { "video" } else { "image" };
+    let cache_hash = request
+        .blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned);
+    // 缓存文件经 blake3 校验即原图，命中时无论本次 URL 指向哪个版本都可直接展示。
+    let cached_path = match cache_hash.as_deref() {
+        Some(hash) => lookup_preview_cache(&app, hash, cache_kind).await,
+        None => None,
+    };
+    let cache_import = cache_hash
+        .filter(|_| targets_original_content(&request, primary_url))
+        .map(|hash| (hash, cache_kind));
+
+    let mut owned_temp = true;
     let (file, mime, source) =
-        if let Some(local_source) = resolve_safe_local_path(request.local_path.as_deref()) {
+        if let Some(cache_path) = cached_path {
+            let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
+            let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
+            // 直接引用缓存文件：不链接、不拷贝（跨卷时硬链接失败会退化为整份拷贝，大视频即卡在"载入中"）。
+            // owned_temp = false 保证预览清理不会删到缓存文件；本次预览目录用不上，立即删除。
+            owned_temp = false;
+            let _ = std::fs::remove_dir(&folder);
+            (cache_path, mime, MediaLoadSource::Prepared)
+        } else if let Some(local_source) = resolve_safe_local_path(request.local_path.as_deref()) {
             let ext = infer_extension(&sanitized_name, request.mime_type.as_deref(), is_video);
             let mime = infer_mime(ext, request.mime_type.as_deref(), is_video);
             let file = build_preview_file_path(&folder, &sanitized_name, ext);
@@ -378,6 +418,7 @@ async fn preview_with_resize(
                     token,
                     current_url,
                     limit,
+                    cache_import,
                 },
             )
         };
@@ -415,7 +456,9 @@ async fn preview_with_resize(
         is_video,
         hint_size,
         resize_for_media,
+        owned_temp,
         labels.clone(),
+        preview_id.clone(),
     )
     .await
     {
@@ -479,11 +522,14 @@ async fn preview_with_resize(
                 token,
                 current_url,
                 limit,
+                cache_import,
             } => {
+                let mut used_primary = true;
                 if download(&bg_file, url, &token, limit, &bg_app, request_id)
                     .await
                     .is_err()
                 {
+                    used_primary = false;
                     let recovered = if let Some(fb_url) = fallback_url {
                         is_request_current(&bg_app, request_id)
                             && download(&bg_file, fb_url, &token, limit, &bg_app, request_id)
@@ -516,8 +562,14 @@ async fn preview_with_resize(
                     let _ = tokio::fs::remove_dir_all(&bg_folder).await;
                     return;
                 }
+                if used_primary {
+                    if let Some((hash, kind)) = cache_import {
+                        import_preview_into_cache(&bg_app, &hash, kind, &bg_file).await;
+                    }
+                }
                 Some(token)
             }
+            MediaLoadSource::Prepared => None,
         };
 
         if !is_request_current(&bg_app, request_id) {
@@ -531,6 +583,7 @@ async fn preview_with_resize(
             bg_file.clone(),
             is_video,
             resize_for_media,
+            owned_temp,
         )
             .await
             .unwrap_or(false);
@@ -622,12 +675,10 @@ fn close_matching(app: &AppHandle, path: &Path) {
     }
 }
 
-fn dock_to_source(source: &WebviewWindow, file: &Path) -> Result<(), String> {
-    let id = file
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|s| s.to_str())
-        .ok_or("invalid preview id")?;
+fn dock_to_source(source: &WebviewWindow, id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err("invalid preview id".into());
+    }
     let detail = serde_json::to_string(id).map_err(|_| "invalid preview id")?;
     source
         .eval(format!(
@@ -640,7 +691,7 @@ fn dock_to_source(source: &WebviewWindow, file: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-static MAC_DOCK_TARGET: Mutex<Option<(WebviewWindow, PathBuf)>> = Mutex::new(None);
+static MAC_DOCK_TARGET: Mutex<Option<(WebviewWindow, String)>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
 static MAC_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -651,7 +702,7 @@ extern "C" fn dock_mac_preview() -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    target.is_some_and(|(window, file)| dock_to_source(&window, &file).is_ok())
+    target.is_some_and(|(window, id)| dock_to_source(&window, &id).is_ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -676,9 +727,12 @@ async fn begin_native_viewer(
     is_video: bool,
     hint_size: Option<(u32, u32)>,
     resize_for_media: bool,
+    _owned_temp: bool,
     labels: MediaPreviewLabels,
+    preview_id: String,
 ) -> Result<(), String> {
     use std::ffi::{c_void, CString};
+    let _ = file;
     extern "C" {
         fn snack_begin_media_preview(
             request_id: u64,
@@ -741,7 +795,7 @@ async fn begin_native_viewer(
             )
         };
         if ok {
-            *MAC_DOCK_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some((main_window, file));
+            *MAC_DOCK_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some((main_window, preview_id));
         }
         let _ = sender.send(ok);
     })
@@ -761,6 +815,7 @@ async fn finish_native_viewer(
     file: PathBuf,
     is_video: bool,
     resize_for_media: bool,
+    owned_temp: bool,
 ) -> Result<bool, String> {
     use std::ffi::CString;
     extern "C" {
@@ -769,6 +824,7 @@ async fn finish_native_viewer(
             file_path: *const std::ffi::c_char,
             is_video: bool,
             resize_for_media: bool,
+            owned: bool,
         ) -> bool;
     }
 
@@ -777,7 +833,13 @@ async fn finish_native_viewer(
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let ok = unsafe {
-            snack_finish_media_preview(request_id, c_file.as_ptr(), is_video, resize_for_media)
+            snack_finish_media_preview(
+                request_id,
+                c_file.as_ptr(),
+                is_video,
+                resize_for_media,
+                owned_temp,
+            )
         };
         let _ = sender.send(ok);
     })
@@ -809,7 +871,9 @@ async fn begin_native_viewer(
     is_video: bool,
     hint_size: Option<(u32, u32)>,
     resize_for_media: bool,
+    owned_temp: bool,
     _labels: MediaPreviewLabels,
+    preview_id: String,
 ) -> Result<(), String> {
     let (previous, programmatic_move) = {
         let state = app.state::<MediaPreviewState>();
@@ -830,13 +894,15 @@ async fn begin_native_viewer(
             hint_size,
             resized_for_actual: !resize_for_media,
             opened_externally: false,
+            owned_temp,
+            preview_id,
             source_label: main_window.label().to_owned(),
         });
         (prev, Arc::clone(&state.programmatic_move))
     };
 
     if let Some(prev) = previous {
-        if !prev.opened_externally {
+        if !prev.opened_externally && prev.owned_temp {
             if let Some(folder) = prev.path.parent() {
                 let _ = tokio::fs::remove_dir_all(folder).await;
             }
@@ -907,6 +973,7 @@ async fn finish_native_viewer(
     _file: PathBuf,
     _is_video: bool,
     _resize_for_media: bool,
+    _owned_temp: bool,
 ) -> Result<bool, String> {
     let Some(win) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) else {
         return Ok(false);
@@ -976,7 +1043,7 @@ fn cleanup_active_state(app: &AppHandle, only_path: Option<&Path>) {
         }
     };
     if let Some(item) = removed {
-        if !item.opened_externally {
+        if !item.opened_externally && item.owned_temp {
             if let Some(folder) = item.path.parent() {
                 let _ = std::fs::remove_dir_all(folder);
             }
@@ -1353,8 +1420,9 @@ pub(crate) async fn media_preview_navigate(
     let source_window = app
         .get_webview_window(&source_label)
         .ok_or("source window unavailable")?;
-    let request = items[next_index].clone().into_request(items, next_index);
-    preview_with_resize(app, source_window, request, false).await?;
+    let request = items[next_index].clone().into_request(items.clone(), next_index);
+    preview_with_resize(app.clone(), source_window.clone(), request, false).await?;
+    prefetch_neighbors(&app, &source_window, &items, next_index);
     Ok(())
 }
 
@@ -1475,7 +1543,7 @@ pub(crate) fn media_preview_close(window: WebviewWindow, dock: Option<bool>) -> 
         let source = window
             .get_webview_window(&item.source_label)
             .ok_or("source unavailable")?;
-        dock_to_source(&source, &item.path)?;
+        dock_to_source(&source, &item.preview_id)?;
     }
     window.close().map_err(|_| "failed to close preview".into())
 }
@@ -1660,6 +1728,101 @@ fn resolve_preferred_preview_url(request: &MediaPreviewRequest) -> (&str, Option
     (preview, None)
 }
 
+/// 本次加载的 URL 是否就是 blake3 对应的原图（只有这种情况才能把下载结果按该 hash 入缓存）。
+fn targets_original_content(request: &MediaPreviewRequest, primary_url: &str) -> bool {
+    let non_empty = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match non_empty(&request.original_url) {
+        Some(original) => original == primary_url,
+        None => non_empty(&request.preview_url).is_none() && primary_url == request.url.trim(),
+    }
+}
+
+/// 后台预取相邻图片原图进消息多媒体缓存（视频体积大，不预取）；已缓存时 resolve_media 直接命中返回。
+fn prefetch_neighbors(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    items: &[MediaPreviewItem],
+    index: usize,
+) {
+    let Ok(current_url) = window.url() else {
+        return;
+    };
+    for neighbor in [index.checked_sub(1), index.checked_add(1)].into_iter().flatten() {
+        let Some(item) = items.get(neighbor) else {
+            continue;
+        };
+        if item.kind != MediaKind::Image {
+            continue;
+        }
+        let Some(hash) = item
+            .blake3
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let req = item.clone().into_request(Vec::new(), 0);
+        let (primary, _) = resolve_preferred_preview_url(&req);
+        if primary.starts_with("data:") || !targets_original_content(&req, primary) {
+            continue;
+        }
+        let Ok(abs) = resolve_snack_file_url(&current_url, primary) else {
+            continue;
+        };
+        if abs.origin() != current_url.origin() || ensure_supported_file_endpoint(&abs).is_err() {
+            continue;
+        }
+        let Ok((resolved_url, cookie_token)) =
+            crate::msgdb::media::resolve_remote_download_auth(window, abs.as_str())
+        else {
+            continue;
+        };
+        let mime = req.mime_type.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let (Some(cache), Some(db)) = (
+                app.try_state::<crate::msgdb::media::MediaCacheManager>(),
+                app.try_state::<crate::msgdb::MsgDbManager>(),
+            ) else {
+                return;
+            };
+            let Some(scope) = cache.active_scope() else {
+                return;
+            };
+            let _ = cache
+                .resolve_media(&db, &scope, &hash, "image", &resolved_url, mime.as_deref(), cookie_token)
+                .await;
+        });
+    }
+}
+
+async fn lookup_preview_cache(app: &AppHandle, hash: &str, kind: &str) -> Option<PathBuf> {
+    let cache = app.try_state::<crate::msgdb::media::MediaCacheManager>()?;
+    let db = app.try_state::<crate::msgdb::MsgDbManager>()?;
+    let scope = cache.active_scope()?;
+    cache.lookup_cached_path(&db, &scope, hash, kind).await
+}
+
+async fn import_preview_into_cache(app: &AppHandle, hash: &str, kind: &str, file: &Path) {
+    let (Some(cache), Some(db)) = (
+        app.try_state::<crate::msgdb::media::MediaCacheManager>(),
+        app.try_state::<crate::msgdb::MsgDbManager>(),
+    ) else {
+        return;
+    };
+    let (Some(scope), Some(path)) = (cache.active_scope(), file.to_str()) else {
+        return;
+    };
+    let _ = cache.import_local(&db, &scope, hash, kind, path, None).await;
+}
+
 fn resolve_safe_local_path(raw: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -1696,11 +1859,48 @@ mod progressive_preview_tests {
             preview_url: preview_url.map(str::to_string),
             original_state: original_state.map(str::to_string),
             local_path: None,
+            blake3: None,
             width: None,
             height: None,
             items: Vec::new(),
             initial_index: 0,
         }
+    }
+
+    #[test]
+    fn cache_import_only_when_loading_original_content() {
+        // 原图就绪：primary 为 original_url → 可按 blake3 入缓存
+        let r = req("/u", Some("/orig"), Some("/prev"), Some("ready"));
+        let (primary, _) = resolve_preferred_preview_url(&r);
+        assert!(targets_original_content(&r, primary));
+        // 原图未就绪：primary 为预览图 → 禁止入缓存
+        let r = req("/u", Some("/orig"), Some("/prev"), Some("pending"));
+        let (primary, _) = resolve_preferred_preview_url(&r);
+        assert!(!targets_original_content(&r, primary));
+        // 无 original/preview：url 即原图
+        let r = req("/u", None, None, None);
+        let (primary, _) = resolve_preferred_preview_url(&r);
+        assert!(targets_original_content(&r, primary));
+        // 仅有 preview_url：不能确认是原图
+        let r = req("/u", None, Some("/prev"), None);
+        let (primary, _) = resolve_preferred_preview_url(&r);
+        assert!(!targets_original_content(&r, primary));
+    }
+
+    #[test]
+    fn gallery_item_blake3_survives_into_request() {
+        let payload = serde_json::json!({
+            "url": "/a", "filename": "a.png", "kind": "image",
+            "items": [
+                { "kind": "image", "url": "/a", "filename": "a.png", "blake3": "h1" },
+                { "kind": "image", "url": "/b", "filename": "b.png", "blake3": "h2" }
+            ],
+            "initialIndex": 1
+        });
+        let request: MediaPreviewRequest = serde_json::from_value(payload).unwrap();
+        let items = request.items.clone();
+        let active = items[1].clone().into_request(items, 1);
+        assert_eq!(active.blake3.as_deref(), Some("h2"));
     }
 
     #[test]
@@ -2075,6 +2275,8 @@ mod tests {
             hint_size: None,
             resized_for_actual: false,
             opened_externally: false,
+            owned_temp: true,
+            preview_id: "test-preview".into(),
             source_label: "main".into(),
         };
         let second_item = ActiveMediaItem {
@@ -2088,6 +2290,8 @@ mod tests {
             hint_size: None,
             resized_for_actual: false,
             opened_externally: false,
+            owned_temp: true,
+            preview_id: "test-preview".into(),
             source_label: "main".into(),
         };
 

@@ -189,6 +189,40 @@ impl MediaCacheManager {
         }
     }
 
+    pub(crate) fn active_scope(&self) -> Option<String> {
+        self.active_scope_key.read().ok().and_then(|guard| guard.clone())
+    }
+
+    /// 只查不下载：命中返回缓存文件路径并刷新访问时间；文件被手动清理时返回 None。
+    pub(crate) async fn lookup_cached_path(
+        &self,
+        db: &MsgDbManager,
+        scope_key: &str,
+        hash: &str,
+        kind: &str,
+    ) -> Option<PathBuf> {
+        let normalized_hash = validate_blake3_hex(hash).ok()?;
+        let normalized_kind = validate_media_kind(kind).ok()?;
+        if !is_valid_scope_key(scope_key) {
+            return None;
+        }
+        let entry = self
+            .lookup_existing(db, scope_key, &normalized_hash, normalized_kind)
+            .await
+            .ok()??;
+        let _ = db
+            .execute(
+                scope_key,
+                StoreCommand::MediaTouch {
+                    hash: normalized_hash,
+                    kind: normalized_kind.to_string(),
+                    accessed_at: now_ms(),
+                },
+            )
+            .await;
+        Some(PathBuf::from(entry.path))
+    }
+
     pub(crate) fn clear_active_scope_if_matches(&self, scope_key: &str) {
         if let Ok(mut guard) = self.active_scope_key.write() {
             if guard.as_deref() == Some(scope_key) {

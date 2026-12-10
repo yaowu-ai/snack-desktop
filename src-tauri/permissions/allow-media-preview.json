@@ -3,10 +3,11 @@
   "permission": [
     {
       "identifier": "allow-media-preview",
-      "description": "Allow the native media preview window to read state, download, open externally, and close.",
+      "description": "Allow the native media preview window to read state, navigate gallery items, download, open externally, and close.",
       "commands": {
         "allow": [
           "media_preview_get_state",
+          "media_preview_navigate",
           "media_preview_download",
           "media_preview_open_external",
           "media_preview_close",

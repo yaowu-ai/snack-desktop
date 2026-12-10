@@ -159,6 +159,8 @@ static const NSInteger kCenterStateVersion = 2;
 @property(nonatomic, strong) NSButton *downloadButton;
 @property(nonatomic, strong) NSButton *openExternalButton;
 @property(nonatomic, strong) NSURL *currentFileURL;
+// currentFileURL 是否位于本次预览独占的临时目录；为 NO 时（直接引用消息多媒体缓存文件）绝不删除其所在目录。
+@property(nonatomic, assign) BOOL currentFileOwned;
 @property(nonatomic, copy) NSString *suggestedFilename;
 @property(nonatomic, copy) NSString *statePath;
 @property(nonatomic, copy) NSString *loadFailedLabel;
@@ -611,13 +613,15 @@ static const NSInteger kCenterStateVersion = 2;
 - (BOOL)finishPreviewWithRequestId:(uint64_t)requestId
                           filePath:(NSString *)path
                            isVideo:(BOOL)isVideo
-                    resizeForMedia:(BOOL)resizeForMedia {
+                    resizeForMedia:(BOOL)resizeForMedia
+                             owned:(BOOL)owned {
   if (!self.window || !self.window.isVisible || requestId != self.activeRequestId) {
     return NO;
   }
 
   NSURL *fileURL = [NSURL fileURLWithPath:path];
   self.currentFileURL = fileURL;
+  self.currentFileOwned = owned;
   self.isVideo = isVideo;
   self.isLoading = NO;
   self.openedExternally = NO;
@@ -835,7 +839,7 @@ static const NSInteger kCenterStateVersion = 2;
 - (void)handleSave {
   if (self.isLoading || !self.currentFileURL) return;
   NSURL *sourceURL = self.currentFileURL;
-  NSURL *sourceFolder = [self mediaFolderForFileURL:sourceURL];
+  NSURL *sourceFolder = self.currentFileOwned ? [self mediaFolderForFileURL:sourceURL] : nil;
   if (sourceFolder) {
     [self.retainedFolders addObject:sourceFolder];
   }
@@ -937,7 +941,7 @@ static const NSInteger kCenterStateVersion = 2;
     self.playerView.player = nil;
   }
   self.imageView.image = nil;
-  if (self.currentFileURL && !self.openedExternally) {
+  if (self.currentFileURL && self.currentFileOwned && !self.openedExternally) {
     NSURL *folder = [self mediaFolderForFileURL:self.currentFileURL];
     if (folder) {
       if ([self.retainedFolders countForObject:folder] > 0) {
@@ -948,6 +952,7 @@ static const NSInteger kCenterStateVersion = 2;
     }
   }
   self.currentFileURL = nil;
+  self.currentFileOwned = NO;
   self.suggestedFilename = nil;
   self.openedExternally = NO;
 }
@@ -1024,14 +1029,16 @@ bool snack_begin_media_preview(uint64_t request_id,
 bool snack_finish_media_preview(uint64_t request_id,
                                 const char *file_path,
                                 bool is_video,
-                                bool resize_for_media) {
+                                bool resize_for_media,
+                                bool owned) {
   if (!activeMediaController || !file_path) return false;
   NSString *nsPath = [NSString stringWithUTF8String:file_path];
   if (!nsPath) return false;
   return [activeMediaController finishPreviewWithRequestId:request_id
                                                   filePath:nsPath
                                                    isVideo:is_video
-                                            resizeForMedia:resize_for_media];
+                                            resizeForMedia:resize_for_media
+                                                     owned:owned];
 }
 
 void snack_fail_media_preview(uint64_t request_id, const char *message) {
