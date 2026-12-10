@@ -2371,15 +2371,18 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
             );
 
             let transcript = match outcome {
-                Ok(transcribe::TranscriptionOutcome::NoAudioDetected) => {
+                Ok(transcribe::TranscriptionOutcome::NoAudioDetected { silent_input }) => {
                     crate::logging::write_app_log(
                         &app,
                         "info",
                         "meeting-transcribe",
-                        "transcription finished without audio",
-                        Some(&serde_json::json!({ "recordingId": recording_id.as_str() })),
+                        "transcription finished without valid audio",
+                        Some(&serde_json::json!({
+                            "recordingId": recording_id.as_str(),
+                            "silentInput": silent_input,
+                        })),
                     );
-                    finish_without_audio(&app, &store, &recording_id);
+                    finish_without_audio(&app, &store, &recording_id, silent_input);
                     return;
                 }
                 Ok(transcribe::TranscriptionOutcome::Detected {
@@ -2640,13 +2643,23 @@ fn prune_finished_audio(app: &AppHandle, store: &MeetingStore) {
     }
 }
 
-fn finish_without_audio(app: &AppHandle, store: &MeetingStore, recording_id: &str) {
+fn finish_without_audio(
+    app: &AppHandle,
+    store: &MeetingStore,
+    recording_id: &str,
+    silent_input: bool,
+) {
     let Some(mut task) = store.load_task_record(recording_id) else {
         return;
     };
+    if task.state != TaskState::TranscribingLocal {
+        return;
+    }
     task.state = TaskState::NoAudioDetected;
-    // This outcome is produced only by inspecting PCM, never by empty ASR output.
-    task.audio_capture_issue = Some(state::AudioCaptureIssue::NoAudio);
+    // Only the PCM silence check supplies evidence about capture.
+    if silent_input {
+        task.audio_capture_issue = Some(state::AudioCaptureIssue::NoAudio);
+    }
     task.transcript = None;
     task.transcript_path = None;
     task.error = None;
