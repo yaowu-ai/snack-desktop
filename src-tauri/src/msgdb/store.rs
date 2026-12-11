@@ -121,6 +121,8 @@ pub(crate) struct ConvMeta {
     pub(crate) last_read_seq: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) legacy_min_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_op_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -137,6 +139,8 @@ pub(crate) struct ConvMetaPatch {
     pub(crate) last_read_seq: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(crate) legacy_min_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) local_op_id: Option<Option<String>>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -1502,13 +1506,14 @@ fn row_to_conv_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConvMeta> {
         last_access: row.get(6)?,
         last_read_seq: row.get(7)?,
         legacy_min_id: row.get(8)?,
+        local_op_id: row.get(9)?,
     })
 }
 
 pub(crate) fn get_meta(conn: &Connection, conv_id: &str) -> Result<Option<ConvMeta>, StoreError> {
     conn.query_row(
         "SELECT conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-                last_access, last_read_seq, legacy_min_id
+                last_access, last_read_seq, legacy_min_id, local_op_id
          FROM conv_meta
          WHERE conv_id = ?1",
         params![conv_id],
@@ -1537,7 +1542,7 @@ fn upsert_meta_in_tx(
     let current = tx
         .query_row(
             "SELECT conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-                    last_access, last_read_seq, legacy_min_id
+                    last_access, last_read_seq, legacy_min_id, local_op_id
              FROM conv_meta
              WHERE conv_id = ?1",
             params![conv_id],
@@ -1587,12 +1592,17 @@ fn upsert_meta_in_tx(
         Some(val) => val,
         None => current.as_ref().and_then(|c| c.legacy_min_id.clone()),
     };
+    let local_op_id = match patch.local_op_id {
+        Some(Some(val)) if !val.is_empty() => Some(val),
+        Some(_) => None,
+        None => current.as_ref().and_then(|c| c.local_op_id.clone()),
+    };
 
     tx.execute(
         "INSERT OR REPLACE INTO conv_meta (
             conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-            last_access, last_read_seq, legacy_min_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            last_access, last_read_seq, legacy_min_id, local_op_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             conv_id,
             kind,
@@ -1603,6 +1613,7 @@ fn upsert_meta_in_tx(
             last_access,
             last_read_seq,
             legacy_min_id,
+            local_op_id,
         ],
     )
     .map_err(StoreError::from_sqlite)?;
@@ -1986,7 +1997,7 @@ pub(crate) fn evict(conn: &mut Connection, policy: &EvictionPolicy) -> Result<()
         total = total.saturating_sub(count);
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2004,7 +2015,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2014,7 +2025,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL",
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL",
             [],
         )
         .map_err(StoreError::from_sqlite)?;
@@ -2118,7 +2129,7 @@ pub(crate) fn purge_expired_conversations(
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )

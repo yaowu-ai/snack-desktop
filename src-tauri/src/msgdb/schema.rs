@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 4;
+pub(crate) const SCHEMA_VERSION: i32 = 5;
 
 pub(crate) const MESSAGE_TABLE_COLUMNS: &[&str] = &[
     "conv_id",
@@ -130,6 +130,13 @@ fn migrate_to_v4(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     tx.execute_batch(SCHEMA_V4_SQL)
 }
 
+fn migrate_to_v5(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    if !column_exists(tx, "conv_meta", "local_op_id")? {
+        tx.execute_batch("ALTER TABLE conv_meta ADD COLUMN local_op_id TEXT;")?;
+    }
+    Ok(())
+}
+
 pub(crate) const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         to_version: 1,
@@ -150,6 +157,11 @@ pub(crate) const MIGRATIONS: &[MigrationStep] = &[
         to_version: 4,
         name: "v4_media_release_queue",
         apply: migrate_to_v4,
+    },
+    MigrationStep {
+        to_version: 5,
+        name: "v5_conv_meta_local_op_id",
+        apply: migrate_to_v5,
     },
 ];
 
