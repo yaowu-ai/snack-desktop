@@ -1006,10 +1006,57 @@ fn merge_same_version_body(
     let mut next = ex_map.clone();
     for key in DERIVED_BODY_KEYS {
         if let Some(val) = in_map.get(*key) {
-            next.insert((*key).to_string(), val.clone());
+            let merged = if *key == "readReceipt" {
+                merge_monotonic_read_receipt(ex_map.get("readReceipt"), val)
+            } else {
+                val.clone()
+            };
+            next.insert((*key).to_string(), merged);
         }
     }
     serde_json::Value::Object(next)
+}
+
+fn merge_monotonic_read_receipt(
+    existing: Option<&serde_json::Value>,
+    incoming: &serde_json::Value,
+) -> serde_json::Value {
+    let (Some(ex_map), Some(in_map)) = (existing.and_then(|v| v.as_object()), incoming.as_object()) else {
+        return incoming.clone();
+    };
+    let (Some(ex_read), Some(in_read)) = (
+        ex_map.get("readCount").and_then(|v| v.as_i64()),
+        in_map.get("readCount").and_then(|v| v.as_i64()),
+    ) else {
+        return incoming.clone();
+    };
+    let ex_total = ex_map
+        .get("totalRecipients")
+        .or_else(|| ex_map.get("totalCount"))
+        .and_then(|v| v.as_i64());
+    let in_total = in_map
+        .get("totalRecipients")
+        .or_else(|| in_map.get("totalCount"))
+        .and_then(|v| v.as_i64());
+    if let (Some(et), Some(it)) = (ex_total, in_total) {
+        if et != it {
+            return incoming.clone();
+        }
+    }
+    if in_read >= ex_read {
+        return incoming.clone();
+    }
+    let mut merged = in_map.clone();
+    merged.insert("readCount".to_string(), serde_json::json!(ex_read));
+    if in_map.get("unreadCount").and_then(|v| v.as_i64()).is_some() {
+        if let Some(total) = ex_total.or(in_total) {
+            merged.insert(
+                "unreadCount".to_string(),
+                serde_json::json!((total - ex_read).max(0)),
+            );
+        }
+    }
+    serde_json::Value::Object(merged)
 }
 
 fn scrub_recalled_message(

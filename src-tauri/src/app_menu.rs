@@ -17,8 +17,8 @@ use crate::attention::DesktopAttentionState;
 use crate::constants::TRAY_ATTENTION_ICON;
 #[cfg(any(target_os = "macos", windows))]
 use crate::constants::{
-    ABOUT_ICON, NAVIGATION_MENU_BACK_ID, NAVIGATION_MENU_ID, TRAY_DEFAULT_ICON, TRAY_ID,
-    TRAY_MENU_MEETING_ID, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID,
+    ABOUT_ICON, HELP_MENU_CLEAR_CACHE_ID, NAVIGATION_MENU_BACK_ID, NAVIGATION_MENU_ID,
+    TRAY_DEFAULT_ICON, TRAY_ID, TRAY_MENU_MEETING_ID, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID,
 };
 #[cfg(any(target_os = "macos", windows))]
 use crate::navigation::navigate_back;
@@ -176,18 +176,32 @@ fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::W
         ],
     )?;
 
+    let clear_cache = tauri::menu::MenuItem::with_id(
+        app,
+        HELP_MENU_CLEAR_CACHE_ID,
+        t(app, "desktop.clearCache"),
+        true,
+        None::<&str>,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let help_separator = PredefinedMenuItem::separator(app)?;
+    #[cfg(not(target_os = "macos"))]
+    let help_about = PredefinedMenuItem::about(
+        app,
+        Some(&t(app, "desktop.about")),
+        Some(about_metadata(app)),
+    )?;
     let help_menu = Submenu::with_id_and_items(
         app,
         "Help",
         t(app, "desktop.help"),
         true,
         &[
+            &clear_cache,
             #[cfg(not(target_os = "macos"))]
-            &PredefinedMenuItem::about(
-                app,
-                Some(&t(app, "desktop.about")),
-                Some(about_metadata(app)),
-            )?,
+            &help_separator,
+            #[cfg(not(target_os = "macos"))]
+            &help_about,
         ],
     )?;
 
@@ -343,6 +357,7 @@ fn register_status_menu_events(app: &mut tauri::App) {
                     navigate_back(&window);
                 }
             }
+            HELP_MENU_CLEAR_CACHE_ID => handle_clear_cache(app),
             TRAY_MENU_SHOW_ID => show_main_window(app),
             TRAY_MENU_MEETING_ID => crate::meeting::quick_access::request_quick_recording(app),
             TRAY_MENU_QUIT_ID => app.exit(0),
@@ -539,6 +554,84 @@ fn show_site_switch_message(app: &AppHandle, title: &str, description: &str) {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn handle_clear_cache(app: &AppHandle) {
+    if let Some(reason) = cache_reset_block_reason(app) {
+        show_site_switch_message(app, &t(app, "desktop.clearCacheUnavailable"), &reason);
+        return;
+    }
+    if !confirm_clear_cache(app) {
+        return;
+    }
+    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu") {
+        crate::logging::write_app_log(
+            app,
+            "warn",
+            "web-cache",
+            "Failed to schedule web cache reset",
+            Some(&serde_json::json!({ "reason": error })),
+        );
+        show_site_switch_message(
+            app,
+            &t(app, "desktop.clearCacheFailed"),
+            &t(app, "desktop.retry"),
+        );
+        return;
+    }
+    crate::download::clear_inline_downloads("main");
+    crate::navigation::close_image_previews(app);
+    crate::media_preview::close_all(app);
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(error) = window.clear_all_browsing_data() {
+            crate::logging::write_app_log(
+                app,
+                "warn",
+                "web-cache",
+                "Could not clear live webview browsing data before restart",
+                Some(&serde_json::json!({ "reason": error.to_string() })),
+            );
+        }
+    }
+    app.request_restart();
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn cache_reset_block_reason(app: &AppHandle) -> Option<String> {
+    crate::meeting::cache_reset_block_reason(app).or_else(|| {
+        crate::record_import::has_pending_automatic_notes(app)
+            .then(|| t(app, "desktop.clearCacheNotesBlocked"))
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn confirm_clear_cache(app: &AppHandle) -> bool {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+    let locale = i18n::snapshot(app).locale;
+    let action = t(app, "desktop.clearCacheAction");
+    let result = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title(clear_cache_confirmation_title(locale))
+        .set_description(clear_cache_confirmation_description(locale))
+        .set_buttons(MessageButtons::OkCancelCustom(
+            action.clone(),
+            t(app, "desktop.cancel"),
+        ))
+        .show();
+    matches!(result, MessageDialogResult::Ok)
+        || matches!(result, MessageDialogResult::Custom(ref label) if label == &action)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_confirmation_title(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCacheTitle")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_confirmation_description(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCacheDescription")
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn log_site_switch_failure(app: &AppHandle, site: crate::site::SiteKey, error: &str) {
     crate::logging::write_app_log(
         app,
@@ -610,7 +703,10 @@ pub(crate) fn setup_macos_status_menu(app: &mut tauri::App) -> tauri::Result<()>
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod tests {
-    use super::{site_switch_confirmation_description, site_switch_confirmation_title};
+    use super::{
+        clear_cache_confirmation_description, clear_cache_confirmation_title,
+        site_switch_confirmation_description, site_switch_confirmation_title,
+    };
     use crate::site::SiteKey;
 
     #[test]
@@ -626,6 +722,18 @@ mod tests {
         assert_eq!(
             site_switch_confirmation_description(crate::i18n::Locale::Zh),
             "目标站点未登录时需要登录，当前页面未保存的内容可能丢失。"
+        );
+    }
+
+    #[test]
+    fn clear_cache_confirmation_explains_restart_and_data_impact() {
+        assert_eq!(
+            clear_cache_confirmation_title(crate::i18n::Locale::Zh),
+            "是否清除缓存并重启 Snack？"
+        );
+        assert_eq!(
+            clear_cache_confirmation_description(crate::i18n::Locale::Zh),
+            "清除后将重置本地网页缓存并重新启动 Snack。当前登录状态和页面未保存的内容会丢失，本地会议录音与站点设置不受影响。"
         );
     }
 }

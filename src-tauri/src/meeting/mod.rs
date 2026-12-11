@@ -260,6 +260,23 @@ pub(crate) fn site_switch_block_reason(app: &AppHandle) -> Option<String> {
     None
 }
 
+pub(crate) fn cache_reset_block_reason(app: &AppHandle) -> Option<String> {
+    let state = app.try_state::<MeetingManagerState>()?;
+    if state.recorder.lock().expect("recorder poisoned").is_some() {
+        return Some(crate::i18n::t(app, "desktop.clearCacheRecordingBlocked"));
+    }
+    if has_desktop_update_blocking_task(&state.store) {
+        return Some(crate::i18n::t(app, "desktop.clearCacheTaskBlocked"));
+    }
+    if !state.store.load_resource().state.is_idle() {
+        return Some(crate::i18n::t(app, "desktop.clearCacheResourceBlocked"));
+    }
+    if state.background_notes_active.load(Ordering::Relaxed) {
+        return Some(crate::i18n::t(app, "desktop.clearCacheNotesBlocked"));
+    }
+    None
+}
+
 fn has_site_switch_blocking_task(store: &MeetingStore) -> bool {
     has_site_switch_blocking_state(store.load_task(), store.load_task_records())
 }

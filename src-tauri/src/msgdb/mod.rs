@@ -909,6 +909,26 @@ mod tests {
         assert_eq!(page[0].body["readReceipt"]["readCount"], 3);
         assert_eq!(page[0].body["sender"]["name"], "Alice Updated");
 
+        // 同版本较旧的 readReceipt 不得回退已落库的更高 readCount
+        let mut stale_receipt = make_message("c1", "100", 1, 2, "stale");
+        stale_receipt.body["readReceipt"] =
+            serde_json::json!({ "totalRecipients": 5, "readCount": 1, "unreadCount": 4 });
+        upsert_messages(&mut conn, "c1", vec![stale_receipt]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].body["readReceipt"]["readCount"], 3);
+        assert_eq!(page[0].body["readReceipt"]["unreadCount"], 2);
+
         // 高版本全量覆盖
         let higher = make_message("c1", "100", 1, 3, "updated v3");
         let media_hash = "a".repeat(64);
