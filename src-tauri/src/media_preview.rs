@@ -160,6 +160,7 @@ pub(crate) struct MediaPreviewState {
     active: Mutex<Option<ActiveMediaItem>>,
     gallery: Mutex<Option<Vec<MediaPreviewItem>>>,
     gallery_index: Mutex<usize>,
+    session_preview_id: Mutex<Option<String>>,
     active_request_id: AtomicU64,
     next_request_id: AtomicU64,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -174,6 +175,7 @@ impl Default for MediaPreviewState {
             active: Mutex::new(None),
             gallery: Mutex::new(None),
             gallery_index: Mutex::new(0),
+            session_preview_id: Mutex::new(None),
             active_request_id: AtomicU64::new(0),
             next_request_id: AtomicU64::new(1),
             next_version: Mutex::new(0),
@@ -268,12 +270,16 @@ fn is_request_current(app: &AppHandle, request_id: u64) -> bool {
 
 fn invalidate_request_id(app: &AppHandle, request_id: u64) {
     if let Some(state) = app.try_state::<MediaPreviewState>() {
-        let _ = state.active_request_id.compare_exchange(
-            request_id,
-            0,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+        if state
+            .active_request_id
+            .compare_exchange(request_id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            *state
+                .session_preview_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -286,6 +292,51 @@ fn should_remove_preview_folder(owned_temp: bool, opened_externally: bool) -> bo
     owned_temp && !opened_externally
 }
 
+/// 兜底纠偏：当上游误把图片项标成 video（例如首项点视频打开混排集合时），按 MIME 与图片后缀还原为 Image。
+fn normalize_media_kind(kind: MediaKind, filename: &str, mime_type: Option<&str>) -> MediaKind {
+    if kind != MediaKind::Video {
+        return kind;
+    }
+    let mime = mime_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("image/") {
+        return MediaKind::Image;
+    }
+    if mime.starts_with("video/") {
+        return MediaKind::Video;
+    }
+    let ext = Path::new(filename.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "bmp" | "tiff" | "tif"
+        | "avif" => MediaKind::Image,
+        _ => MediaKind::Video,
+    }
+}
+
+fn current_gallery_index(app: &AppHandle) -> Option<usize> {
+    let state = app.try_state::<MediaPreviewState>()?;
+    let has_gallery = state
+        .gallery
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|items| !items.is_empty());
+    if !has_gallery {
+        return None;
+    }
+    let index = *state.gallery_index.lock().unwrap_or_else(|e| e.into_inner());
+    Some(index)
+}
+
 /// Immediately open the native preview container in a loading state with the target size/position,
 /// then download/decode the media in the background and transition to the ready state.
 pub(crate) async fn preview(
@@ -293,7 +344,21 @@ pub(crate) async fn preview(
     window: WebviewWindow,
     request: MediaPreviewRequest,
 ) -> Result<MediaPreviewResult, String> {
-    preview_with_resize(app, window, request, true).await
+    let prefetch_items = if request.items.len() > 1 && request.items.len() <= 200 {
+        let mut items = request.items.clone();
+        for item in &mut items {
+            item.kind = normalize_media_kind(item.kind, &item.filename, item.mime_type.as_deref());
+        }
+        let idx = request.initial_index.min(items.len() - 1);
+        Some((items, idx))
+    } else {
+        None
+    };
+    let result = preview_with_resize(app.clone(), window.clone(), request, true, None).await?;
+    if let Some((items, idx)) = prefetch_items {
+        prefetch_neighbors(&app, &window, &items, idx);
+    }
+    Ok(result)
 }
 
 async fn preview_with_resize(
@@ -301,15 +366,23 @@ async fn preview_with_resize(
     window: WebviewWindow,
     request: MediaPreviewRequest,
     resize_for_media: bool,
+    preview_id_override: Option<String>,
 ) -> Result<MediaPreviewResult, String> {
+    let is_navigation = preview_id_override.is_some();
     let mut request = request;
     if !request.items.is_empty() {
         if request.items.len() > 200 {
             return Err("PREVIEW_GALLERY_TOO_LARGE".into());
         }
-        let items = request.items.clone();
+        let mut items = request.items.clone();
+        for item in &mut items {
+            item.kind = normalize_media_kind(item.kind, &item.filename, item.mime_type.as_deref());
+        }
         let index = request.initial_index.min(items.len() - 1);
         request = items[index].clone().into_request(items, index);
+    } else {
+        request.kind =
+            normalize_media_kind(request.kind, &request.filename, request.mime_type.as_deref());
     }
     let current_url = window.url().map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
     let folder = create_preview_folder(&app)?;
@@ -433,8 +506,21 @@ async fn preview_with_resize(
             )
         };
 
-    let request_id = {
+    let labels = labels_for_locale(crate::i18n::snapshot(&app).locale);
+    let preview_id = preview_id_override.unwrap_or_else(|| {
+        folder
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+
+    let (request_id, previous_gallery_index) = {
         let state = app.state::<MediaPreviewState>();
+        let prev_index = *state
+            .gallery_index
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if request.items.is_empty() {
             *state.gallery.lock().unwrap_or_else(|error| error.into_inner()) = None;
             *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) = 0;
@@ -444,17 +530,14 @@ async fn preview_with_resize(
             *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) =
                 request.initial_index;
         }
+        *state
+            .session_preview_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(preview_id.clone());
         let id = state.next_request_id.fetch_add(1, Ordering::SeqCst);
         state.active_request_id.store(id, Ordering::SeqCst);
-        id
+        (id, prev_index)
     };
-
-    let labels = labels_for_locale(crate::i18n::snapshot(&app).locale);
-    let preview_id = folder
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
 
     if let Err(error) = begin_native_viewer(
         app.clone(),
@@ -474,8 +557,19 @@ async fn preview_with_resize(
     {
         invalidate_request_id(&app, request_id);
         if let Some(state) = app.try_state::<MediaPreviewState>() {
-            *state.gallery.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-            *state.gallery_index.lock().unwrap_or_else(|poison| poison.into_inner()) = 0;
+            if is_navigation {
+                *state
+                    .gallery_index
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = previous_gallery_index;
+                *state
+                    .session_preview_id
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(preview_id);
+            } else {
+                *state.gallery.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+                *state.gallery_index.lock().unwrap_or_else(|poison| poison.into_inner()) = 0;
+            }
         }
         let _ = tokio::fs::remove_dir_all(&folder).await;
         return Err(error);
@@ -616,6 +710,10 @@ async fn preview_with_resize(
 pub(crate) fn close_all(app: &AppHandle) {
     if let Some(state) = app.try_state::<MediaPreviewState>() {
         state.active_request_id.store(0, Ordering::SeqCst);
+        *state
+            .session_preview_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
     #[cfg(target_os = "macos")]
     {
@@ -685,16 +783,28 @@ fn close_matching(app: &AppHandle, path: &Path) {
     }
 }
 
-fn dock_to_source(source: &WebviewWindow, id: &str) -> Result<(), String> {
+fn build_dock_event_script(id: &str, gallery_index: Option<usize>) -> Result<String, String> {
     if id.is_empty() {
         return Err("invalid preview id".into());
     }
     let detail = serde_json::to_string(id).map_err(|_| "invalid preview id")?;
-    source
-        .eval(format!(
+    Ok(match gallery_index {
+        Some(index) => format!(
+            "(()=>{{const e=new CustomEvent('snackMediaPreviewDock',{{detail:{detail}}});e.galleryIndex={index};window.dispatchEvent(e);}})()"
+        ),
+        None => format!(
             "window.dispatchEvent(new CustomEvent('snackMediaPreviewDock', {{detail:{detail}}}))"
-        ))
-        .map_err(|_| "source unavailable")?;
+        ),
+    })
+}
+
+fn dock_to_source(
+    source: &WebviewWindow,
+    id: &str,
+    gallery_index: Option<usize>,
+) -> Result<(), String> {
+    let script = build_dock_event_script(id, gallery_index)?;
+    source.eval(script).map_err(|_| "source unavailable")?;
     let _ = source.unminimize();
     let _ = source.set_focus();
     Ok(())
@@ -712,7 +822,12 @@ extern "C" fn dock_mac_preview() -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    target.is_some_and(|(window, id)| dock_to_source(&window, &id).is_ok())
+    let gallery_index = MAC_APP_HANDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(current_gallery_index);
+    target.is_some_and(|(window, id)| dock_to_source(&window, &id, gallery_index).is_ok())
 }
 
 #[cfg(target_os = "macos")]
@@ -783,6 +898,8 @@ async fn begin_native_viewer(
             zoom_reset_label: *const std::ffi::c_char,
             dock_label: *const std::ffi::c_char,
             load_failed_label: *const std::ffi::c_char,
+            previous_label: *const std::ffi::c_char,
+            next_label: *const std::ffi::c_char,
             gallery_length: u32,
             gallery_index: u32,
             dock: extern "C" fn() -> bool,
@@ -802,6 +919,8 @@ async fn begin_native_viewer(
     let c_zoom_out = CString::new(labels.zoom_out).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_zoom_reset = CString::new(labels.zoom_reset).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_load_failed = CString::new(labels.load_failed).map_err(|_| "PREVIEW_PATH_INVALID")?;
+    let c_previous = CString::new(labels.previous).map_err(|_| "PREVIEW_PATH_INVALID")?;
+    let c_next = CString::new(labels.next).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let (hint_width, hint_height) = hint_size.unwrap_or((0, 0));
     let gallery_length = request_gallery_length(&app);
     let gallery_index = request_gallery_index(&app);
@@ -828,6 +947,8 @@ async fn begin_native_viewer(
                 c_zoom_reset.as_ptr(),
                 c_dock.as_ptr(),
                 c_load_failed.as_ptr(),
+                c_previous.as_ptr(),
+                c_next.as_ptr(),
                 gallery_length,
                 gallery_index,
                 dock_mac_preview,
@@ -1023,6 +1144,10 @@ async fn begin_native_viewer(
         if matches!(event, tauri::WindowEvent::Destroyed) {
             if let Some(state) = cleanup_app.try_state::<MediaPreviewState>() {
                 state.active_request_id.store(0, Ordering::SeqCst);
+                *state
+                    .session_preview_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
             cleanup_active_state(&cleanup_app, None);
         }
@@ -1469,7 +1594,7 @@ async fn navigate_gallery(
     direction: i32,
     source_label_override: Option<String>,
 ) -> Result<(), String> {
-    let (items, next_index, source_label) = {
+    let (items, next_index, source_label, preview_id) = {
         let state = app.state::<MediaPreviewState>();
         let items = state
             .gallery
@@ -1494,11 +1619,12 @@ async fn navigate_gallery(
                     .map(|item| item.source_label.clone())
             })
             .ok_or("preview unavailable")?;
-        *state
-            .gallery_index
+        let preview_id = state
+            .session_preview_id
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = next;
-        (items, next, source_label)
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        (items, next, source_label, preview_id)
     };
     let source_window = app
         .get_webview_window(&source_label)
@@ -1506,7 +1632,14 @@ async fn navigate_gallery(
     let request = items[next_index]
         .clone()
         .into_request(items.clone(), next_index);
-    preview_with_resize(app.clone(), source_window.clone(), request, false).await?;
+    preview_with_resize(
+        app.clone(),
+        source_window.clone(),
+        request,
+        false,
+        preview_id,
+    )
+    .await?;
     prefetch_neighbors(&app, &source_window, &items, next_index);
     Ok(())
 }
@@ -1613,7 +1746,11 @@ pub(crate) fn media_preview_open_external(
 }
 
 #[tauri::command]
-pub(crate) fn media_preview_close(window: WebviewWindow, dock: Option<bool>) -> Result<(), String> {
+pub(crate) fn media_preview_close(
+    app: AppHandle,
+    window: WebviewWindow,
+    dock: Option<bool>,
+) -> Result<(), String> {
     if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
         return Err("unauthorized".into());
     }
@@ -1628,7 +1765,7 @@ pub(crate) fn media_preview_close(window: WebviewWindow, dock: Option<bool>) -> 
         let source = window
             .get_webview_window(&item.source_label)
             .ok_or("source unavailable")?;
-        dock_to_source(&source, &item.preview_id)?;
+        dock_to_source(&source, &item.preview_id, current_gallery_index(&app))?;
     }
     window.close().map_err(|_| "failed to close preview".into())
 }
@@ -2133,6 +2270,47 @@ mod tests {
         assert_eq!(next_gallery_index(2, 1, 3), None);
         assert_eq!(next_gallery_index(2, -1, 3), Some(1));
         assert_eq!(next_gallery_index(0, 1, 0), None);
+    }
+
+    #[test]
+    fn normalizes_image_items_mislabeled_as_video() {
+        assert_eq!(
+            normalize_media_kind(MediaKind::Video, "photo.png", Some("image/png")),
+            MediaKind::Image
+        );
+        assert_eq!(
+            normalize_media_kind(MediaKind::Video, "photo.JPG", None),
+            MediaKind::Image
+        );
+        assert_eq!(
+            normalize_media_kind(MediaKind::Video, "raw", Some("image/webp; charset=utf-8")),
+            MediaKind::Image
+        );
+        assert_eq!(
+            normalize_media_kind(MediaKind::Video, "clip.mp4", Some("video/mp4")),
+            MediaKind::Video
+        );
+        assert_eq!(
+            normalize_media_kind(MediaKind::Video, "clip.mov", None),
+            MediaKind::Video
+        );
+        assert_eq!(
+            normalize_media_kind(MediaKind::Image, "photo.png", Some("image/png")),
+            MediaKind::Image
+        );
+    }
+
+    #[test]
+    fn builds_dock_event_script_preserving_string_detail_and_optional_gallery_index() {
+        let single = build_dock_event_script("preview-1", None).unwrap();
+        assert!(single.contains("detail:\"preview-1\""));
+        assert!(!single.contains("galleryIndex"));
+
+        let gallery = build_dock_event_script("preview-1", Some(2)).unwrap();
+        assert!(gallery.contains("detail:\"preview-1\""));
+        assert!(gallery.contains("e.galleryIndex=2"));
+
+        assert!(build_dock_event_script("", None).is_err());
     }
 
     #[test]

@@ -114,7 +114,9 @@
     transform: translateY(-50%);
     cursor: pointer;
   }
+  .gallery-nav:hover:not(:disabled) { background: rgba(48, 48, 54, 0.88); }
   .gallery-nav:disabled { opacity: 0.28; cursor: default; }
+  .gallery-nav[hidden] { display: none; }
   #btn-previous { left: 14px; }
   #btn-next { right: 14px; }
   svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -166,6 +168,8 @@
 
   let isVideo = false;
   let isReady = false;
+  let isLoading = false;
+  let galleryLength = 0;
   let activeRequestId = 0;
   let scale = 1;
   let tx = 0;
@@ -224,7 +228,8 @@
   }
 
   function navigate(direction) {
-    if (!isReady) return;
+    if (isLoading || galleryLength <= 1) return;
+    if ((direction < 0 && btnPrevious.disabled) || (direction > 0 && btnNext.disabled)) return;
     invoke('media_preview_navigate', { direction }).catch(() => {});
   }
 
@@ -240,10 +245,18 @@
       btnDownload.title = state.labels.download || btnDownload.title;
       btnExternal.title = state.labels.openExternal || btnExternal.title;
     }
-    btnPrevious.setAttribute('aria-label', state.labels && state.labels.previous || 'Previous media');
-    btnNext.setAttribute('aria-label', state.labels && state.labels.next || 'Next media');
-    btnPrevious.disabled = state.galleryIndex <= 0 || state.status === 'loading';
-    btnNext.disabled = state.galleryIndex >= state.galleryLength - 1 || state.status === 'loading';
+    const prevLabel = (state.labels && state.labels.previous) || 'Previous media';
+    const nextLabel = (state.labels && state.labels.next) || 'Next media';
+    btnPrevious.setAttribute('aria-label', prevLabel);
+    btnPrevious.title = prevLabel;
+    btnNext.setAttribute('aria-label', nextLabel);
+    btnNext.title = nextLabel;
+    galleryLength = Number(state.galleryLength || 0);
+    isLoading = state.status === 'loading';
+    btnPrevious.hidden = galleryLength <= 1;
+    btnNext.hidden = galleryLength <= 1;
+    btnPrevious.disabled = state.galleryIndex <= 0 || isLoading;
+    btnNext.disabled = state.galleryIndex >= galleryLength - 1 || isLoading;
     isVideo = Boolean(state.isVideo);
     activeRequestId = Number(state.requestId || 0);
     btnOut.hidden = isVideo;
@@ -361,9 +374,9 @@
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       invoke('media_preview_close');
-    } else if (isReady && e.key === 'ArrowLeft') {
+    } else if (!isLoading && galleryLength > 1 && e.key === 'ArrowLeft') {
       navigate(-1);
-    } else if (isReady && e.key === 'ArrowRight') {
+    } else if (!isLoading && galleryLength > 1 && e.key === 'ArrowRight') {
       navigate(1);
     } else if (!isVideo && isReady && (e.key === '+' || e.key === '=')) {
       zoomBy(1.25);
