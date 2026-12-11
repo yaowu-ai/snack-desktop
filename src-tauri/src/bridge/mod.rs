@@ -1,5 +1,5 @@
 mod browser;
-mod protocol;
+pub(crate) mod protocol;
 mod registry;
 mod updater;
 

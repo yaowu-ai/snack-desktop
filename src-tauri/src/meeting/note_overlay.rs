@@ -1264,7 +1264,6 @@ fn work_area(area: &tauri::PhysicalRect<i32, u32>) -> geometry::WorkArea {
         x: area.position.x,
         y: area.position.y,
         width: area.size.width,
-        height: area.size.height,
     }
 }
 

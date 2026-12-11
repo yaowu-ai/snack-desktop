@@ -369,10 +369,10 @@
           "markdownDescription": "Allow the remote Snack web app to close the desktop shell after a forced update is cancelled."
         },
         {
-          "description": "Allow the native media preview window to read state, download, open externally, and close.",
+          "description": "Allow the native media preview window to read state, navigate gallery items, download, open externally, and close.",
           "type": "string",
           "const": "allow-media-preview",
-          "markdownDescription": "Allow the native media preview window to read state, download, open externally, and close."
+          "markdownDescription": "Allow the native media preview window to read state, navigate gallery items, download, open externally, and close."
         },
         {
           "description": "Allow the Snack main webview to manage local meeting models, recording, transcription, and submission recovery.",
