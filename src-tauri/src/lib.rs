@@ -22,6 +22,7 @@ mod record_import;
 mod site;
 mod startup_recovery;
 mod web;
+mod web_cache;
 mod web_runtime_recovery;
 mod window_state;
 
@@ -169,6 +170,7 @@ pub fn run() {
         ])
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
+            web_cache::apply_pending_reset(app.handle());
             bridge::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());

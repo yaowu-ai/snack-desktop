@@ -909,6 +909,26 @@ mod tests {
         assert_eq!(page[0].body["readReceipt"]["readCount"], 3);
         assert_eq!(page[0].body["sender"]["name"], "Alice Updated");
 
+        // 同版本较旧的 readReceipt 不得回退已落库的更高 readCount
+        let mut stale_receipt = make_message("c1", "100", 1, 2, "stale");
+        stale_receipt.body["readReceipt"] =
+            serde_json::json!({ "totalRecipients": 5, "readCount": 1, "unreadCount": 4 });
+        upsert_messages(&mut conn, "c1", vec![stale_receipt]).unwrap();
+        let page = get_page(
+            &conn,
+            "c1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(page[0].body["readReceipt"]["readCount"], 3);
+        assert_eq!(page[0].body["readReceipt"]["unreadCount"], 2);
+
         // 高版本全量覆盖
         let higher = make_message("c1", "100", 1, 3, "updated v3");
         let media_hash = "a".repeat(64);
@@ -1882,5 +1902,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leaked, 0, "rolled-back DDL must not persist");
+    }
+
+    #[test]
+    fn schema_v4_to_v5_migration_adds_local_op_id_and_persists_meta() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "c".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let hex_key = "11".repeat(32);
+        keys.set_raw(&scope_key, &hex_key);
+
+        // 构造 v4 数据库（只跑前 4 步迁移，conv_meta 不含 local_op_id）
+        {
+            let mut v4_conn = Connection::open(&db_path).unwrap();
+            schema::configure_and_migrate_with_steps(
+                &mut v4_conn,
+                &hex_key,
+                &schema::MIGRATIONS[..4],
+                4,
+            )
+            .unwrap();
+            v4_conn
+                .execute(
+                    "INSERT INTO conv_meta (conv_id, kind, local_min_seq, local_max_seq, has_more_older, last_access)
+                     VALUES ('conv_v4', 'team_chat', 1, 20, 0, 5000)",
+                    [],
+                )
+                .unwrap();
+            v4_conn
+                .execute(
+                    "INSERT INTO drafts (conv_id, plain_text, updated_at) VALUES ('conv_v4', 'keep-draft', 5000)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 用 v5 打开并验证平滑升级、localOpId 读写与清消息重置
+        let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovered.is_none(), "v4 -> v5 should migrate cleanly");
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 5);
+
+        let before = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
+        assert_eq!(before.local_max_seq, 20);
+        assert_eq!(before.local_op_id, None);
+
+        set_meta(
+            &mut conn,
+            "conv_v4",
+            ConvMetaPatch {
+                local_op_id: Some(Some("999999999999".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let updated = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
+        assert_eq!(updated.local_op_id.as_deref(), Some("999999999999"));
+
+        // 仅清理消息缓存时重置 local_op_id，但保留草稿
+        store::clear(
+            &mut conn,
+            &ClearScope {
+                conv_id: Some("conv_v4".to_string()),
+                kind: Some("messages".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_clear = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
+        assert_eq!(after_clear.local_max_seq, 0);
+        assert_eq!(after_clear.local_op_id, None);
+        let draft = store::get_draft(&conn, "conv_v4").unwrap().unwrap();
+        assert_eq!(draft.plain_text, "keep-draft");
     }
 }
