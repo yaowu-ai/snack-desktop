@@ -149,6 +149,7 @@ struct ActiveMediaItem {
     resized_for_actual: bool,
     opened_externally: bool,
     /// true：path 位于本次预览专属临时目录，可随预览清理；false：path 指向共享缓存文件，严禁删除其父目录。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     owned_temp: bool,
     /// 前端停靠事件使用的预览 id；缓存命中时 path 不在预览目录下，不能再从 path.parent() 推导。
     preview_id: String,
@@ -274,6 +275,15 @@ fn invalidate_request_id(app: &AppHandle, request_id: u64) {
             Ordering::SeqCst,
         );
     }
+}
+
+fn next_gallery_index(current: usize, direction: i32, length: usize) -> Option<usize> {
+    let next = current as isize + direction.signum() as isize;
+    (next >= 0 && next < length as isize).then_some(next as usize)
+}
+
+fn should_remove_preview_folder(owned_temp: bool, opened_externally: bool) -> bool {
+    owned_temp && !opened_externally
 }
 
 /// Immediately open the native preview container in a loading state with the target size/position,
@@ -717,6 +727,29 @@ extern "C" fn on_mac_preview_closed(request_id: u64) {
 }
 
 #[cfg(target_os = "macos")]
+extern "C" fn navigate_mac_preview(direction: i32) -> bool {
+    let Some(app) = MAC_APP_HANDLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return false;
+    };
+    let source_label = MAC_DOCK_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(window, _)| window.label().to_owned());
+    let Some(source_label) = source_label else {
+        return false;
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = navigate_gallery(&app, direction, Some(source_label)).await;
+    });
+    true
+}
+
+#[cfg(target_os = "macos")]
 async fn begin_native_viewer(
     app: AppHandle,
     main_window: WebviewWindow,
@@ -750,7 +783,10 @@ async fn begin_native_viewer(
             zoom_reset_label: *const std::ffi::c_char,
             dock_label: *const std::ffi::c_char,
             load_failed_label: *const std::ffi::c_char,
+            gallery_length: u32,
+            gallery_index: u32,
             dock: extern "C" fn() -> bool,
+            navigate: extern "C" fn(i32) -> bool,
             close_callback: extern "C" fn(u64),
         ) -> bool;
     }
@@ -767,6 +803,8 @@ async fn begin_native_viewer(
     let c_zoom_reset = CString::new(labels.zoom_reset).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let c_load_failed = CString::new(labels.load_failed).map_err(|_| "PREVIEW_PATH_INVALID")?;
     let (hint_width, hint_height) = hint_size.unwrap_or((0, 0));
+    let gallery_length = request_gallery_length(&app);
+    let gallery_index = request_gallery_index(&app);
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
@@ -790,7 +828,10 @@ async fn begin_native_viewer(
                 c_zoom_reset.as_ptr(),
                 c_dock.as_ptr(),
                 c_load_failed.as_ptr(),
+                gallery_length,
+                gallery_index,
                 dock_mac_preview,
+                navigate_mac_preview,
                 on_mac_preview_closed,
             )
         };
@@ -806,6 +847,32 @@ async fn begin_native_viewer(
     } else {
         Err("PREVIEW_UNAVAILABLE".into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn request_gallery_length(app: &AppHandle) -> u32 {
+    app.try_state::<MediaPreviewState>()
+        .and_then(|state| {
+            state
+                .gallery
+                .lock()
+                .ok()
+                .and_then(|gallery| gallery.as_ref().map(|items| items.len() as u32))
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn request_gallery_index(app: &AppHandle) -> u32 {
+    app.try_state::<MediaPreviewState>()
+        .and_then(|state| {
+            state
+                .gallery_index
+                .lock()
+                .ok()
+                .map(|index| *index as u32)
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -902,7 +969,7 @@ async fn begin_native_viewer(
     };
 
     if let Some(prev) = previous {
-        if !prev.opened_externally && prev.owned_temp {
+        if should_remove_preview_folder(prev.owned_temp, prev.opened_externally) {
             if let Some(folder) = prev.path.parent() {
                 let _ = tokio::fs::remove_dir_all(folder).await;
             }
@@ -1043,7 +1110,7 @@ fn cleanup_active_state(app: &AppHandle, only_path: Option<&Path>) {
         }
     };
     if let Some(item) = removed {
-        if !item.opened_externally && item.owned_temp {
+        if should_remove_preview_folder(item.owned_temp, item.opened_externally) {
             if let Some(folder) = item.path.parent() {
                 let _ = std::fs::remove_dir_all(folder);
             }
@@ -1394,6 +1461,14 @@ pub(crate) async fn media_preview_navigate(
     if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
         return Err("unauthorized".into());
     }
+    navigate_gallery(&app, direction, None).await
+}
+
+async fn navigate_gallery(
+    app: &AppHandle,
+    direction: i32,
+    source_label_override: Option<String>,
+) -> Result<(), String> {
     let (items, next_index, source_label) = {
         let state = app.state::<MediaPreviewState>();
         let items = state
@@ -1402,25 +1477,35 @@ pub(crate) async fn media_preview_navigate(
             .unwrap_or_else(|error| error.into_inner())
             .clone()
             .ok_or("gallery unavailable")?;
-        let current = *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner());
-        let next = current as isize + direction.signum() as isize;
-        if next < 0 || next >= items.len() as isize {
-            return Ok(());
-        }
-        let source_label = state
-            .active
+        let current = *state
+            .gallery_index
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|item| item.source_label.clone())
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(next) = next_gallery_index(current, direction, items.len()) else {
+            return Ok(());
+        };
+        let source_label = source_label_override
+            .or_else(|| {
+                state
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|item| item.source_label.clone())
+            })
             .ok_or("preview unavailable")?;
-        *state.gallery_index.lock().unwrap_or_else(|error| error.into_inner()) = next as usize;
-        (items, next as usize, source_label)
+        *state
+            .gallery_index
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = next;
+        (items, next, source_label)
     };
     let source_window = app
         .get_webview_window(&source_label)
         .ok_or("source window unavailable")?;
-    let request = items[next_index].clone().into_request(items.clone(), next_index);
+    let request = items[next_index]
+        .clone()
+        .into_request(items.clone(), next_index);
     preview_with_resize(app.clone(), source_window.clone(), request, false).await?;
     prefetch_neighbors(&app, &source_window, &items, next_index);
     Ok(())
@@ -2040,6 +2125,23 @@ async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_navigation_stops_at_both_ends_and_moves_one_item() {
+        assert_eq!(next_gallery_index(0, -1, 3), None);
+        assert_eq!(next_gallery_index(0, 1, 3), Some(1));
+        assert_eq!(next_gallery_index(2, 1, 3), None);
+        assert_eq!(next_gallery_index(2, -1, 3), Some(1));
+        assert_eq!(next_gallery_index(0, 1, 0), None);
+    }
+
+    #[test]
+    fn cached_preview_files_are_never_removed_with_preview_folders() {
+        assert!(should_remove_preview_folder(true, false));
+        assert!(!should_remove_preview_folder(false, false));
+        assert!(!should_remove_preview_folder(true, true));
+        assert!(!should_remove_preview_folder(false, true));
+    }
 
     #[test]
     fn deserializes_media_preview_request_with_and_without_dimensions() {

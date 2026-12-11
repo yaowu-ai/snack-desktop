@@ -96,6 +96,7 @@ static const NSInteger kCenterStateVersion = 2;
 - (void)handleZoomReset;
 - (void)handleSave;
 - (void)handleClose;
+- (void)handleNavigate:(NSInteger)direction;
 @end
 
 @interface SnackMediaPreviewWindow : NSWindow
@@ -137,11 +138,17 @@ static const NSInteger kCenterStateVersion = 2;
     [self.keyHandler handleClose];
     return YES;
   }
+  if (event.keyCode == 123 || event.keyCode == 124) {
+    [self.keyHandler handleNavigate:event.keyCode == 123 ? -1 : 1];
+    return YES;
+  }
   return [super performKeyEquivalent:event];
 }
 @end
 
 @interface SnackMediaPreviewController : NSObject <NSWindowDelegate, SnackMediaKeyHandler>
+- (void)updateGalleryLength:(uint32_t)length index:(uint32_t)index;
+- (void)updateGalleryNavigationButtons;
 @property(nonatomic, strong) SnackMediaPreviewWindow *window;
 @property(nonatomic, strong) SnackImageScrollView *scrollView;
 @property(nonatomic, strong) NSImageView *imageView;
@@ -156,8 +163,13 @@ static const NSInteger kCenterStateVersion = 2;
 @property(nonatomic, strong) NSButton *dockButton;
 @property(nonatomic, assign) bool (*dockAction)(void);
 @property(nonatomic, assign) void (*closeCallback)(uint64_t);
+@property(nonatomic, assign) bool (*navigateAction)(int32_t);
 @property(nonatomic, strong) NSButton *downloadButton;
 @property(nonatomic, strong) NSButton *openExternalButton;
+@property(nonatomic, strong) NSButton *previousButton;
+@property(nonatomic, strong) NSButton *nextButton;
+@property(nonatomic, assign) BOOL hasPrevious;
+@property(nonatomic, assign) BOOL hasNext;
 @property(nonatomic, strong) NSURL *currentFileURL;
 // currentFileURL 是否位于本次预览独占的临时目录；为 NO 时（直接引用消息多媒体缓存文件）绝不删除其所在目录。
 @property(nonatomic, assign) BOOL currentFileOwned;
@@ -314,6 +326,12 @@ static const NSInteger kCenterStateVersion = 2;
   self.openExternalButton = [self makeToolbarButtonWithSymbol:@"arrow.up.forward.app"
                                                      fallback:@"↗"
                                                        action:@selector(handleOpenExternal)];
+  self.previousButton = [self makeToolbarButtonWithSymbol:@"chevron.left"
+                                                  fallback:@"‹"
+                                                    action:@selector(handlePrevious)];
+  self.nextButton = [self makeToolbarButtonWithSymbol:@"chevron.right"
+                                              fallback:@"›"
+                                                action:@selector(handleNext)];
 
   NSStackView *stack = [NSStackView stackViewWithViews:@[
     self.zoomOutButton,
@@ -321,6 +339,8 @@ static const NSInteger kCenterStateVersion = 2;
     self.zoomResetButton,
     self.downloadButton,
     self.openExternalButton,
+    self.previousButton,
+    self.nextButton,
     self.dockButton,
   ]];
   stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -383,6 +403,33 @@ static const NSInteger kCenterStateVersion = 2;
 
 - (void)handleDock {
   if (self.dockAction && self.dockAction()) [self.window close];
+}
+
+- (void)handlePrevious {
+  [self handleNavigate:-1];
+}
+
+- (void)handleNext {
+  [self handleNavigate:1];
+}
+
+- (void)handleNavigate:(NSInteger)direction {
+  if (self.isLoading || !self.navigateAction) return;
+  if ((direction < 0 && !self.hasPrevious) || (direction > 0 && !self.hasNext)) return;
+  self.navigateAction((int32_t)direction);
+}
+
+- (void)updateGalleryLength:(uint32_t)length index:(uint32_t)index {
+  self.hasPrevious = length > 0 && index > 0;
+  self.hasNext = length > 0 && index + 1 < length;
+  self.previousButton.hidden = length <= 1;
+  self.nextButton.hidden = length <= 1;
+  [self updateGalleryNavigationButtons];
+}
+
+- (void)updateGalleryNavigationButtons {
+  self.previousButton.enabled = !self.isLoading && self.hasPrevious;
+  self.nextButton.enabled = !self.isLoading && self.hasNext;
 }
 
 - (void)applyTooltipsWithOpenExternal:(NSString *)openExternal
@@ -577,6 +624,7 @@ static const NSInteger kCenterStateVersion = 2;
   self.statePath = statePath;
   self.isVideo = isVideo;
   self.isLoading = YES;
+  [self updateGalleryNavigationButtons];
   self.openedExternally = NO;
   self.hasDimensionHint = (hintWidth > 0 && hintHeight > 0);
   self.lastHintSize = self.hasDimensionHint ? NSMakeSize(hintWidth, hintHeight) : NSZeroSize;
@@ -624,6 +672,7 @@ static const NSInteger kCenterStateVersion = 2;
   self.currentFileOwned = owned;
   self.isVideo = isVideo;
   self.isLoading = NO;
+  [self updateGalleryNavigationButtons];
   self.openedExternally = NO;
 
   [self.loadingSpinner stopAnimation:nil];
@@ -710,6 +759,7 @@ static const NSInteger kCenterStateVersion = 2;
 - (void)showErrorStateWithMessage:(NSString *)message {
   [self.loadingSpinner stopAnimation:nil];
   self.isLoading = NO;
+  [self updateGalleryNavigationButtons];
   self.scrollView.hidden = YES;
   self.playerView.hidden = YES;
   self.zoomOutButton.enabled = NO;
@@ -984,7 +1034,10 @@ bool snack_begin_media_preview(uint64_t request_id,
                                const char *zoom_reset_label,
                                const char *dock_label,
                                const char *load_failed_label,
+                               uint32_t gallery_length,
+                               uint32_t gallery_index,
                                bool (*dock_action)(void),
+                               bool (*navigate_action)(int32_t),
                                void (*close_callback)(uint64_t)) {
   if (!state_path) return false;
   if (!activeMediaController) {
@@ -999,7 +1052,9 @@ bool snack_begin_media_preview(uint64_t request_id,
       dock_label ? [NSString stringWithUTF8String:dock_label] : @"Dock";
   activeMediaController.dockButton.accessibilityLabel = activeMediaController.dockButton.toolTip;
   activeMediaController.dockAction = dock_action;
+  activeMediaController.navigateAction = navigate_action;
   activeMediaController.closeCallback = close_callback;
+  [activeMediaController updateGalleryLength:gallery_length index:gallery_index];
   [activeMediaController
       applyTooltipsWithOpenExternal:open_external_label
                                         ? [NSString stringWithUTF8String:open_external_label]

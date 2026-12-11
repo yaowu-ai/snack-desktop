@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -327,6 +327,13 @@ pub(crate) struct MediaClearDbResult {
     pub(crate) freed_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MediaReleaseResult {
+    pub(crate) deleted_count: usize,
+    pub(crate) freed_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StorageCapabilities {
@@ -445,6 +452,7 @@ pub(crate) enum StoreCommand {
         older_than_ms: Option<i64>,
         all: bool,
     },
+    MediaReleasePending,
     GetCapabilities,
     GetKvMeta {
         keys: Option<Vec<String>>,
@@ -877,6 +885,10 @@ pub(crate) fn execute_on_connection(
             let result = media_clear(conn, kinds.as_deref(), older_than_ms, all)?;
             serialize_json(result)
         }
+        StoreCommand::MediaReleasePending => {
+            let result = media_release_pending(conn)?;
+            serialize_json(result)
+        }
         StoreCommand::GetCapabilities => {
             let result = get_capabilities(conn)?;
             serialize_json(result)
@@ -1291,6 +1303,20 @@ pub(crate) fn apply_ops(conn: &mut Connection, ops: Vec<MessageOp>) -> Result<()
                 recalled_at,
             } => {
                 if let Some(existing) = get_single_message_in_tx(&tx, &conv_id, &message_id)? {
+                    let mut hashes = attachment_hashes(&existing.body);
+                    if let Some(layout) = &existing.layout {
+                        hashes.extend(attachment_hashes(layout));
+                    }
+                    if let Some(metadata) = &existing.metadata {
+                        hashes.extend(attachment_hashes(metadata));
+                    }
+                    for hash in hashes {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO media_release_queue (hash, queued_at) VALUES (?1, ?2)",
+                            params![hash, now_ms()],
+                        )
+                        .map_err(StoreError::from_sqlite)?;
+                    }
                     let scrubbed =
                         scrub_recalled_message(&existing, version, recalled_at.as_deref());
                     put_message_in_tx(&tx, &scrubbed)?;
@@ -2193,6 +2219,157 @@ pub(crate) fn media_stats(conn: &Connection) -> Result<MediaStats, StoreError> {
         }
     }
     Ok(result)
+}
+
+/// 清理队列中已无任何未撤回消息引用的媒体文件和记录。
+pub(crate) fn media_release_pending(
+    conn: &mut Connection,
+) -> Result<MediaReleaseResult, StoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from_sqlite)?;
+    let queued = queued_media_hashes(&tx)?;
+    if queued.is_empty() {
+        tx.commit().map_err(StoreError::from_sqlite)?;
+        return Ok(MediaReleaseResult::default());
+    }
+    let referenced_hashes = referenced_media_hashes(&tx)?;
+    let mut result = MediaReleaseResult::default();
+    for hash in queued {
+        if referenced_hashes.contains(&hash) {
+            continue;
+        }
+        let released = release_media_hash(&tx, &hash)?;
+        result.deleted_count += released.deleted_count;
+        result.freed_bytes = result.freed_bytes.saturating_add(released.freed_bytes);
+    }
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(result)
+}
+
+fn queued_media_hashes(tx: &rusqlite::Transaction<'_>) -> Result<Vec<String>, StoreError> {
+    let mut stmt = tx
+        .prepare("SELECT hash FROM media_release_queue ORDER BY queued_at")
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(StoreError::from_sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from_sqlite)?;
+    Ok(rows)
+}
+
+fn release_media_hash(
+    tx: &rusqlite::Transaction<'_>,
+    hash: &str,
+) -> Result<MediaReleaseResult, StoreError> {
+    let entries = media_entries_for_hash(tx, hash)?;
+    if entries.iter().any(|entry| {
+        std::fs::remove_file(&entry.path)
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+    }) {
+        return Ok(MediaReleaseResult::default());
+    }
+    delete_released_media_rows(tx, hash, entries)
+}
+
+fn referenced_media_hashes(tx: &rusqlite::Transaction<'_>) -> Result<HashSet<String>, StoreError> {
+    let mut stmt = tx
+        .prepare("SELECT body_json, layout_json FROM messages WHERE state != 'recalled'")
+        .map_err(StoreError::from_sqlite)?;
+    let mut rows = stmt.query([]).map_err(StoreError::from_sqlite)?;
+    let mut hashes = HashSet::new();
+    while let Some(row) = rows.next().map_err(StoreError::from_sqlite)? {
+        let body: String = row.get(0).map_err(StoreError::from_sqlite)?;
+        let layout: Option<String> = row.get(1).map_err(StoreError::from_sqlite)?;
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            hashes.extend(attachment_hashes(&value));
+        }
+        if let Some(value) = layout.and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+        {
+            hashes.extend(attachment_hashes(&value));
+        }
+    }
+    Ok(hashes)
+}
+
+fn delete_released_media_rows(
+    tx: &rusqlite::Transaction<'_>,
+    hash: &str,
+    entries: Vec<MediaEntry>,
+) -> Result<MediaReleaseResult, StoreError> {
+    let mut result = MediaReleaseResult::default();
+    for entry in entries {
+        tx.execute(
+            "DELETE FROM media WHERE hash = ?1 AND kind = ?2",
+            params![hash, entry.kind],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        result.deleted_count += 1;
+        result.freed_bytes = result.freed_bytes.saturating_add(entry.size);
+    }
+    tx.execute("DELETE FROM media_release_queue WHERE hash = ?1", [hash])
+        .map_err(StoreError::from_sqlite)?;
+    Ok(result)
+}
+
+fn media_entries_for_hash(
+    tx: &rusqlite::Transaction<'_>,
+    hash: &str,
+) -> Result<Vec<MediaEntry>, StoreError> {
+    let mut stmt = tx
+        .prepare("SELECT hash, kind, mime_type, size, path, last_access, ref_count FROM media WHERE hash = ?1")
+        .map_err(StoreError::from_sqlite)?;
+    let rows = stmt
+        .query_map([hash], |row| {
+            Ok(MediaEntry {
+                hash: row.get(0)?,
+                kind: row.get(1)?,
+                mime_type: row.get(2)?,
+                size: row.get::<_, i64>(3)?.max(0) as u64,
+                path: row.get(4)?,
+                last_access: row.get(5)?,
+                ref_count: row.get(6)?,
+            })
+        })
+        .map_err(StoreError::from_sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(StoreError::from_sqlite)?;
+    Ok(rows)
+}
+
+fn attachment_hashes(value: &serde_json::Value) -> HashSet<String> {
+    const HASH_KEYS: &[&str] = &[
+        "blake3",
+        "originalBlake3",
+        "thumbBlake3",
+        "coverBlake3",
+        "contentHash",
+        "fileHash",
+    ];
+    fn visit(value: &serde_json::Value, hashes: &mut HashSet<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, value) in object {
+                    if HASH_KEYS.contains(&key.as_str()) {
+                        if let Some(hash) = value.as_str().filter(|value| {
+                            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        }) {
+                            hashes.insert(hash.to_ascii_lowercase());
+                        }
+                    }
+                    visit(value, hashes);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| visit(value, hashes))
+            }
+            _ => {}
+        }
+    }
+    let mut hashes = HashSet::new();
+    visit(value, &mut hashes);
+    hashes
 }
 
 pub(crate) fn media_clear(

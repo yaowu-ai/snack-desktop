@@ -214,6 +214,14 @@ const METHODS: &[BridgeMethodRegistration] = &[
     },
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "msgdb.media.releasePending",
+            introduced_contract_revision: 13,
+            api_versions: &[1],
+        },
+        handler: msgdb_media_release_pending_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "msgdb.getCapabilities",
             introduced_contract_revision: 12,
             api_versions: &[1],
@@ -538,6 +546,13 @@ fn msgdb_media_import_local_handler(
     payload: serde_json::Value,
 ) -> BridgeHandlerFuture {
     msgdb_dispatch(context, "msgdb.media.importLocal", payload)
+}
+
+fn msgdb_media_release_pending_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.media.releasePending", payload)
 }
 
 fn msgdb_get_capabilities_handler(
@@ -968,7 +983,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 44);
+        assert_eq!(descriptors().len(), 45);
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
@@ -1016,6 +1031,9 @@ mod tests {
             assert_eq!(reg.descriptor.introduced_contract_revision, 12);
             assert_eq!(reg.descriptor.api_versions, &[1]);
         }
+        let release = find("msgdb.media.releasePending").expect("msgdb.media.releasePending");
+        assert_eq!(release.descriptor.introduced_contract_revision, 13);
+        assert_eq!(release.descriptor.api_versions, &[1]);
         assert!(find("media.preview").is_some());
         assert!(find("video.prepare").is_some());
         assert!(find("browser.open").is_some());

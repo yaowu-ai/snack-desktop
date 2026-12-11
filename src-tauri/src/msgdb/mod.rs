@@ -642,6 +642,11 @@ pub(crate) async fn handle_bridge_call(
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
+        "msgdb.media.releasePending" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager.execute(&scope_key, StoreCommand::MediaReleasePending).await
+        }
         "msgdb.media.importLocal" => {
             let req: MediaImportLocalRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
@@ -906,7 +911,16 @@ mod tests {
 
         // 高版本全量覆盖
         let higher = make_message("c1", "100", 1, 3, "updated v3");
+        let media_hash = "a".repeat(64);
+        let media_path = dir.path().join("shared-media.bin");
+        fs::write(&media_path, b"cached media").unwrap();
+        let mut higher = higher;
+        higher.body["attachments"] = serde_json::json!([{ "blake3": media_hash }]);
         upsert_messages(&mut conn, "c1", vec![higher]).unwrap();
+        conn.execute(
+            "INSERT INTO media (hash, kind, mime_type, size, path, last_access, ref_count) VALUES (?1, 'image', 'image/png', 12, ?2, 1, 1)",
+            rusqlite::params![media_hash, media_path.to_string_lossy()],
+        ).unwrap();
         let page = get_page(
             &conn,
             "c1",
@@ -924,6 +938,7 @@ mod tests {
 
         // 插入一条引用 msg 100 的消息
         let mut reply = make_message("c1", "101", 2, 1, "replying to 100");
+        reply.body["attachments"] = serde_json::json!([{ "blake3": media_hash }]);
         reply.body["quoteMessageId"] = serde_json::json!("100");
         reply.body["quote"] = serde_json::json!({
             "messageId": "100",
@@ -962,6 +977,25 @@ mod tests {
         assert_eq!(page[0].body["attachments"], serde_json::json!([]));
         assert_eq!(page[1].body["quote"]["recalled"], true);
         assert_eq!(page[1].body["quote"]["previewText"], "[引用消息已撤回]");
+        assert_eq!(page[1].body["attachments"][0]["blake3"], media_hash);
+        let first_release = super::store::media_release_pending(&mut conn).unwrap();
+        assert_eq!(first_release.deleted_count, 0);
+        assert!(media_path.exists());
+
+        apply_ops(
+            &mut conn,
+            vec![MessageOp::Recall {
+                conv_id: "c1".to_string(),
+                message_id: "101".to_string(),
+                version: 2,
+                recalled_at: None,
+            }],
+        )
+        .unwrap();
+        let final_release = super::store::media_release_pending(&mut conn).unwrap();
+        assert_eq!(final_release.deleted_count, 1);
+        assert_eq!(final_release.freed_bytes, 12);
+        assert!(!media_path.exists());
 
         // 同版本非 recalled 不得回退已撤回消息
         let mut stale_normal = make_message("c1", "100", 1, 4, "attempt revert");
@@ -1315,7 +1349,7 @@ mod tests {
             .unwrap();
         }
 
-        // 通过 open_or_recover 平滑迁移至 user_version = 3（含 media 与 kv_meta）
+        // 通过 open_or_recover 平滑迁移至最新版本（含 media、kv_meta 与释放队列）
         let (conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
         assert!(recovered.is_none());
         let version: i32 = conn
@@ -1346,6 +1380,14 @@ mod tests {
         // media 表已创建且可正常查询统计
         let mstats = super::store::media_stats(&conn).unwrap();
         assert_eq!(mstats.total_count, 0);
+        let release_queue_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'media_release_queue'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(release_queue_exists, 1);
     }
 
     struct MockMediaDownloader {
@@ -1804,17 +1846,21 @@ mod tests {
             tx.execute_batch("CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);")?;
             tx.execute_batch("ALTER TABLE non_existent_table ADD COLUMN boom TEXT;")
         }
-        let failing_steps = [
-            schema::MigrationStep {
-                to_version: 4,
-                name: "v4_failing_test",
-                apply: failing_v4,
-            },
-        ];
+        let failing_steps = [schema::MigrationStep {
+            to_version: 4,
+            name: "v4_failing_test",
+            apply: failing_v4,
+        }];
 
         let mut raw_conn = Connection::open(&db_path).unwrap();
-        let err = schema::configure_and_migrate_with_steps(&mut raw_conn, &hex_key, &failing_steps, 4)
-            .expect_err("failing v4 step should return MigrationFailed");
+        raw_conn
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{hex_key}'\"; DROP TABLE media_release_queue; PRAGMA user_version = 3;"
+            ))
+            .unwrap();
+        let err =
+            schema::configure_and_migrate_with_steps(&mut raw_conn, &hex_key, &failing_steps, 4)
+                .expect_err("failing v4 step should return MigrationFailed");
         assert!(matches!(
             err,
             schema::SchemaInitError::MigrationFailed {
@@ -1827,7 +1873,7 @@ mod tests {
         let ver: i32 = raw_conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, schema::SCHEMA_VERSION);
+        assert_eq!(ver, 3);
         let leaked: i64 = raw_conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'should_rollback'",

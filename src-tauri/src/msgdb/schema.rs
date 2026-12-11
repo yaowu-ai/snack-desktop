@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 3;
+pub(crate) const SCHEMA_VERSION: i32 = 4;
 
 pub(crate) const MESSAGE_TABLE_COLUMNS: &[&str] = &[
     "conv_id",
@@ -101,6 +101,13 @@ CREATE TABLE IF NOT EXISTS kv_meta (
 );
 "#;
 
+const SCHEMA_V4_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS media_release_queue (
+    hash TEXT PRIMARY KEY,
+    queued_at INTEGER NOT NULL
+);
+"#;
+
 pub(crate) struct MigrationStep {
     pub(crate) to_version: i32,
     pub(crate) name: &'static str,
@@ -119,6 +126,10 @@ fn migrate_to_v3(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     tx.execute_batch(SCHEMA_V3_SQL)
 }
 
+fn migrate_to_v4(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(SCHEMA_V4_SQL)
+}
+
 pub(crate) const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         to_version: 1,
@@ -134,6 +145,11 @@ pub(crate) const MIGRATIONS: &[MigrationStep] = &[
         to_version: 3,
         name: "v3_kv_meta",
         apply: migrate_to_v3,
+    },
+    MigrationStep {
+        to_version: 4,
+        name: "v4_media_release_queue",
+        apply: migrate_to_v4,
     },
 ];
 
