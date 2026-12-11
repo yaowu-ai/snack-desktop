@@ -59,15 +59,6 @@ impl std::fmt::Display for CaptureError {
 }
 
 impl CaptureError {
-    #[allow(dead_code)]
-    pub(crate) fn permission(permission: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            kind: CaptureErrorKind::PermissionDenied,
-            message: message.into(),
-            missing_permission: Some(permission),
-        }
-    }
-
     pub(crate) fn start_failed(message: impl Into<String>) -> Self {
         Self {
             kind: CaptureErrorKind::CaptureStartFailed,
@@ -174,7 +165,7 @@ impl CaptureShared {
             .reset(Instant::now());
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn set_elapsed_for_test(&self, elapsed: Duration) {
         self.active_timer
             .lock()

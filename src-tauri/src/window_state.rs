@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -21,8 +22,14 @@ use crate::logging;
 
 const STATE_FILE_NAME: &str = "window-state.json";
 const PREVIEW_STATE_FILE_NAME: &str = "image-preview-window-state.json";
-#[cfg(target_os = "macos")]
 const MEDIA_PREVIEW_STATE_FILE_NAME: &str = "media-preview-window-state.json";
+const MEDIA_PREVIEW_CENTER_VERSION: u8 = 2;
+const MEDIA_PREVIEW_MIN_WIDTH: f64 = 360.0;
+const MEDIA_PREVIEW_MIN_HEIGHT: f64 = 260.0;
+const MEDIA_PREVIEW_LONG_SIDE_RATIO: f64 = 0.88;
+const MEDIA_PREVIEW_FALLBACK_MAX_WIDTH: f64 = 640.0;
+const MEDIA_PREVIEW_FALLBACK_MAX_HEIGHT: f64 = 480.0;
+const MEDIA_PREVIEW_FALLBACK_SCREEN_RATIO: f64 = 0.6;
 const PREVIEW_MIN_SIZE: (u32, u32) = (1, 1);
 const STATE_VERSION: u8 = 2;
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -174,9 +181,313 @@ pub(crate) fn restore_track_and_show(app: &AppHandle, window: &WebviewWindow) {
     });
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn media_preview_state_path(app: &AppHandle) -> PathBuf {
     state_path(app, MEDIA_PREVIEW_STATE_FILE_NAME)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedMediaPreviewCenter {
+    version: u8,
+    center_x: f64,
+    center_y: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MediaPreviewFrame {
+    pub(crate) position: PhysicalPosition<i32>,
+    pub(crate) logical_size: LogicalSize<f64>,
+    pub(crate) physical_size: PhysicalSize<u32>,
+}
+
+/// Compute target logical window size for media preview:
+/// - 1:1 wrap when media long side <= screen short side;
+/// - scale down to 88% of screen short side when media long side > screen short side;
+/// - enforce minimum window size (360x260) and never exceed visible work area.
+pub(crate) fn compute_media_preview_logical_size(
+    media_size: Option<(u32, u32)>,
+    visible_width: f64,
+    visible_height: f64,
+) -> (f64, f64) {
+    let vw = visible_width.max(1.0);
+    let vh = visible_height.max(1.0);
+    let min_w = MEDIA_PREVIEW_MIN_WIDTH.min(vw);
+    let min_h = MEDIA_PREVIEW_MIN_HEIGHT.min(vh);
+
+    match media_size {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let mw = f64::from(w);
+            let mh = f64::from(h);
+            let screen_short = vw.min(vh);
+            let media_long = mw.max(mh);
+            let (target_w, target_h) = if media_long > screen_short {
+                let scale = (screen_short * MEDIA_PREVIEW_LONG_SIDE_RATIO) / media_long;
+                ((mw * scale).round(), (mh * scale).round())
+            } else {
+                (mw, mh)
+            };
+            (target_w.clamp(min_w, vw), target_h.clamp(min_h, vh))
+        }
+        _ => {
+            let w = (vw * MEDIA_PREVIEW_FALLBACK_SCREEN_RATIO)
+                .round()
+                .min(MEDIA_PREVIEW_FALLBACK_MAX_WIDTH)
+                .clamp(min_w, vw);
+            let h = (vh * MEDIA_PREVIEW_FALLBACK_SCREEN_RATIO)
+                .round()
+                .min(MEDIA_PREVIEW_FALLBACK_MAX_HEIGHT)
+                .clamp(min_h, vh);
+            (w, h)
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn compute_media_preview_frame_in_work_areas(
+    saved_center: Option<(f64, f64)>,
+    work_areas: &[WorkArea],
+    host_area: Option<WorkArea>,
+    primary: Option<WorkArea>,
+    media_size: Option<(u32, u32)>,
+) -> Option<MediaPreviewFrame> {
+    let fallback_area = host_area.or(primary).or_else(|| work_areas.first().copied())?;
+
+    let (target_area, anchor_center) = match saved_center {
+        Some((cx, cy)) if cx.is_finite() && cy.is_finite() => {
+            if let Some(matched) = work_areas.iter().copied().find(|area| {
+                let left = f64::from(area.x);
+                let top = f64::from(area.y);
+                let right = left + f64::from(area.width);
+                let bottom = top + f64::from(area.height);
+                cx >= left && cx <= right && cy >= top && cy <= bottom
+            }) {
+                (matched, Some((cx, cy)))
+            } else {
+                // Saved display disconnected -> center on current host display.
+                (fallback_area, None)
+            }
+        }
+        _ => (fallback_area, None),
+    };
+
+    let scale = if is_valid_scale_factor(target_area.scale_factor) {
+        target_area.scale_factor
+    } else {
+        1.0
+    };
+    let visible_logical_w = f64::from(target_area.width) / scale;
+    let visible_logical_h = f64::from(target_area.height) / scale;
+    let (logical_w, logical_h) =
+        compute_media_preview_logical_size(media_size, visible_logical_w, visible_logical_h);
+
+    let phys_w = ((logical_w * scale).round() as u32)
+        .max(1)
+        .min(target_area.width.max(1));
+    let phys_h = ((logical_h * scale).round() as u32)
+        .max(1)
+        .min(target_area.height.max(1));
+
+    let area_left = f64::from(target_area.x);
+    let area_top = f64::from(target_area.y);
+    let area_right = area_left + f64::from(target_area.width);
+    let area_bottom = area_top + f64::from(target_area.height);
+
+    let (raw_x, raw_y) = match anchor_center {
+        Some((cx, cy)) => (cx - f64::from(phys_w) * 0.5, cy - f64::from(phys_h) * 0.5),
+        None => (
+            area_left + (f64::from(target_area.width) - f64::from(phys_w)) * 0.5,
+            area_top + (f64::from(target_area.height) - f64::from(phys_h)) * 0.5,
+        ),
+    };
+
+    let max_x = (area_right - f64::from(phys_w)).max(area_left);
+    let max_y = (area_bottom - f64::from(phys_h)).max(area_top);
+    let clamped_x = raw_x.clamp(area_left, max_x).round() as i32;
+    let clamped_y = raw_y.clamp(area_top, max_y).round() as i32;
+
+    Some(MediaPreviewFrame {
+        position: PhysicalPosition::new(clamped_x, clamped_y),
+        logical_size: LogicalSize::new(logical_w, logical_h),
+        physical_size: PhysicalSize::new(phys_w, phys_h),
+    })
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn load_media_preview_center(path: &Path) -> Option<(f64, f64)> {
+    let bytes = fs::read(path).ok()?;
+    let saved: PersistedMediaPreviewCenter = serde_json::from_slice(&bytes).ok()?;
+    if saved.version != MEDIA_PREVIEW_CENTER_VERSION
+        || !saved.center_x.is_finite()
+        || !saved.center_y.is_finite()
+        || saved.center_x.abs() > f64::from(MAX_COORDINATE)
+        || saved.center_y.abs() > f64::from(MAX_COORDINATE)
+    {
+        return None;
+    }
+    Some((saved.center_x, saved.center_y))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn persist_media_preview_center(path: &Path, center_x: f64, center_y: f64) -> Result<(), String> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| "window state path has no parent".to_string())?;
+    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let payload = PersistedMediaPreviewCenter {
+        version: MEDIA_PREVIEW_CENTER_VERSION,
+        center_x,
+        center_y,
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    fs::write(path, bytes).map_err(|error| error.to_string())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn media_preview_frame_for_open(
+    app: &AppHandle,
+    main_window: &WebviewWindow,
+    media_size: Option<(u32, u32)>,
+) -> Option<MediaPreviewFrame> {
+    let snapshot = detect_monitors(main_window).ok()?;
+    let host_area = main_window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| WorkArea::from(&monitor));
+    let saved_center = load_media_preview_center(&media_preview_state_path(app));
+    compute_media_preview_frame_in_work_areas(
+        saved_center,
+        &snapshot.work_areas,
+        host_area,
+        snapshot.primary,
+        media_size,
+    )
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn apply_media_preview_frame(
+    window: &WebviewWindow,
+    frame: MediaPreviewFrame,
+    programmatic: &AtomicBool,
+) {
+    programmatic.store(true, AtomicOrdering::SeqCst);
+    let _ = window.set_size(frame.logical_size);
+    let _ = window.set_position(frame.position);
+    programmatic.store(false, AtomicOrdering::SeqCst);
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn media_preview_resize_keeping_center(
+    app: &AppHandle,
+    preview_window: &WebviewWindow,
+    main_window: Option<&WebviewWindow>,
+    media_size: Option<(u32, u32)>,
+    programmatic: &AtomicBool,
+) {
+    let probe_window = main_window.unwrap_or(preview_window);
+    let Ok(snapshot) = detect_monitors(probe_window) else {
+        return;
+    };
+    let host_area = main_window
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| preview_window.current_monitor().ok().flatten())
+        .map(|monitor| WorkArea::from(&monitor));
+
+    // Prefer saved user-dragged center; otherwise keep current window center if already open.
+    let anchor_center = load_media_preview_center(&media_preview_state_path(app)).or_else(|| {
+        let pos = preview_window.outer_position().ok()?;
+        let size = preview_window.outer_size().ok()?;
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        Some((
+            f64::from(pos.x) + f64::from(size.width) * 0.5,
+            f64::from(pos.y) + f64::from(size.height) * 0.5,
+        ))
+    });
+
+    if let Some(frame) = compute_media_preview_frame_in_work_areas(
+        anchor_center,
+        &snapshot.work_areas,
+        host_area,
+        snapshot.primary,
+        media_size,
+    ) {
+        apply_media_preview_frame(preview_window, frame, programmatic);
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn track_media_preview_center(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    programmatic: Arc<AtomicBool>,
+) {
+    let path = media_preview_state_path(app);
+    let center_state: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker_state = Arc::clone(&center_state);
+    let worker_app = app.clone();
+
+    thread::spawn(move || loop {
+        match receiver.recv() {
+            Ok(PersistSignal::Changed) => loop {
+                match receiver.recv_timeout(WRITE_DEBOUNCE) {
+                    Ok(PersistSignal::Changed) => {}
+                    Ok(PersistSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                        if let Some((cx, cy)) =
+                            *worker_state.lock().unwrap_or_else(|e| e.into_inner())
+                        {
+                            let _ = persist_media_preview_center(&path, cx, cy);
+                        }
+                        return;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some((cx, cy)) =
+                            *worker_state.lock().unwrap_or_else(|e| e.into_inner())
+                        {
+                            if let Err(error) = persist_media_preview_center(&path, cx, cy) {
+                                logging::write_app_log(
+                                    &worker_app,
+                                    "warn",
+                                    "window-state",
+                                    "Failed to persist media preview center",
+                                    Some(&serde_json::json!({ "error": error })),
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+            },
+            Ok(PersistSignal::Shutdown) | Err(_) => {
+                if let Some((cx, cy)) = *worker_state.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let _ = persist_media_preview_center(&path, cx, cy);
+                }
+                return;
+            }
+        }
+    });
+
+    let event_window = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::Moved(position)
+            if !programmatic.load(AtomicOrdering::SeqCst) && is_normal_window(&event_window) =>
+        {
+            if let Ok(size) = event_window.outer_size() {
+                if size.width > 0 && size.height > 0 {
+                    let cx = f64::from(position.x) + f64::from(size.width) * 0.5;
+                    let cy = f64::from(position.y) + f64::from(size.height) * 0.5;
+                    *center_state.lock().unwrap_or_else(|e| e.into_inner()) = Some((cx, cy));
+                    signal_change(&sender);
+                }
+            }
+        }
+        WindowEvent::Destroyed => {
+            let _ = sender.send(PersistSignal::Shutdown);
+        }
+        _ => {}
+    });
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1101,5 +1412,104 @@ mod tests {
             safe_restored_bounds(bounds, &[PRIMARY], Some(PRIMARY)),
             None
         );
+    }
+
+    #[test]
+    fn computes_media_preview_size_with_1_to_1_and_88_percent_short_side_cap() {
+        // 1920x1080 screen -> short side = 1080, 88% cap = 950.4
+        // 1. Small/normal image (800x600): long side 800 <= 1080 -> 1:1
+        assert_eq!(
+            super::compute_media_preview_logical_size(Some((800, 600)), 1920.0, 1080.0),
+            (800.0, 600.0)
+        );
+        // 2. Large landscape (2400x1600): long side 2400 > 1080 -> scale = 950.4 / 2400 = 0.396 -> 950 x 634
+        assert_eq!(
+            super::compute_media_preview_logical_size(Some((2400, 1600)), 1920.0, 1080.0),
+            (950.0, 634.0)
+        );
+        // 3. Tall portrait (750x3000): long side 3000 > 1080 -> scale = 950.4 / 3000 = 0.3168 -> 238 x 950 -> width clamped to min 360
+        assert_eq!(
+            super::compute_media_preview_logical_size(Some((750, 3000)), 1920.0, 1080.0),
+            (360.0, 950.0)
+        );
+        // 4. Tiny image (100x80): clamped to min window 360x260
+        assert_eq!(
+            super::compute_media_preview_logical_size(Some((100, 80)), 1920.0, 1080.0),
+            (360.0, 260.0)
+        );
+        // 5. Unknown dimensions -> fallback 640x480
+        assert_eq!(
+            super::compute_media_preview_logical_size(None, 1920.0, 1080.0),
+            (640.0, 480.0)
+        );
+    }
+
+    #[test]
+    fn centers_media_preview_on_extended_host_screen_and_remembers_center() {
+        let external = WorkArea {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.0,
+        };
+        // Default: no saved center, main window is on external display -> center on external display
+        let frame = super::compute_media_preview_frame_in_work_areas(
+            None,
+            &[PRIMARY, external],
+            Some(external),
+            Some(PRIMARY),
+            Some((800, 600)),
+        )
+        .unwrap();
+        assert_eq!(frame.position, tauri::PhysicalPosition::new(1920 + (2560 - 800) / 2, (1440 - 600) / 2));
+        assert_eq!(frame.logical_size, tauri::LogicalSize::new(800.0, 600.0));
+
+        // Saved center on external display -> preserve center with new media size
+        let saved_center = (2400.0, 700.0);
+        let moved = super::compute_media_preview_frame_in_work_areas(
+            Some(saved_center),
+            &[PRIMARY, external],
+            Some(PRIMARY),
+            Some(PRIMARY),
+            Some((600, 400)),
+        )
+        .unwrap();
+        assert_eq!(moved.position, tauri::PhysicalPosition::new(2100, 500));
+        assert_eq!(moved.logical_size, tauri::LogicalSize::new(600.0, 400.0));
+
+        // External display disconnected -> fall back to centering on current host/primary display
+        let recovered = super::compute_media_preview_frame_in_work_areas(
+            Some(saved_center),
+            &[PRIMARY],
+            Some(PRIMARY),
+            Some(PRIMARY),
+            Some((600, 400)),
+        )
+        .unwrap();
+        assert_eq!(recovered.position, tauri::PhysicalPosition::new((1920 - 600) / 2, (1080 - 400) / 2));
+
+        // Near-edge saved center with larger media -> clamped inside visible work area
+        let clamped = super::compute_media_preview_frame_in_work_areas(
+            Some((100.0, 100.0)),
+            &[PRIMARY],
+            Some(PRIMARY),
+            Some(PRIMARY),
+            Some((800, 600)),
+        )
+        .unwrap();
+        assert_eq!(clamped.position, tauri::PhysicalPosition::new(0, 0));
+    }
+
+    #[test]
+    fn persists_and_loads_media_preview_center_v2() {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "snack-media-center-{}-{sequence}.json",
+            std::process::id()
+        ));
+        super::persist_media_preview_center(&path, 1234.5, 678.5).unwrap();
+        assert_eq!(super::load_media_preview_center(&path), Some((1234.5, 678.5)));
+        let _ = std::fs::remove_file(path);
     }
 }

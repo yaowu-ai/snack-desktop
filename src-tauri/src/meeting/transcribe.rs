@@ -28,7 +28,9 @@ static NORMALIZED_AUDIO_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub(crate) enum TranscriptionOutcome {
-    NoAudioDetected,
+    NoAudioDetected {
+        silent_input: bool,
+    },
     Detected {
         segments: Vec<TranscriptSegment>,
         text: String,
@@ -95,14 +97,14 @@ pub(crate) fn transcribe_file(
         if !on_progress(progress_update(100, Some(0))) {
             return Err("本地转写已停止".to_string());
         }
-        return Ok(TranscriptionOutcome::NoAudioDetected);
+        return Ok(TranscriptionOutcome::NoAudioDetected { silent_input: true });
     }
     ensure_runtime()?;
     let decoded = run_modelscope_with_format_fallback(&request, &mut on_progress)?;
     if !on_progress(completion_update(&decoded)) {
         return Err("本地转写已停止".to_string());
     }
-    transcription_outcome(decoded, request.language)
+    Ok(transcription_outcome(decoded, request.language))
 }
 
 fn run_modelscope_with_format_fallback(
@@ -527,10 +529,17 @@ fn validate_normalized_audio(path: &Path) -> Result<(), String> {
         .map_err(|message| format!("标准 WAV 校验失败: {message}"))
 }
 
-fn transcription_outcome(
-    decoded: ModelScopeTranscript,
-    language: &str,
-) -> Result<TranscriptionOutcome, String> {
+fn transcription_outcome(decoded: ModelScopeTranscript, language: &str) -> TranscriptionOutcome {
+    if decoded.text.trim().is_empty()
+        && decoded
+            .segments
+            .iter()
+            .all(|segment| segment.text.trim().is_empty())
+    {
+        return TranscriptionOutcome::NoAudioDetected {
+            silent_input: false,
+        };
+    }
     let segments = decoded
         .segments
         .into_iter()
@@ -541,18 +550,11 @@ fn transcription_outcome(
             speaker: segment.speaker,
         })
         .collect::<Vec<_>>();
-    if decoded.text.trim().is_empty()
-        && segments
-            .iter()
-            .all(|segment| segment.text.trim().is_empty())
-    {
-        return Err("本地转写未识别到文字，请重试转写".to_string());
-    }
-    Ok(TranscriptionOutcome::Detected {
+    TranscriptionOutcome::Detected {
         segments,
         text: decoded.text,
         language: language.to_string(),
-    })
+    }
 }
 
 /// Validate the complete local runtime and cache without loading the model.
@@ -604,7 +606,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(outcome, TranscriptionOutcome::NoAudioDetected));
+        assert!(matches!(
+            outcome,
+            TranscriptionOutcome::NoAudioDetected { silent_input: true }
+        ));
         assert_eq!(*observed.lock().unwrap(), vec![(2, None), (100, Some(0))]);
         fs::remove_file(&wav_path).ok();
     }
@@ -712,16 +717,30 @@ mod tests {
     }
 
     #[test]
-    fn empty_model_output_is_a_transcription_failure_not_capture_evidence() {
-        let outcome = transcription_outcome(
+    fn empty_model_output_has_no_valid_audio() {
+        let transcripts = [
             ModelScopeTranscript {
                 text: String::new(),
                 segments: Vec::new(),
             },
-            "zh",
-        );
-
-        assert_eq!(outcome.unwrap_err(), "本地转写未识别到文字，请重试转写");
+            ModelScopeTranscript {
+                text: " \n".into(),
+                segments: vec![ModelScopeSegment {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    text: "\t".into(),
+                    speaker: "说话人 1".into(),
+                }],
+            },
+        ];
+        for transcript in transcripts {
+            assert!(matches!(
+                transcription_outcome(transcript, "zh"),
+                TranscriptionOutcome::NoAudioDetected {
+                    silent_input: false
+                }
+            ));
+        }
     }
 
     #[test]
@@ -738,6 +757,6 @@ mod tests {
             },
             "zh",
         );
-        assert!(matches!(outcome, Ok(TranscriptionOutcome::Detected { .. })));
+        assert!(matches!(outcome, TranscriptionOutcome::Detected { .. }));
     }
 }

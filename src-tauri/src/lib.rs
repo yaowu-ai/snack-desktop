@@ -10,6 +10,7 @@ mod i18n;
 mod logging;
 mod media_preview;
 mod meeting;
+mod msgdb;
 mod navigation;
 #[cfg(target_os = "macos")]
 mod macos_notification;
@@ -19,6 +20,7 @@ mod notification_permission;
 mod platform;
 mod record_import;
 mod site;
+mod startup_recovery;
 mod web;
 mod web_runtime_recovery;
 mod window_state;
@@ -61,6 +63,18 @@ pub fn run() {
                 });
             },
         )
+        .register_asynchronous_uri_scheme_protocol(
+            msgdb::media::MEDIA_CACHE_SCHEME,
+            |ctx, request, responder| {
+                let app = ctx.app_handle().clone();
+                let webview_label = ctx.webview_label().to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let response =
+                        msgdb::media::handle_protocol_request(&app, &webview_label, request);
+                    responder.respond(response);
+                });
+            },
+        )
         .plugin(notification_plugin)
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -81,9 +95,11 @@ pub fn run() {
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
+            media_preview::media_preview_navigate,
             media_preview::media_preview_download,
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,
+            media_preview::media_preview_report_dimensions,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,
@@ -154,6 +170,7 @@ pub fn run() {
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             bridge::initialize(app.handle());
+            msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;
@@ -197,6 +214,8 @@ pub fn run() {
             let user_agent = desktop_user_agent();
             let app_handle = app.handle().clone();
             let page_load_app_handle = app.handle().clone();
+            let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
+            let page_load_recovery = startup_recovery.clone();
 
             let window = WebviewWindowBuilder::from_config(app, &window_config)?
                 .visible(false)
@@ -209,6 +228,9 @@ pub fn run() {
                     handle_new_window_request(&app_handle, url, features)
                 })
                 .on_page_load(move |window, payload| {
+                    if let Some(recovery) = &page_load_recovery {
+                        recovery.log_navigation(&page_load_app_handle, &payload);
+                    }
                     if payload.event() == PageLoadEvent::Started {
                         download::clear_inline_downloads(window.label());
                         navigation::close_image_previews(&page_load_app_handle);
@@ -259,6 +281,9 @@ pub fn run() {
 
             // The hidden webview loads while display detection runs, then becomes visible once.
             window_state::restore_track_and_show(app.handle(), &window);
+            if let Some(recovery) = startup_recovery {
+                recovery.start(app.handle().clone(), window);
+            }
 
             Ok(())
         })

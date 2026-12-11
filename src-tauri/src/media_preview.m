@@ -2,17 +2,105 @@
 #import <AVKit/AVKit.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <math.h>
+#import <stdint.h>
 
-static const CGFloat kDefaultWindowWidth = 960.0;
-static const CGFloat kDefaultWindowHeight = 720.0;
+static const CGFloat kFallbackMaxWidth = 640.0;
+static const CGFloat kFallbackMaxHeight = 480.0;
+static const CGFloat kFallbackScreenRatio = 0.60;
+static const CGFloat kLongSideScreenShortRatio = 0.88;
 static const CGFloat kMinWindowWidth = 360.0;
 static const CGFloat kMinWindowHeight = 260.0;
-static const CGFloat kTitleBarProbeHeight = 48.0;
-static const CGFloat kMinReachableWidth = 120.0;
-static const CGFloat kMinReachableHeight = 24.0;
 static const CGFloat kMinZoom = 0.25;
 static const CGFloat kMaxZoom = 8.0;
 static const CGFloat kZoomStep = 1.25;
+static const CGFloat kWheelZoomStep = 1.15;
+static const NSInteger kCenterStateVersion = 2;
+
+@interface SnackFloatingButton : NSButton
+@property(nonatomic, assign) BOOL isNavCircle;
+@property(nonatomic, assign) BOOL isHovered;
+- (void)refreshAppearance;
+@end
+
+@implementation SnackFloatingButton
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    self.wantsLayer = YES;
+    self.bordered = NO;
+    self.bezelStyle = NSBezelStyleRecessed;
+    self.contentTintColor = [NSColor colorWithWhite:0.95 alpha:1.0];
+  }
+  return self;
+}
+
+- (void)updateTrackingAreas {
+  [super updateTrackingAreas];
+  for (NSTrackingArea *area in self.trackingAreas) {
+    [self removeTrackingArea:area];
+  }
+  NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited |
+                               NSTrackingActiveInActiveApp |
+                               NSTrackingInVisibleRect;
+  NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                      options:opts
+                                                        owner:self
+                                                     userInfo:nil];
+  [self addTrackingArea:area];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+  self.isHovered = YES;
+  [self refreshAppearance];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+  self.isHovered = NO;
+  [self refreshAppearance];
+}
+
+- (void)setEnabled:(BOOL)enabled {
+  [super setEnabled:enabled];
+  if (!enabled) {
+    self.isHovered = NO;
+  }
+  [self refreshAppearance];
+  [self.window invalidateCursorRectsForView:self];
+}
+
+- (void)resetCursorRects {
+  if (self.isEnabled) {
+    [self addCursorRect:self.bounds cursor:[NSCursor pointingHandCursor]];
+  }
+}
+
+- (void)refreshAppearance {
+  if (!self.layer) return;
+  if (self.isNavCircle) {
+    self.layer.cornerRadius = 22.0;
+    self.layer.masksToBounds = YES;
+    self.layer.borderWidth = 1.0;
+    self.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.20] CGColor];
+    self.layer.backgroundColor =
+        [(self.isHovered && self.isEnabled
+              ? [NSColor colorWithRed:48.0 / 255.0 green:48.0 / 255.0 blue:54.0 / 255.0 alpha:0.88]
+              : [NSColor colorWithRed:32.0 / 255.0 green:32.0 / 255.0 blue:36.0 / 255.0 alpha:0.72])
+            CGColor];
+    self.alphaValue = self.isEnabled ? 1.0 : 0.28;
+  } else {
+    self.layer.cornerRadius = 14.0;
+    self.layer.masksToBounds = YES;
+    self.layer.backgroundColor =
+        [(self.isHovered && self.isEnabled
+              ? [NSColor colorWithWhite:1.0 alpha:0.14]
+              : [NSColor clearColor]) CGColor];
+    self.alphaValue = self.isEnabled ? 1.0 : 0.35;
+  }
+}
+
+@end
 
 @interface SnackCenteredClipView : NSClipView
 @end
@@ -30,6 +118,14 @@ static const CGFloat kZoomStep = 1.25;
     rect.origin.y = floor((docFrame.size.height - rect.size.height) * 0.5);
   }
   return rect;
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+  [super setFrameSize:newSize];
+  NSRect constrained = [self constrainBoundsRect:self.bounds];
+  if (!NSEqualPoints(constrained.origin, self.bounds.origin)) {
+    [self scrollToPoint:constrained.origin];
+  }
 }
 @end
 
@@ -78,6 +174,26 @@ static const CGFloat kZoomStep = 1.25;
   }
   [super mouseUp:event];
 }
+
+- (void)scrollWheel:(NSEvent *)event {
+  NSEventModifierFlags mods =
+      event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption);
+  if (!event.hasPreciseScrollingDeltas || mods != 0) {
+    CGFloat delta = event.scrollingDeltaY;
+    if (fabs(delta) < 0.001) return;
+    CGFloat factor = delta > 0.0 ? kWheelZoomStep : (1.0 / kWheelZoomStep);
+    CGFloat next = MIN(kMaxZoom, MAX(kMinZoom, self.magnification * factor));
+    NSView *doc = self.documentView;
+    if (doc && next > 1.01) {
+      NSPoint docPoint = [doc convertPoint:event.locationInWindow fromView:nil];
+      [self setMagnification:next centeredAtPoint:docPoint];
+    } else {
+      self.magnification = next;
+    }
+    return;
+  }
+  [super scrollWheel:event];
+}
 @end
 
 @protocol SnackMediaKeyHandler <NSObject>
@@ -86,6 +202,9 @@ static const CGFloat kZoomStep = 1.25;
 - (void)handleZoomReset;
 - (void)handleSave;
 - (void)handleClose;
+- (void)handleNavigate:(NSInteger)direction;
+- (BOOL)hasGallery;
+- (BOOL)isShowingVideo;
 @end
 
 @interface SnackMediaPreviewWindow : NSWindow
@@ -94,36 +213,92 @@ static const CGFloat kZoomStep = 1.25;
 
 @implementation SnackMediaPreviewWindow
 - (void)cancelOperation:(id)sender {
+  if ((self.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+    [self toggleFullScreen:nil];
+    return;
+  }
   [self.keyHandler handleClose];
 }
 
+- (void)sendEvent:(NSEvent *)event {
+  if (event.type == NSEventTypeKeyDown && !self.attachedSheet) {
+    NSEventModifierFlags mods =
+        event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                               NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if ((mods & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                 NSEventModifierFlagControl)) == 0) {
+      NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+      if (mods == 0) {
+        if (event.keyCode == 53) { // Escape
+          if ((self.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+            [super sendEvent:event];
+            return;
+          }
+          [self.keyHandler handleClose];
+          return;
+        }
+        if ((event.keyCode == 123 || event.keyCode == 124) && [self.keyHandler hasGallery]) {
+          [self.keyHandler handleNavigate:event.keyCode == 123 ? -1 : 1];
+          return;
+        }
+        if (![self.keyHandler isShowingVideo]) {
+          if ([chars isEqualToString:@"-"]) {
+            [self.keyHandler handleZoomOut];
+            return;
+          }
+          if ([chars isEqualToString:@"0"]) {
+            [self.keyHandler handleZoomReset];
+            return;
+          }
+          if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"]) {
+            [self.keyHandler handleZoomIn];
+            return;
+          }
+        }
+      } else if (mods == NSEventModifierFlagShift && ![self.keyHandler isShowingVideo]) {
+        if ([chars isEqualToString:@"+"] || [event.characters isEqualToString:@"+"]) {
+          [self.keyHandler handleZoomIn];
+          return;
+        }
+      }
+    }
+  }
+  [super sendEvent:event];
+}
+
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
-  if (event.type != NSEventTypeKeyDown) return [super performKeyEquivalent:event];
-  NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  if (event.type != NSEventTypeKeyDown || self.attachedSheet) {
+    return [super performKeyEquivalent:event];
+  }
+  NSEventModifierFlags mods =
+      event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                             NSEventModifierFlagControl | NSEventModifierFlagShift);
   NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
-  if (mods == NSEventModifierFlagCommand) {
-    if ([chars isEqualToString:@"w"]) {
+  if (mods == NSEventModifierFlagCommand ||
+      mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+    if (mods == NSEventModifierFlagCommand && [chars isEqualToString:@"w"]) {
       [self.keyHandler handleClose];
       return YES;
     }
-    if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"]) {
+    if ([chars isEqualToString:@"="] || [chars isEqualToString:@"+"] ||
+        [event.characters isEqualToString:@"+"]) {
       [self.keyHandler handleZoomIn];
       return YES;
     }
-    if ([chars isEqualToString:@"-"]) {
+    if (mods == NSEventModifierFlagCommand && [chars isEqualToString:@"-"]) {
       [self.keyHandler handleZoomOut];
       return YES;
     }
-    if ([chars isEqualToString:@"0"]) {
+    if (mods == NSEventModifierFlagCommand && [chars isEqualToString:@"0"]) {
       [self.keyHandler handleZoomReset];
       return YES;
     }
-    if ([chars isEqualToString:@"s"]) {
+    if (mods == NSEventModifierFlagCommand && [chars isEqualToString:@"s"]) {
       [self.keyHandler handleSave];
       return YES;
     }
   }
-  if (event.keyCode == 53) { // Escape
+  if (mods == 0 && event.keyCode == 53 && (self.styleMask & NSWindowStyleMaskFullScreen) == 0) {
     [self.keyHandler handleClose];
     return YES;
   }
@@ -132,10 +307,14 @@ static const CGFloat kZoomStep = 1.25;
 @end
 
 @interface SnackMediaPreviewController : NSObject <NSWindowDelegate, SnackMediaKeyHandler>
+- (void)updateGalleryLength:(uint32_t)length index:(uint32_t)index;
+- (void)updateGalleryNavigationButtons;
 @property(nonatomic, strong) SnackMediaPreviewWindow *window;
 @property(nonatomic, strong) SnackImageScrollView *scrollView;
 @property(nonatomic, strong) NSImageView *imageView;
 @property(nonatomic, strong) AVPlayerView *playerView;
+@property(nonatomic, strong) NSProgressIndicator *loadingSpinner;
+@property(nonatomic, strong) NSTextField *errorLabel;
 @property(nonatomic, strong) NSVisualEffectView *toolbarPill;
 @property(nonatomic, strong) NSStackView *toolbarStack;
 @property(nonatomic, strong) NSButton *zoomOutButton;
@@ -143,13 +322,32 @@ static const CGFloat kZoomStep = 1.25;
 @property(nonatomic, strong) NSButton *zoomResetButton;
 @property(nonatomic, strong) NSButton *dockButton;
 @property(nonatomic, assign) bool (*dockAction)(void);
+@property(nonatomic, assign) void (*closeCallback)(uint64_t);
+@property(nonatomic, assign) bool (*navigateAction)(int32_t);
 @property(nonatomic, strong) NSButton *downloadButton;
 @property(nonatomic, strong) NSButton *openExternalButton;
+@property(nonatomic, strong) SnackFloatingButton *previousButton;
+@property(nonatomic, strong) SnackFloatingButton *nextButton;
+@property(nonatomic, assign) uint32_t galleryLength;
+@property(nonatomic, assign) BOOL hasPrevious;
+@property(nonatomic, assign) BOOL hasNext;
 @property(nonatomic, strong) NSURL *currentFileURL;
+// currentFileURL 是否位于本次预览独占的临时目录；为 NO 时（直接引用消息多媒体缓存文件）绝不删除其所在目录。
+@property(nonatomic, assign) BOOL currentFileOwned;
 @property(nonatomic, copy) NSString *suggestedFilename;
 @property(nonatomic, copy) NSString *statePath;
+@property(nonatomic, copy) NSString *loadFailedLabel;
+@property(nonatomic, assign) uint64_t activeRequestId;
 @property(nonatomic, assign) BOOL isVideo;
+@property(nonatomic, assign) BOOL isLoading;
 @property(nonatomic, assign) BOOL openedExternally;
+@property(nonatomic, assign) BOOL isProgrammaticFrameChange;
+@property(nonatomic, assign) BOOL hasCustomCenter;
+@property(nonatomic, assign) NSPoint savedCenter;
+@property(nonatomic, assign) BOOL centerLoadedFromDisk;
+@property(nonatomic, assign) BOOL hasDimensionHint;
+@property(nonatomic, assign) NSSize lastHintSize;
+@property(nonatomic, weak) NSScreen *lastHostScreen;
 @property(nonatomic, strong) NSTimer *saveBoundsTimer;
 @property(nonatomic, strong) NSCountedSet<NSURL *> *retainedFolders;
 @property(nonatomic, strong) NSMutableSet<NSURL *> *pendingCleanupFolders;
@@ -162,6 +360,7 @@ static const CGFloat kZoomStep = 1.25;
   if (self) {
     _retainedFolders = [NSCountedSet set];
     _pendingCleanupFolders = [NSMutableSet set];
+    _loadFailedLabel = @"Failed to load";
   }
   return self;
 }
@@ -172,7 +371,7 @@ static const CGFloat kZoomStep = 1.25;
   NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                             NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
                             NSWindowStyleMaskFullSizeContentView;
-  NSRect initialRect = NSMakeRect(0, 0, kDefaultWindowWidth, kDefaultWindowHeight);
+  NSRect initialRect = NSMakeRect(0, 0, kFallbackMaxWidth, kFallbackMaxHeight);
   SnackMediaPreviewWindow *win =
       [[SnackMediaPreviewWindow alloc] initWithContentRect:initialRect
                                                  styleMask:style
@@ -215,7 +414,7 @@ static const CGFloat kZoomStep = 1.25;
   __weak typeof(self) weakSelf = self;
   scroll.onDoubleClick = ^{
     __strong typeof(weakSelf) strongSelf = weakSelf;
-    if (!strongSelf || strongSelf.isVideo) return;
+    if (!strongSelf || strongSelf.isVideo || strongSelf.isLoading) return;
     if (strongSelf.scrollView.magnification > 1.05) {
       [strongSelf handleZoomReset];
     } else {
@@ -235,6 +434,28 @@ static const CGFloat kZoomStep = 1.25;
   player.hidden = YES;
   [content addSubview:player];
   self.playerView = player;
+
+  // Centered loading indicator
+  NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+  spinner.translatesAutoresizingMaskIntoConstraints = NO;
+  spinner.style = NSProgressIndicatorStyleSpinning;
+  spinner.controlSize = NSControlSizeRegular;
+  spinner.indeterminate = YES;
+  spinner.displayedWhenStopped = NO;
+  [content addSubview:spinner];
+  self.loadingSpinner = spinner;
+
+  // Centered error message label
+  NSTextField *errorLabel = [NSTextField labelWithString:@""];
+  errorLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  errorLabel.textColor = [NSColor colorWithWhite:0.78 alpha:1.0];
+  errorLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightRegular];
+  errorLabel.alignment = NSTextAlignmentCenter;
+  errorLabel.lineBreakMode = NSLineBreakByWordWrapping;
+  errorLabel.maximumNumberOfLines = 3;
+  errorLabel.hidden = YES;
+  [content addSubview:errorLabel];
+  self.errorLabel = errorLabel;
 
   // Minimal floating native toolbar (top-right, no filename, no header text)
   NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
@@ -257,30 +478,55 @@ static const CGFloat kZoomStep = 1.25;
   self.zoomResetButton = [self makeToolbarButtonWithSymbol:@"1.magnifyingglass"
                                                   fallback:@"1:1"
                                                     action:@selector(handleZoomReset)];
-  self.dockButton = [self makeToolbarButtonWithSymbol:@"sidebar.right" fallback:@"◧" action:@selector(handleDock)];
+  self.dockButton = [self makeToolbarButtonWithSymbol:@"sidebar.right"
+                                             fallback:@"◧"
+                                               action:@selector(handleDock)];
   self.downloadButton = [self makeToolbarButtonWithSymbol:@"arrow.down.to.line"
                                                  fallback:@"↓"
                                                    action:@selector(handleSave)];
   self.openExternalButton = [self makeToolbarButtonWithSymbol:@"arrow.up.forward.app"
                                                      fallback:@"↗"
                                                        action:@selector(handleOpenExternal)];
+  self.previousButton = [self makeNavButtonWithSymbol:@"chevron.left"
+                                             fallback:@"‹"
+                                               action:@selector(handlePrevious)];
+  self.nextButton = [self makeNavButtonWithSymbol:@"chevron.right"
+                                         fallback:@"›"
+                                           action:@selector(handleNext)];
 
   NSStackView *stack = [NSStackView stackViewWithViews:@[
     self.zoomOutButton,
     self.zoomInButton,
     self.zoomResetButton,
+    self.dockButton,
     self.downloadButton,
     self.openExternalButton,
-    self.dockButton,
   ]];
   stack.translatesAutoresizingMaskIntoConstraints = NO;
   stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
   stack.spacing = 4.0;
   stack.edgeInsets = NSEdgeInsetsMake(2.0, 8.0, 2.0, 8.0);
   [pill addSubview:stack];
+  pill.layer.zPosition = 100.0;
+  self.previousButton.layer.zPosition = 100.0;
+  self.nextButton.layer.zPosition = 100.0;
+  [content addSubview:self.previousButton];
+  [content addSubview:self.nextButton];
   [content addSubview:pill];
 
   [NSLayoutConstraint activateConstraints:@[
+    [spinner.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+    [spinner.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+    [errorLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+    [errorLabel.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+    [errorLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:content.leadingAnchor
+                                                          constant:24.0],
+    [errorLabel.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor
+                                                        constant:-24.0],
+    [self.previousButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14.0],
+    [self.previousButton.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+    [self.nextButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-14.0],
+    [self.nextButton.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
     [stack.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor],
     [stack.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor],
     [stack.topAnchor constraintEqualToAnchor:pill.topAnchor],
@@ -297,13 +543,11 @@ static const CGFloat kZoomStep = 1.25;
 - (NSButton *)makeToolbarButtonWithSymbol:(NSString *)symbolName
                                  fallback:(NSString *)fallback
                                    action:(SEL)action {
-  NSButton *button = [[NSButton alloc] initWithFrame:NSZeroRect];
+  SnackFloatingButton *button = [[SnackFloatingButton alloc] initWithFrame:NSZeroRect];
   button.translatesAutoresizingMaskIntoConstraints = NO;
-  button.bordered = NO;
-  button.bezelStyle = NSBezelStyleRecessed;
+  button.isNavCircle = NO;
   button.target = self;
   button.action = action;
-  button.contentTintColor = [NSColor colorWithWhite:0.95 alpha:1.0];
 
   NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:fallback];
   if (img) {
@@ -320,64 +564,306 @@ static const CGFloat kZoomStep = 1.25;
     [button.widthAnchor constraintEqualToConstant:28.0],
     [button.heightAnchor constraintEqualToConstant:28.0],
   ]];
+  [button refreshAppearance];
   return button;
+}
+
+- (SnackFloatingButton *)makeNavButtonWithSymbol:(NSString *)symbolName
+                                        fallback:(NSString *)fallback
+                                          action:(SEL)action {
+  SnackFloatingButton *button = [[SnackFloatingButton alloc] initWithFrame:NSZeroRect];
+  button.translatesAutoresizingMaskIntoConstraints = NO;
+  button.isNavCircle = YES;
+  button.target = self;
+  button.action = action;
+  button.hidden = YES;
+
+  NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:fallback];
+  if (img) {
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:17.0
+                                                        weight:NSFontWeightSemibold];
+    button.image = [img imageWithSymbolConfiguration:cfg];
+    button.imagePosition = NSImageOnly;
+  } else {
+    button.title = fallback;
+    button.font = [NSFont systemFontOfSize:24.0 weight:NSFontWeightRegular];
+  }
+
+  [NSLayoutConstraint activateConstraints:@[
+    [button.widthAnchor constraintEqualToConstant:44.0],
+    [button.heightAnchor constraintEqualToConstant:44.0],
+  ]];
+  [button refreshAppearance];
+  return button;
+}
+
+- (BOOL)hasGallery {
+  return self.galleryLength > 1;
+}
+
+- (BOOL)isShowingVideo {
+  return self.isVideo;
 }
 
 - (void)handleDock {
   if (self.dockAction && self.dockAction()) [self.window close];
 }
 
+- (void)handlePrevious {
+  [self handleNavigate:-1];
+}
+
+- (void)handleNext {
+  [self handleNavigate:1];
+}
+
+- (void)handleNavigate:(NSInteger)direction {
+  if (self.isLoading || !self.navigateAction) return;
+  if ((direction < 0 && !self.hasPrevious) || (direction > 0 && !self.hasNext)) return;
+  self.navigateAction((int32_t)direction);
+}
+
+- (void)updateGalleryLength:(uint32_t)length index:(uint32_t)index {
+  self.galleryLength = length;
+  self.hasPrevious = length > 0 && index > 0;
+  self.hasNext = length > 0 && index + 1 < length;
+  self.previousButton.hidden = length <= 1;
+  self.nextButton.hidden = length <= 1;
+  [self updateGalleryNavigationButtons];
+}
+
+- (void)updateGalleryNavigationButtons {
+  self.previousButton.enabled = !self.isLoading && self.hasPrevious;
+  self.nextButton.enabled = !self.isLoading && self.hasNext;
+}
+
 - (void)applyTooltipsWithOpenExternal:(NSString *)openExternal
                              download:(NSString *)download
                                zoomIn:(NSString *)zoomIn
                               zoomOut:(NSString *)zoomOut
-                            zoomReset:(NSString *)zoomReset {
+                            zoomReset:(NSString *)zoomReset
+                           loadFailed:(NSString *)loadFailed
+                             previous:(NSString *)previous
+                                 next:(NSString *)next {
   self.openExternalButton.toolTip = openExternal;
   self.downloadButton.toolTip = download;
   self.zoomInButton.toolTip = zoomIn;
   self.zoomOutButton.toolTip = zoomOut;
   self.zoomResetButton.toolTip = zoomReset;
+  self.previousButton.toolTip = previous;
+  self.previousButton.accessibilityLabel = previous;
+  self.nextButton.toolTip = next;
+  self.nextButton.accessibilityLabel = next;
+  if (loadFailed.length > 0) {
+    self.loadFailedLabel = loadFailed;
+  }
 }
 
-- (BOOL)openFileAtPath:(NSString *)path
-              filename:(NSString *)filename
-             statePath:(NSString *)statePath
-               isVideo:(BOOL)isVideo {
+#pragma mark - Sizing & Screen Positioning
+
+- (NSScreen *)resolveHostScreenFromPointer:(void *)hostWindowPtr {
+  if (hostWindowPtr) {
+    NSWindow *hostWindow = (__bridge NSWindow *)hostWindowPtr;
+    if (hostWindow.screen) {
+      return hostWindow.screen;
+    }
+  }
+  NSWindow *mainWin = [NSApp mainWindow];
+  if (mainWin && mainWin != self.window && mainWin.screen) {
+    return mainWin.screen;
+  }
+  if (self.lastHostScreen && [[NSScreen screens] containsObject:self.lastHostScreen]) {
+    return self.lastHostScreen;
+  }
+  return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+}
+
+- (void)loadSavedCenterIfNeeded {
+  if (self.centerLoadedFromDisk || self.statePath.length == 0) return;
+  self.centerLoadedFromDisk = YES;
+  NSData *data = [NSData dataWithContentsOfFile:self.statePath];
+  if (!data) return;
+  id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![parsed isKindOfClass:[NSDictionary class]]) return;
+  NSDictionary *dict = (NSDictionary *)parsed;
+  NSNumber *version = dict[@"version"];
+  NSNumber *cx = dict[@"centerX"];
+  NSNumber *cy = dict[@"centerY"];
+  if (![version isKindOfClass:[NSNumber class]] || version.integerValue != kCenterStateVersion) {
+    return;
+  }
+  if ([cx isKindOfClass:[NSNumber class]] && [cy isKindOfClass:[NSNumber class]] &&
+      isfinite(cx.doubleValue) && isfinite(cy.doubleValue)) {
+    self.hasCustomCenter = YES;
+    self.savedCenter = NSMakePoint(cx.doubleValue, cy.doubleValue);
+  }
+}
+
+- (NSScreen *)screenContainingPoint:(NSPoint)point {
+  for (NSScreen *screen in [NSScreen screens]) {
+    if (NSPointInRect(point, screen.frame)) {
+      return screen;
+    }
+  }
+  return nil;
+}
+
+- (NSSize)computeWindowSizeForMediaWidth:(CGFloat)mediaW
+                                  height:(CGFloat)mediaH
+                                onScreen:(NSScreen *)screen {
+  NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440.0, 900.0);
+  CGFloat vw = MAX(1.0, visible.size.width);
+  CGFloat vh = MAX(1.0, visible.size.height);
+  CGFloat minW = MIN(kMinWindowWidth, vw);
+  CGFloat minH = MIN(kMinWindowHeight, vh);
+
+  if (mediaW > 0.0 && mediaH > 0.0) {
+    CGFloat screenShort = MIN(vw, vh);
+    CGFloat mediaLong = MAX(mediaW, mediaH);
+    CGFloat targetW = mediaW;
+    CGFloat targetH = mediaH;
+    if (mediaLong > screenShort && screenShort > 0.0) {
+      CGFloat scale = (screenShort * kLongSideScreenShortRatio) / mediaLong;
+      targetW = round(mediaW * scale);
+      targetH = round(mediaH * scale);
+    }
+    targetW = MIN(vw, MAX(minW, targetW));
+    targetH = MIN(vh, MAX(minH, targetH));
+    return NSMakeSize(targetW, targetH);
+  }
+
+  CGFloat fallbackW = MIN(vw, MAX(minW, MIN(kFallbackMaxWidth, round(vw * kFallbackScreenRatio))));
+  CGFloat fallbackH = MIN(vh, MAX(minH, MIN(kFallbackMaxHeight, round(vh * kFallbackScreenRatio))));
+  return NSMakeSize(fallbackW, fallbackH);
+}
+
+- (NSRect)clampFrame:(NSRect)frame toVisibleFrame:(NSRect)visible {
+  if (frame.size.width > visible.size.width) {
+    frame.size.width = visible.size.width;
+  }
+  if (frame.size.height > visible.size.height) {
+    frame.size.height = visible.size.height;
+  }
+  CGFloat minX = NSMinX(visible);
+  CGFloat maxX = MAX(minX, NSMaxX(visible) - frame.size.width);
+  CGFloat minY = NSMinY(visible);
+  CGFloat maxY = MAX(minY, NSMaxY(visible) - frame.size.height);
+  frame.origin.x = round(MIN(MAX(frame.origin.x, minX), maxX));
+  frame.origin.y = round(MIN(MAX(frame.origin.y, minY), maxY));
+  return frame;
+}
+
+- (NSRect)targetFrameForMediaWidth:(CGFloat)mediaW
+                            height:(CGFloat)mediaH
+                        hostScreen:(NSScreen *)hostScreen {
+  [self loadSavedCenterIfNeeded];
+
+  NSScreen *targetScreen = nil;
+  BOOL useAnchorCenter = NO;
+  NSPoint anchorCenter = NSZeroPoint;
+
+  if (self.hasCustomCenter) {
+    NSScreen *matched = [self screenContainingPoint:self.savedCenter];
+    if (matched) {
+      targetScreen = matched;
+      useAnchorCenter = YES;
+      anchorCenter = self.savedCenter;
+    }
+  }
+
+  if (!targetScreen) {
+    targetScreen = hostScreen ?: [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+  }
+
+  NSSize targetSize = [self computeWindowSizeForMediaWidth:mediaW
+                                                    height:mediaH
+                                                  onScreen:targetScreen];
+  NSRect visible = targetScreen ? targetScreen.visibleFrame : NSMakeRect(100, 100, 1440, 900);
+
+  NSRect frame;
+  if (useAnchorCenter) {
+    frame = NSMakeRect(round(anchorCenter.x - targetSize.width * 0.5),
+                       round(anchorCenter.y - targetSize.height * 0.5),
+                       targetSize.width,
+                       targetSize.height);
+    frame = [self clampFrame:frame toVisibleFrame:visible];
+  } else {
+    CGFloat x = floor(visible.origin.x + (visible.size.width - targetSize.width) * 0.5);
+    CGFloat y = floor(visible.origin.y + (visible.size.height - targetSize.height) * 0.5);
+    frame = NSMakeRect(x, y, targetSize.width, targetSize.height);
+  }
+  return frame;
+}
+
+- (void)applyProgrammaticFrame:(NSRect)frame {
+  self.isProgrammaticFrameChange = YES;
+  [self.window setFrame:frame display:YES animate:NO];
+  self.isProgrammaticFrameChange = NO;
+}
+
+- (NSSize)pixelSizeForImage:(NSImage *)image {
+  if (!image) return NSZeroSize;
+  NSInteger maxW = 0;
+  NSInteger maxH = 0;
+  for (NSImageRep *rep in image.representations) {
+    if (rep.pixelsWide > maxW && rep.pixelsHigh > maxH) {
+      maxW = rep.pixelsWide;
+      maxH = rep.pixelsHigh;
+    }
+  }
+  if (maxW > 0 && maxH > 0) {
+    return NSMakeSize((CGFloat)maxW, (CGFloat)maxH);
+  }
+  return image.size;
+}
+
+#pragma mark - Preview Lifecycle
+
+- (BOOL)beginPreviewWithRequestId:(uint64_t)requestId
+                         filename:(NSString *)filename
+                        statePath:(NSString *)statePath
+                          isVideo:(BOOL)isVideo
+                        hintWidth:(uint32_t)hintWidth
+                       hintHeight:(uint32_t)hintHeight
+                   resizeForMedia:(BOOL)resizeForMedia
+                    hostWindowPtr:(void *)hostWindowPtr {
   [self ensureWindow];
   [self cleanupCurrentMedia];
 
-  NSURL *fileURL = [NSURL fileURLWithPath:path];
-  self.currentFileURL = fileURL;
-  self.suggestedFilename = filename.length > 0 ? filename : fileURL.lastPathComponent;
+  self.activeRequestId = requestId;
+  self.suggestedFilename = filename.length > 0 ? filename : (isVideo ? @"video.mp4" : @"image.png");
   self.statePath = statePath;
   self.isVideo = isVideo;
+  self.isLoading = YES;
+  [self updateGalleryNavigationButtons];
   self.openedExternally = NO;
+  self.hasDimensionHint = (hintWidth > 0 && hintHeight > 0);
+  self.lastHintSize = self.hasDimensionHint ? NSMakeSize(hintWidth, hintHeight) : NSZeroSize;
 
-  BOOL wasVisible = self.window.isVisible;
-  if (!wasVisible) {
-    [self restoreWindowFrame];
-  }
+  NSScreen *hostScreen = [self resolveHostScreenFromPointer:hostWindowPtr];
+  self.lastHostScreen = hostScreen;
 
   self.zoomOutButton.hidden = isVideo;
   self.zoomInButton.hidden = isVideo;
   self.zoomResetButton.hidden = isVideo;
+  self.zoomOutButton.enabled = NO;
+  self.zoomInButton.enabled = NO;
+  self.zoomResetButton.enabled = NO;
+  self.downloadButton.enabled = NO;
+  self.openExternalButton.enabled = NO;
 
-  if (isVideo) {
-    self.scrollView.hidden = YES;
-    self.playerView.hidden = NO;
-    AVPlayer *player = [AVPlayer playerWithURL:fileURL];
-    self.playerView.player = player;
-    [player play];
-  } else {
-    self.playerView.hidden = YES;
-    self.scrollView.hidden = NO;
-    NSImage *image = [[NSImage alloc] initWithContentsOfURL:fileURL];
-    if (!image) {
-      [self cleanupCurrentMedia];
-      return NO;
-    }
-    self.imageView.image = image;
-    [self fitImageToViewport];
+  self.scrollView.magnification = 1.0;
+  self.scrollView.hidden = YES;
+  self.playerView.hidden = YES;
+  self.errorLabel.hidden = YES;
+  [self.loadingSpinner startAnimation:nil];
+
+  if (resizeForMedia || !self.window.isVisible) {
+    NSRect targetFrame = [self targetFrameForMediaWidth:(CGFloat)hintWidth
+                                                 height:(CGFloat)hintHeight
+                                             hostScreen:hostScreen];
+    [self applyProgrammaticFrame:targetFrame];
   }
 
   [self.window makeKeyAndOrderFront:nil];
@@ -385,14 +871,136 @@ static const CGFloat kZoomStep = 1.25;
   return YES;
 }
 
+- (BOOL)finishPreviewWithRequestId:(uint64_t)requestId
+                          filePath:(NSString *)path
+                           isVideo:(BOOL)isVideo
+                    resizeForMedia:(BOOL)resizeForMedia
+                             owned:(BOOL)owned {
+  if (!self.window || !self.window.isVisible || requestId != self.activeRequestId) {
+    return NO;
+  }
+
+  NSURL *fileURL = [NSURL fileURLWithPath:path];
+  self.currentFileURL = fileURL;
+  self.currentFileOwned = owned;
+  self.isVideo = isVideo;
+  self.isLoading = NO;
+  [self updateGalleryNavigationButtons];
+  self.openedExternally = NO;
+
+  [self.loadingSpinner stopAnimation:nil];
+  self.errorLabel.hidden = YES;
+
+  if (isVideo) {
+    self.scrollView.hidden = YES;
+    self.playerView.hidden = NO;
+    self.downloadButton.enabled = YES;
+    self.openExternalButton.enabled = YES;
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
+    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+    AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
+    self.playerView.player = player;
+    [player play];
+
+    if (resizeForMedia && !self.hasDimensionHint) {
+      __weak typeof(self) weakSelf = self;
+      [asset loadValuesAsynchronouslyForKeys:@[ @"tracks" ]
+                           completionHandler:^{
+                             NSError *error = nil;
+                             AVKeyValueStatus status =
+                                 [asset statusOfValueForKey:@"tracks" error:&error];
+                             if (status != AVKeyValueStatusLoaded) return;
+                             NSArray<AVAssetTrack *> *tracks =
+                                 [asset tracksWithMediaType:AVMediaTypeVideo];
+                             AVAssetTrack *track = tracks.firstObject;
+                             if (!track) return;
+                             CGSize transformed =
+                                 CGSizeApplyAffineTransform(track.naturalSize, track.preferredTransform);
+                             CGFloat vw = fabs(transformed.width);
+                             CGFloat vh = fabs(transformed.height);
+                             if (vw < 1.0 || vh < 1.0) return;
+                             dispatch_async(dispatch_get_main_queue(), ^{
+                               __strong typeof(weakSelf) strongSelf = weakSelf;
+                               if (!strongSelf || !strongSelf.window.isVisible ||
+                                   strongSelf.activeRequestId != requestId) {
+                                 return;
+                               }
+                               NSRect nextFrame =
+                                   [strongSelf targetFrameForMediaWidth:vw
+                                                                 height:vh
+                                                             hostScreen:strongSelf.lastHostScreen];
+                               [strongSelf applyProgrammaticFrame:nextFrame];
+                             });
+                           }];
+    }
+    return YES;
+  }
+
+  NSImage *image = [[NSImage alloc] initWithContentsOfURL:fileURL];
+  if (!image) {
+    [self showErrorStateWithMessage:self.loadFailedLabel];
+    [self cleanupCurrentMedia];
+    return NO;
+  }
+
+  NSSize actualSize = [self pixelSizeForImage:image];
+  BOOL shouldResize = resizeForMedia && (
+      !self.hasDimensionHint ||
+      fabs(actualSize.width - self.lastHintSize.width) > 2.0 ||
+      fabs(actualSize.height - self.lastHintSize.height) > 2.0);
+  if (shouldResize && actualSize.width >= 1.0 && actualSize.height >= 1.0) {
+    NSRect nextFrame = [self targetFrameForMediaWidth:actualSize.width
+                                               height:actualSize.height
+                                           hostScreen:self.lastHostScreen];
+    [self applyProgrammaticFrame:nextFrame];
+  }
+
+  self.playerView.hidden = YES;
+  self.scrollView.hidden = NO;
+  self.zoomOutButton.enabled = YES;
+  self.zoomInButton.enabled = YES;
+  self.zoomResetButton.enabled = YES;
+  self.downloadButton.enabled = YES;
+  self.openExternalButton.enabled = YES;
+
+  self.imageView.image = image;
+  [self fitImageToViewport];
+  return YES;
+}
+
+- (void)showErrorStateWithMessage:(NSString *)message {
+  [self.loadingSpinner stopAnimation:nil];
+  self.isLoading = NO;
+  [self updateGalleryNavigationButtons];
+  self.scrollView.hidden = YES;
+  self.playerView.hidden = YES;
+  self.zoomOutButton.enabled = NO;
+  self.zoomInButton.enabled = NO;
+  self.zoomResetButton.enabled = NO;
+  self.downloadButton.enabled = NO;
+  self.openExternalButton.enabled = NO;
+  self.errorLabel.stringValue = message.length > 0 ? message : self.loadFailedLabel;
+  self.errorLabel.hidden = NO;
+}
+
+- (void)failPreviewWithRequestId:(uint64_t)requestId message:(NSString *)message {
+  if (!self.window || !self.window.isVisible || requestId != self.activeRequestId) {
+    return;
+  }
+  [self showErrorStateWithMessage:message];
+}
+
 - (void)fitImageToViewport {
   NSImage *image = self.imageView.image;
   if (!image) return;
-  NSSize viewport = self.scrollView.contentView.bounds.size;
+  self.scrollView.magnification = 1.0;
+  [self.window.contentView layoutSubtreeIfNeeded];
+  NSSize viewport = self.scrollView.contentView.frame.size;
   if (viewport.width < 1.0 || viewport.height < 1.0) {
     viewport = self.window.contentView.bounds.size;
   }
-  NSSize imageSize = image.size;
+  NSSize imageSize = [self pixelSizeForImage:image];
   if (imageSize.width < 1.0 || imageSize.height < 1.0) {
     imageSize = viewport;
   }
@@ -403,28 +1011,30 @@ static const CGFloat kZoomStep = 1.25;
   }
   CGFloat fittedW = MAX(1.0, floor(imageSize.width * scale));
   CGFloat fittedH = MAX(1.0, floor(imageSize.height * scale));
-  self.scrollView.magnification = 1.0;
   self.imageView.frame = NSMakeRect(0, 0, fittedW, fittedH);
-  [self.scrollView.contentView scrollToPoint:NSZeroPoint];
+  NSRect clipBounds = self.scrollView.contentView.bounds;
+  NSRect constrained = [self.scrollView.contentView
+      constrainBoundsRect:NSMakeRect(0, 0, clipBounds.size.width, clipBounds.size.height)];
+  [self.scrollView.contentView scrollToPoint:constrained.origin];
   [self.scrollView reflectScrolledClipView:self.scrollView.contentView];
 }
 
 #pragma mark - Actions
 
 - (void)handleZoomIn {
-  if (self.isVideo) return;
+  if (self.isVideo || self.isLoading) return;
   CGFloat next = MIN(kMaxZoom, self.scrollView.magnification * kZoomStep);
   [self.scrollView.animator setMagnification:next];
 }
 
 - (void)handleZoomOut {
-  if (self.isVideo) return;
+  if (self.isVideo || self.isLoading) return;
   CGFloat next = MAX(kMinZoom, self.scrollView.magnification / kZoomStep);
   [self.scrollView.animator setMagnification:next];
 }
 
 - (void)handleZoomReset {
-  if (self.isVideo) return;
+  if (self.isVideo || self.isLoading) return;
   [self fitImageToViewport];
 }
 
@@ -490,9 +1100,9 @@ static const CGFloat kZoomStep = 1.25;
 }
 
 - (void)handleSave {
-  if (!self.currentFileURL) return;
+  if (self.isLoading || !self.currentFileURL) return;
   NSURL *sourceURL = self.currentFileURL;
-  NSURL *sourceFolder = [self mediaFolderForFileURL:sourceURL];
+  NSURL *sourceFolder = self.currentFileOwned ? [self mediaFolderForFileURL:sourceURL] : nil;
   if (sourceFolder) {
     [self.retainedFolders addObject:sourceFolder];
   }
@@ -517,7 +1127,7 @@ static const CGFloat kZoomStep = 1.25;
 }
 
 - (void)handleOpenExternal {
-  if (!self.currentFileURL) return;
+  if (self.isLoading || !self.currentFileURL) return;
   self.openedExternally = YES;
   [[NSWorkspace sharedWorkspace] openURL:self.currentFileURL];
 }
@@ -526,114 +1136,28 @@ static const CGFloat kZoomStep = 1.25;
   [self.window close];
 }
 
-#pragma mark - Window State Persistence (Global Cocoa Points — Extended Display Safe)
+#pragma mark - Center Persistence (Global Cocoa Points — Extended Display Safe)
 
-- (BOOL)rectHasReachableTitleBar:(NSRect)rect onScreen:(NSScreen *)screen {
-  NSRect visible = screen.visibleFrame;
-  CGFloat barHeight = MIN(kTitleBarProbeHeight, rect.size.height);
-  NSRect titleBar =
-      NSMakeRect(rect.origin.x, NSMaxY(rect) - barHeight, rect.size.width, barHeight);
-  NSRect intersection = NSIntersectionRect(titleBar, visible);
-  return intersection.size.width >= kMinReachableWidth &&
-         intersection.size.height >= kMinReachableHeight;
-}
-
-- (NSRect)clampRect:(NSRect)rect toScreen:(NSScreen *)screen {
-  NSRect visible = screen.visibleFrame;
-  if (rect.size.width > visible.size.width) {
-    rect.size.width = visible.size.width;
-    rect.origin.x = visible.origin.x;
-  }
-  if (rect.size.height > visible.size.height) {
-    rect.size.height = visible.size.height;
-    rect.origin.y = visible.origin.y;
-  }
-  return rect;
-}
-
-- (NSRect)defaultCenteredRect {
-  NSScreen *target = [NSApp mainWindow].screen ?: [NSScreen mainScreen];
-  if (!target) {
-    return NSMakeRect(100, 100, kDefaultWindowWidth, kDefaultWindowHeight);
-  }
-  NSRect visible = target.visibleFrame;
-  CGFloat w = MIN(kDefaultWindowWidth, visible.size.width);
-  CGFloat h = MIN(kDefaultWindowHeight, visible.size.height);
-  CGFloat x = floor(visible.origin.x + (visible.size.width - w) * 0.5);
-  CGFloat y = floor(visible.origin.y + (visible.size.height - h) * 0.5);
-  return NSMakeRect(x, y, w, h);
-}
-
-- (void)restoreWindowFrame {
-  NSRect targetFrame = [self defaultCenteredRect];
-  if (self.statePath.length > 0) {
-    NSData *data = [NSData dataWithContentsOfFile:self.statePath];
-    if (data) {
-      id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-      if ([parsed isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)parsed;
-        NSNumber *x = dict[@"x"];
-        NSNumber *y = dict[@"y"];
-        NSNumber *w = dict[@"width"];
-        NSNumber *h = dict[@"height"];
-        if ([x isKindOfClass:[NSNumber class]] && [y isKindOfClass:[NSNumber class]] &&
-            [w isKindOfClass:[NSNumber class]] && [h isKindOfClass:[NSNumber class]]) {
-          NSRect saved = NSMakeRect(x.doubleValue, y.doubleValue, w.doubleValue, h.doubleValue);
-          if (saved.size.width >= kMinWindowWidth && saved.size.height >= kMinWindowHeight &&
-              saved.size.width <= 32768.0 && saved.size.height <= 32768.0) {
-            NSScreen *matched = nil;
-            for (NSScreen *screen in [NSScreen screens]) {
-              if ([self rectHasReachableTitleBar:saved onScreen:screen]) {
-                matched = screen;
-                break;
-              }
-            }
-            if (matched) {
-              targetFrame = [self clampRect:saved toScreen:matched];
-            } else {
-              // Saved monitor was disconnected: preserve size (clamped) and center on primary/main screen.
-              NSScreen *fallback = [NSApp mainWindow].screen ?: [NSScreen mainScreen];
-              if (fallback) {
-                NSRect visible = fallback.visibleFrame;
-                CGFloat cw = MIN(saved.size.width, visible.size.width);
-                CGFloat ch = MIN(saved.size.height, visible.size.height);
-                targetFrame = NSMakeRect(
-                    floor(visible.origin.x + (visible.size.width - cw) * 0.5),
-                    floor(visible.origin.y + (visible.size.height - ch) * 0.5), cw, ch);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-  [self.window setFrame:targetFrame display:YES];
-}
-
-- (void)scheduleSaveBounds {
+- (void)scheduleSaveCenter {
   [self.saveBoundsTimer invalidate];
   __weak typeof(self) weakSelf = self;
   self.saveBoundsTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                          repeats:NO
                                                            block:^(NSTimer *timer) {
-                                                             [weakSelf persistBoundsNow];
+                                                             [weakSelf persistCenterNow];
                                                            }];
 }
 
-- (void)persistBoundsNow {
+- (void)persistCenterNow {
   [self.saveBoundsTimer invalidate];
   self.saveBoundsTimer = nil;
-  if (!self.window || self.statePath.length == 0) return;
-  if (self.window.isMiniaturized || (self.window.styleMask & NSWindowStyleMaskFullScreen)) return;
-  NSRect frame = self.window.frame;
-  if (frame.size.width < kMinWindowWidth || frame.size.height < kMinWindowHeight) return;
+  if (!self.hasCustomCenter || self.statePath.length == 0) return;
+  if (!isfinite(self.savedCenter.x) || !isfinite(self.savedCenter.y)) return;
 
   NSDictionary *payload = @{
-    @"version" : @1,
-    @"x" : @(frame.origin.x),
-    @"y" : @(frame.origin.y),
-    @"width" : @(frame.size.width),
-    @"height" : @(frame.size.height),
+    @"version" : @(kCenterStateVersion),
+    @"centerX" : @(self.savedCenter.x),
+    @"centerY" : @(self.savedCenter.y),
   };
   NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
   if (!data) return;
@@ -648,19 +1172,30 @@ static const CGFloat kZoomStep = 1.25;
 #pragma mark - NSWindowDelegate
 
 - (void)windowDidMove:(NSNotification *)notification {
-  [self scheduleSaveBounds];
+  if (self.isProgrammaticFrameChange || !self.window || !self.window.isVisible) return;
+  if (self.window.isMiniaturized || (self.window.styleMask & NSWindowStyleMaskFullScreen)) return;
+  NSRect frame = self.window.frame;
+  self.hasCustomCenter = YES;
+  self.savedCenter = NSMakePoint(NSMidX(frame), NSMidY(frame));
+  [self scheduleSaveCenter];
 }
 
 - (void)windowDidResize:(NSNotification *)notification {
-  [self scheduleSaveBounds];
-  if (!self.isVideo && self.scrollView.magnification <= 1.01) {
+  if (!self.isVideo && !self.isLoading && self.scrollView.magnification <= 1.01) {
     [self fitImageToViewport];
   }
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
-  [self persistBoundsNow];
+  uint64_t closingId = self.activeRequestId;
+  self.activeRequestId = 0;
+  self.isLoading = NO;
+  [self.loadingSpinner stopAnimation:nil];
+  [self persistCenterNow];
   [self cleanupCurrentMedia];
+  if (self.closeCallback && closingId != 0) {
+    self.closeCallback(closingId);
+  }
 }
 
 - (void)cleanupCurrentMedia {
@@ -669,7 +1204,7 @@ static const CGFloat kZoomStep = 1.25;
     self.playerView.player = nil;
   }
   self.imageView.image = nil;
-  if (self.currentFileURL && !self.openedExternally) {
+  if (self.currentFileURL && self.currentFileOwned && !self.openedExternally) {
     NSURL *folder = [self mediaFolderForFileURL:self.currentFileURL];
     if (folder) {
       if ([self.retainedFolders countForObject:folder] > 0) {
@@ -680,6 +1215,7 @@ static const CGFloat kZoomStep = 1.25;
     }
   }
   self.currentFileURL = nil;
+  self.currentFileOwned = NO;
   self.suggestedFilename = nil;
   self.openedExternally = NO;
 }
@@ -696,30 +1232,44 @@ static const CGFloat kZoomStep = 1.25;
 
 static SnackMediaPreviewController *activeMediaController;
 
-bool snack_open_media_preview(const char *file_path,
-                              const char *filename,
-                              const char *state_path,
-                              bool is_video,
-                              const char *open_external_label,
-                              const char *download_label,
-                              const char *zoom_in_label,
-                              const char *zoom_out_label,
-                              const char *zoom_reset_label,
-                              const char *dock_label,
-                              bool (*dock_action)(void)) {
-  if (!file_path || !state_path) return false;
+bool snack_begin_media_preview(uint64_t request_id,
+                               const char *filename,
+                               const char *state_path,
+                               bool is_video,
+                               uint32_t hint_width,
+                               uint32_t hint_height,
+                               bool resize_for_media,
+                               void *host_ns_window,
+                               const char *open_external_label,
+                               const char *download_label,
+                               const char *zoom_in_label,
+                               const char *zoom_out_label,
+                               const char *zoom_reset_label,
+                               const char *dock_label,
+                               const char *load_failed_label,
+                               const char *previous_label,
+                               const char *next_label,
+                               uint32_t gallery_length,
+                               uint32_t gallery_index,
+                               bool (*dock_action)(void),
+                               bool (*navigate_action)(int32_t),
+                               void (*close_callback)(uint64_t)) {
+  if (!state_path) return false;
   if (!activeMediaController) {
     activeMediaController = [SnackMediaPreviewController new];
   }
-  NSString *nsPath = [NSString stringWithUTF8String:file_path];
   NSString *nsName = filename ? [NSString stringWithUTF8String:filename] : @"";
   NSString *nsState = [NSString stringWithUTF8String:state_path];
-  if (!nsPath || !nsState) return false;
+  if (!nsState) return false;
 
   [activeMediaController ensureWindow];
-  activeMediaController.dockButton.toolTip = [NSString stringWithUTF8String:dock_label];
+  activeMediaController.dockButton.toolTip =
+      dock_label ? [NSString stringWithUTF8String:dock_label] : @"Dock";
   activeMediaController.dockButton.accessibilityLabel = activeMediaController.dockButton.toolTip;
   activeMediaController.dockAction = dock_action;
+  activeMediaController.navigateAction = navigate_action;
+  activeMediaController.closeCallback = close_callback;
+  [activeMediaController updateGalleryLength:gallery_length index:gallery_index];
   [activeMediaController
       applyTooltipsWithOpenExternal:open_external_label
                                         ? [NSString stringWithUTF8String:open_external_label]
@@ -732,11 +1282,43 @@ bool snack_open_media_preview(const char *file_path,
                                                    : @"Zoom Out"
                           zoomReset:zoom_reset_label
                                         ? [NSString stringWithUTF8String:zoom_reset_label]
-                                        : @"Actual Size"];
-  return [activeMediaController openFileAtPath:nsPath
-                                      filename:nsName
-                                     statePath:nsState
-                                       isVideo:is_video];
+                                        : @"Actual Size"
+                         loadFailed:load_failed_label
+                                        ? [NSString stringWithUTF8String:load_failed_label]
+                                        : @"Failed to load"
+                           previous:previous_label ? [NSString stringWithUTF8String:previous_label]
+                                                   : @"Previous"
+                               next:next_label ? [NSString stringWithUTF8String:next_label]
+                                               : @"Next"];
+  return [activeMediaController beginPreviewWithRequestId:request_id
+                                                 filename:nsName
+                                                statePath:nsState
+                                                  isVideo:is_video
+                                                hintWidth:hint_width
+                                               hintHeight:hint_height
+                                            resizeForMedia:resize_for_media
+                                            hostWindowPtr:host_ns_window];
+}
+
+bool snack_finish_media_preview(uint64_t request_id,
+                                const char *file_path,
+                                bool is_video,
+                                bool resize_for_media,
+                                bool owned) {
+  if (!activeMediaController || !file_path) return false;
+  NSString *nsPath = [NSString stringWithUTF8String:file_path];
+  if (!nsPath) return false;
+  return [activeMediaController finishPreviewWithRequestId:request_id
+                                                  filePath:nsPath
+                                                   isVideo:is_video
+                                            resizeForMedia:resize_for_media
+                                                     owned:owned];
+}
+
+void snack_fail_media_preview(uint64_t request_id, const char *message) {
+  if (!activeMediaController) return;
+  NSString *nsMsg = message ? [NSString stringWithUTF8String:message] : nil;
+  [activeMediaController failPreviewWithRequestId:request_id message:nsMsg];
 }
 
 void snack_close_media_preview(const char *file_path) {
