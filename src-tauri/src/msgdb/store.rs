@@ -27,6 +27,7 @@ const DERIVED_BODY_KEYS: &[&str] = &[
     "feedback",
     "eventSummary",
     "canStopAgentRun",
+    "isBlockedByViewer",
 ];
 
 #[derive(Debug, Clone)]
@@ -956,6 +957,9 @@ fn merge_stored_message(
     if existing.state == "recalled" && incoming.state != "recalled" {
         return merge_sender_only(existing, &incoming);
     }
+    if existing.state == "draft" && incoming.state != "draft" {
+        return incoming;
+    }
 
     let merged_body = merge_same_version_body(&existing.body, &incoming.body);
     StoredMessage {
@@ -1003,6 +1007,18 @@ fn merge_same_version_body(
     let Some(in_map) = incoming_body.as_object() else {
         return existing_body.clone();
     };
+    if ex_map.get("isBlockedByViewer").and_then(|v| v.as_bool()) == Some(true)
+        && in_map.get("isBlockedByViewer").and_then(|v| v.as_bool()) == Some(false)
+    {
+        let mut recovered = in_map.clone();
+        if let Some(in_receipt) = in_map.get("readReceipt") {
+            recovered.insert(
+                "readReceipt".to_string(),
+                merge_monotonic_read_receipt(ex_map.get("readReceipt"), in_receipt),
+            );
+        }
+        return serde_json::Value::Object(recovered);
+    }
     let mut next = ex_map.clone();
     for key in DERIVED_BODY_KEYS {
         if let Some(val) = in_map.get(*key) {
@@ -1262,7 +1278,7 @@ pub(crate) fn upsert_messages(
     }
     let valid: Vec<StoredMessage> = messages
         .into_iter()
-        .filter(|m| m.state != "streaming")
+        .filter(|m| m.state != "streaming" && m.state != "draft")
         .collect();
     if valid.is_empty() {
         return Ok(());
