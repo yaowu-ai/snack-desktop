@@ -10,3 +10,4 @@ node_modules/
 !/src-tauri/resources/chat-video/.gitkeep
 /.local-verification/
 /src-tauri/gen/schemas
+/logs
