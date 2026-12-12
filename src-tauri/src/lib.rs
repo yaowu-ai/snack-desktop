@@ -235,6 +235,7 @@ pub fn run() {
                     }
                     if payload.event() == PageLoadEvent::Started {
                         download::clear_inline_downloads(window.label());
+                        bridge::notify_update_queue(&page_load_app_handle);
                         navigation::close_image_previews(&page_load_app_handle);
                         media_preview::close_all(&page_load_app_handle);
                         meeting::reset_note_notification_handler();

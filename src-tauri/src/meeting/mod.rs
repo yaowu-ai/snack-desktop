@@ -204,6 +204,7 @@ pub(crate) fn emit_state(app: &AppHandle, store: &MeetingStore) {
     let snapshot = build_snapshot(store);
     allow_recording_audio(app, &snapshot);
     let _ = app.emit(STATE_EVENT, snapshot);
+    crate::bridge::notify_update_queue(app);
 }
 
 // Grant only concrete audio files already known to the native recording store.
@@ -222,14 +223,56 @@ fn allow_recording_audio(app: &AppHandle, snapshot: &MeetingSnapshot) {
 
 pub(crate) fn desktop_update_block_reason(app: &AppHandle) -> Option<String> {
     let state = app.try_state::<MeetingManagerState>()?;
-    if state.recorder.lock().expect("recorder poisoned").is_some() {
-        return Some("正在录音，结束录音后才能更新桌面端".to_string());
+    let recorder_active = state.recorder.lock().expect("recorder poisoned").is_some();
+    let background_notes_active = state.background_notes_active.load(Ordering::Relaxed);
+    let current = state.store.load_task();
+    let records = state.store.load_task_records();
+    let resource_state = state.store.load_resource().state;
+    desktop_update_block_reason_from_state(
+        recorder_active,
+        background_notes_active,
+        current.as_ref(),
+        &records,
+        resource_state,
+    )
+}
+
+fn desktop_update_block_reason_from_state(
+    recorder_active: bool,
+    background_notes_active: bool,
+    current: Option<&MeetingTask>,
+    records: &[MeetingTask],
+    resource_state: ResourceState,
+) -> Option<String> {
+    let any_task = |predicate: fn(&MeetingTask) -> bool| {
+        records.iter().any(predicate) || current.is_some_and(predicate)
+    };
+    if recorder_active || any_task(|task| task.state.blocks_recording()) {
+        return Some("正在录音，结束录音并处理完成后将自动更新桌面端".to_string());
     }
-    if has_desktop_update_blocking_task(&state.store) {
-        return Some("会议内容仍在处理中，完成后才能更新桌面端".to_string());
+    if any_task(|task| task.state == TaskState::TranscribingLocal) {
+        return Some("音频正在转写中，完成后将自动更新桌面端".to_string());
     }
-    if !state.store.load_resource().state.is_idle() {
-        return Some("本地资源正在安装，完成后才能更新桌面端".to_string());
+    if background_notes_active
+        || any_task(|task| {
+            task.state == TaskState::GeneratingNotes
+                || task.transcript_asset_state == TranscriptAssetState::Uploading
+        })
+    {
+        return Some("会议纪要或转写文件正在处理中，完成后将自动更新桌面端".to_string());
+    }
+    if any_task(|task| task.state == TaskState::TranscriptionPaused) {
+        return Some("本地转写已暂停，继续并完成转写（或移除任务）后将自动更新桌面端".to_string());
+    }
+    if !resource_state.is_idle() {
+        return Some(
+            if resource_state == ResourceState::Paused {
+                "本地模型安装已暂停，继续完成或取消安装后将自动更新桌面端"
+            } else {
+                "本地模型资源正在安装，完成后将自动更新桌面端"
+            }
+            .to_string(),
+        );
     }
     None
 }
@@ -1872,6 +1915,9 @@ pub(crate) fn meeting_set_notes_activity(
     app.state::<MeetingManagerState>()
         .background_notes_active
         .store(active, Ordering::Relaxed);
+    if !active {
+        crate::bridge::notify_update_queue(&app);
+    }
     Ok(())
 }
 
@@ -1912,6 +1958,7 @@ fn handoff_completed_transcript(app: &AppHandle, recording_id: &str) {
             );
         }
     }
+    crate::bridge::notify_update_queue(app);
 }
 
 fn should_automatically_generate_notes(settings: &MeetingSettings) -> bool {
@@ -3070,6 +3117,107 @@ mod tests {
             None,
             vec![task_with_state(TaskState::TranscriptReady)],
         ));
+    }
+
+    #[test]
+    fn desktop_update_block_reason_covers_all_active_meeting_states() {
+        use super::desktop_update_block_reason_from_state;
+
+        assert_eq!(
+            desktop_update_block_reason_from_state(false, false, None, &[], ResourceState::Ready),
+            None
+        );
+        assert!(desktop_update_block_reason_from_state(
+            true,
+            false,
+            None,
+            &[],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("正在录音"));
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            Some(&task_with_state(TaskState::Finalizing)),
+            &[],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("正在录音"));
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            None,
+            &[task_with_state(TaskState::TranscribingLocal)],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("音频正在转写中"));
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            true,
+            None,
+            &[],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("会议纪要或转写文件正在处理中"));
+
+        let mut uploading_asset = task_with_state(TaskState::TranscriptReady);
+        uploading_asset.transcript_asset_state = TranscriptAssetState::Uploading;
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            None,
+            &[uploading_asset],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("会议纪要或转写文件正在处理中"));
+
+        // Failed or pending project asset uploads survive restart and must not deadlock the queue.
+        let mut failed_asset = task_with_state(TaskState::TranscriptReady);
+        failed_asset.transcript_asset_state = TranscriptAssetState::Failed;
+        assert_eq!(
+            desktop_update_block_reason_from_state(
+                false,
+                false,
+                None,
+                &[failed_asset],
+                ResourceState::Ready
+            ),
+            None
+        );
+
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            None,
+            &[task_with_state(TaskState::TranscriptionPaused)],
+            ResourceState::Ready
+        )
+        .unwrap()
+        .contains("本地转写已暂停"));
+
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            None,
+            &[],
+            ResourceState::Downloading
+        )
+        .unwrap()
+        .contains("本地模型资源正在安装"));
+        assert!(desktop_update_block_reason_from_state(
+            false,
+            false,
+            None,
+            &[],
+            ResourceState::Paused
+        )
+        .unwrap()
+        .contains("本地模型安装已暂停"));
     }
 
     #[test]

@@ -16,6 +16,12 @@ pub(crate) fn initialize(app: &AppHandle) {
     app.manage(BridgeUpdateCoordinator::new());
 }
 
+pub(crate) fn notify_update_queue(app: &AppHandle) {
+    if let Some(coordinator) = app.try_state::<BridgeUpdateCoordinator>() {
+        coordinator.notify();
+    }
+}
+
 #[tauri::command]
 pub(crate) fn bridge_info(app: AppHandle, window: WebviewWindow) -> Result<BridgeInfo, String> {
     require_allowed_main_webview(&window)?;
@@ -86,6 +92,11 @@ async fn dispatch_call(
 async fn start_required_update(app: &AppHandle) -> BridgeCallResponse {
     match updater::start_update(app).await {
         StartUpdateResult::Updating(version) => BridgeCallResponse::Updating { version },
+        StartUpdateResult::Queued { version, message } => BridgeCallResponse::Queued {
+            code: "UPDATE_QUEUED",
+            message,
+            version,
+        },
         StartUpdateResult::Unsupported => BridgeCallResponse::Unsupported {
             code: "NO_SUPPORTED_UPDATE",
             message: crate::i18n::t(app, "desktop.noUpdate"),

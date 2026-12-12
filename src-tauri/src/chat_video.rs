@@ -33,6 +33,22 @@ impl Drop for Job {
     }
 }
 static JOB: OnceLock<Mutex<Option<Job>>> = OnceLock::new();
+
+pub(crate) fn has_active_job() -> bool {
+    let Some(slot) = JOB.get() else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if guard
+        .as_ref()
+        .is_some_and(|job| job.phase != 1 && job.touched.elapsed() > Duration::from_secs(600))
+    {
+        *guard = None;
+    }
+    guard.is_some()
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -75,9 +91,13 @@ pub(crate) async fn handle(
         url.origin().ascii_serialization(),
         crate::download::read_auth_token_cookie(&window, url)?,
     );
-    tauri::async_runtime::spawn_blocking(move || operate(root, owner, req))
+    let result = tauri::async_runtime::spawn_blocking(move || operate(root, owner, req))
         .await
-        .map_err(|_| "VIDEO_WORKER".to_string())?
+        .map_err(|_| "VIDEO_WORKER".to_string())?;
+    if !has_active_job() {
+        crate::bridge::notify_update_queue(&app);
+    }
+    result
 }
 fn operate(root: PathBuf, owner: (String, String), req: Request) -> Result<Value, String> {
     let slot = JOB.get_or_init(|| Mutex::new(None));
@@ -341,10 +361,12 @@ mod tests {
                 )
             };
             let id = call(json!({"op":"begin", "maxVideoBytes":max_bytes})).unwrap();
+            assert!(has_active_job());
             let slot = JOB.get().unwrap().lock().unwrap();
             assert_eq!(slot.as_ref().unwrap().max_bytes, max_bytes);
             drop(slot);
             call(json!({"op":"release", "id":id})).unwrap();
+            assert!(!has_active_job());
         }
     }
 
