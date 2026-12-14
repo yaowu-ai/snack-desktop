@@ -157,6 +157,7 @@ pub fn run() {
             meeting::meeting_set_recording_projects,
             meeting::meeting_set_transcript_project,
             meeting::meeting_set_transcription_paused,
+            meeting::meeting_stop_transcription,
             meeting::meeting_stop_recording,
             meeting::meeting_update_settings,
             meeting::meeting_uninstall_model,
