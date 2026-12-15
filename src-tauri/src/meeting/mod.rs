@@ -251,13 +251,19 @@ pub(crate) fn desktop_update_block_reason(app: &AppHandle) -> Option<String> {
 fn desktop_update_blocking_task(store: &MeetingStore) -> Option<MeetingTask> {
     store
         .load_task()
-        .filter(|task| task.state.is_active())
+        .filter(task_blocks_desktop_update)
         .or_else(|| {
             store
                 .load_task_records()
                 .into_iter()
-                .find(|task| task.state.is_active())
+                .find(task_blocks_desktop_update)
         })
+}
+
+/// Pausing terminates the native worker and persists a resumable task, so it
+/// is safe to restart the desktop app for an update while that task is paused.
+fn task_blocks_desktop_update(task: &MeetingTask) -> bool {
+    task.state.is_active() && task.state != TaskState::TranscriptionPaused
 }
 
 fn has_desktop_update_blocking_task(store: &MeetingStore) -> bool {
@@ -268,8 +274,8 @@ fn has_desktop_update_blocking_state(
     current: Option<MeetingTask>,
     records: Vec<MeetingTask>,
 ) -> bool {
-    records.into_iter().any(|task| task.state.is_active())
-        || current.is_some_and(|task| task.state.is_active())
+    records.iter().any(task_blocks_desktop_update)
+        || current.as_ref().is_some_and(task_blocks_desktop_update)
 }
 
 pub(crate) fn site_switch_block_reason(app: &AppHandle) -> Option<String> {
@@ -3232,6 +3238,22 @@ mod tests {
         assert!(!has_desktop_update_blocking_state(
             Some(task_with_state(TaskState::TranscriptionStopped)),
             Vec::new()
+        ));
+    }
+
+    #[test]
+    fn paused_transcription_releases_the_desktop_update_block() {
+        assert!(!has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscriptionPaused)]
+        ));
+        assert!(!has_desktop_update_blocking_state(
+            Some(task_with_state(TaskState::TranscriptionPaused)),
+            Vec::new()
+        ));
+        assert!(has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscribingLocal)]
         ));
     }
 
