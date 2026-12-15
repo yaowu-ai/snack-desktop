@@ -21,6 +21,7 @@ mod platform;
 mod record_import;
 mod site;
 mod startup_recovery;
+mod system_idle;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
@@ -172,6 +173,7 @@ pub fn run() {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             web_cache::apply_pending_reset(app.handle());
             bridge::initialize(app.handle());
+            system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
