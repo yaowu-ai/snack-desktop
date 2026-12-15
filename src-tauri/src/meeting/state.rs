@@ -254,6 +254,7 @@ pub(crate) enum TaskState {
     AwaitingTranscription,
     TranscribingLocal,
     TranscriptionPaused,
+    TranscriptionStopped,
     NoAudioDetected,
     TranscriptReady,
     WaitingForNetwork,
@@ -1345,6 +1346,14 @@ mod tests {
         assert!(TaskState::TranscriptionFailed.is_terminal_error());
         assert!(!TaskState::TranscribingLocal.is_terminal_error());
         assert!(TaskState::TranscriptionPaused.is_active());
+        // A stopped transcription is a settled state: it must never keep the
+        // desktop update (or a site switch) blocked.
+        assert!(!TaskState::TranscriptionStopped.is_active());
+        assert!(!TaskState::TranscriptionStopped.blocks_site_switch());
+        assert_eq!(
+            serde_json::to_value(TaskState::TranscriptionStopped).unwrap(),
+            "transcription_stopped"
+        );
         assert!(!TaskState::NoAudioDetected.is_terminal_error());
         assert!(!TaskState::NoAudioDetected.is_active());
         assert!(!TaskState::Idle.blocks_recording());
