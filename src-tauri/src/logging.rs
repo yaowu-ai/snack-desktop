@@ -1,9 +1,10 @@
 use std::fs::{self, create_dir_all, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,8 +16,263 @@ const LOG_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const LOG_CAPACITY_BYTES: u64 = 10 * 1024 * 1024;
 const LOG_SEGMENT_BYTES: u64 = 256 * 1024;
 const LOG_EVENT_BYTES: usize = 16 * 1024;
+const LOG_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const LOG_PRUNE_BYTES_THRESHOLD: u64 = 64 * 1024;
+const LOG_QUEUE_CAPACITY: usize = 4096;
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SCOPE: OnceLock<Mutex<Option<DiagnosticScope>>> = OnceLock::new();
+static LOG_WRITER: OnceLock<SyncSender<LogWriteTask>> = OnceLock::new();
+
+enum LogWriteTask {
+    Scoped {
+        directory: PathBuf,
+        scope_prefix: String,
+        line: String,
+    },
+    Unscoped {
+        directory: PathBuf,
+        path: PathBuf,
+        line: String,
+    },
+    Flush {
+        reset_cache: bool,
+        ack: SyncSender<()>,
+    },
+}
+
+struct ActiveSegment {
+    directory: PathBuf,
+    scope_prefix: String,
+    day: String,
+    path: PathBuf,
+    size: u64,
+    file: fs::File,
+}
+
+struct LogWriterState {
+    active_segment: Option<ActiveSegment>,
+    ensured_dir: Option<PathBuf>,
+    last_prune: Option<(PathBuf, Instant)>,
+    bytes_since_prune: u64,
+}
+
+impl LogWriterState {
+    fn new() -> Self {
+        Self {
+            active_segment: None,
+            ensured_dir: None,
+            last_prune: None,
+            bytes_since_prune: 0,
+        }
+    }
+
+    fn ensure_dir(&mut self, directory: &Path) -> bool {
+        if self.ensured_dir.as_deref() == Some(directory) {
+            return true;
+        }
+        if create_dir_all(directory).is_err() {
+            return false;
+        }
+        self.ensured_dir = Some(directory.to_path_buf());
+        true
+    }
+
+    fn should_prune(&self, directory: &Path) -> bool {
+        if self.bytes_since_prune >= LOG_PRUNE_BYTES_THRESHOLD {
+            return true;
+        }
+        match &self.last_prune {
+            Some((pruned_dir, at)) if pruned_dir == directory => {
+                at.elapsed() >= LOG_PRUNE_INTERVAL
+            }
+            _ => true,
+        }
+    }
+
+    fn run_prune(&mut self, directory: &Path) {
+        let removed = prune_directory(directory);
+        self.last_prune = Some((directory.to_path_buf(), Instant::now()));
+        self.bytes_since_prune = 0;
+        if let Some(active) = &self.active_segment {
+            if removed.iter().any(|path| path == &active.path) {
+                self.active_segment = None;
+            }
+        }
+    }
+
+    fn write_scoped(&mut self, directory: PathBuf, scope_prefix: String, line: String) -> bool {
+        let line_len = line.len() as u64;
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+
+        let can_reuse = self.active_segment.as_ref().is_some_and(|segment| {
+            segment.directory == directory
+                && segment.scope_prefix == scope_prefix
+                && segment.day == day
+                && segment.size.saturating_add(line_len) <= LOG_SEGMENT_BYTES
+        });
+
+        if can_reuse {
+            if let Some(segment) = self.active_segment.as_mut() {
+                if segment.file.write_all(line.as_bytes()).is_ok() {
+                    segment.size = segment.size.saturating_add(line_len);
+                    self.bytes_since_prune = self.bytes_since_prune.saturating_add(line_len);
+                    if self.should_prune(&directory) {
+                        self.run_prune(&directory);
+                    }
+                    return true;
+                }
+            }
+            // Cached handle failed (e.g. external removal); drop and reopen below.
+            self.active_segment = None;
+            self.ensured_dir = None;
+        }
+
+        if !self.ensure_dir(&directory) {
+            return false;
+        }
+        self.active_segment = None;
+        self.run_prune(&directory);
+
+        let (path, existing_size) = find_or_create_segment(&directory, &scope_prefix, &day, line_len);
+        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+            self.ensured_dir = None;
+            return false;
+        };
+        if file.write_all(line.as_bytes()).is_err() {
+            return false;
+        }
+        let next_size = existing_size.saturating_add(line_len);
+        self.bytes_since_prune = self.bytes_since_prune.saturating_add(line_len);
+        self.active_segment = Some(ActiveSegment {
+            directory,
+            scope_prefix,
+            day,
+            path,
+            size: next_size,
+            file,
+        });
+        true
+    }
+
+    fn write_unscoped(&mut self, directory: PathBuf, path: PathBuf, line: String) {
+        if !self.ensure_dir(&directory) {
+            return;
+        }
+        if self.should_prune(&directory) {
+            self.run_prune(&directory);
+        }
+        let should_reset = fs::metadata(&path)
+            .map(|metadata| should_reset_unscoped_log(&metadata, line.len()))
+            .unwrap_or(false);
+        if should_reset {
+            let _ = fs::write(&path, []);
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            if file.write_all(line.as_bytes()).is_ok() {
+                self.bytes_since_prune = self.bytes_since_prune.saturating_add(line.len() as u64);
+            }
+        }
+    }
+
+    fn flush(&mut self, reset_cache: bool) {
+        if let Some(segment) = self.active_segment.as_mut() {
+            let _ = segment.file.flush();
+        }
+        if reset_cache {
+            self.active_segment = None;
+            self.ensured_dir = None;
+            self.last_prune = None;
+            self.bytes_since_prune = 0;
+        }
+    }
+}
+
+fn writer_sender() -> &'static SyncSender<LogWriteTask> {
+    LOG_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<LogWriteTask>(LOG_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("snack-log-writer".to_string())
+            .spawn(move || {
+                let mut state = LogWriterState::new();
+                while let Ok(task) = rx.recv() {
+                    match task {
+                        LogWriteTask::Scoped {
+                            directory,
+                            scope_prefix,
+                            line,
+                        } => {
+                            if !state.write_scoped(directory, scope_prefix, line) {
+                                increment_dropped();
+                            }
+                        }
+                        LogWriteTask::Unscoped {
+                            directory,
+                            path,
+                            line,
+                        } => {
+                            state.write_unscoped(directory, path, line);
+                        }
+                        LogWriteTask::Flush { reset_cache, ack } => {
+                            state.flush(reset_cache);
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+fn flush_writer(reset_cache: bool) {
+    let Some(sender) = LOG_WRITER.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if sender
+        .send(LogWriteTask::Flush {
+            reset_cache,
+            ack: ack_tx,
+        })
+        .is_ok()
+    {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+fn find_or_create_segment(
+    directory: &Path,
+    scope_prefix: &str,
+    day: &str,
+    incoming_len: u64,
+) -> (PathBuf, u64) {
+    let day_prefix = format!("{scope_prefix}_{day}_");
+    let mut candidate: Option<(PathBuf, u64)> = None;
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default();
+            if !name.starts_with(&day_prefix) || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let size = entry
+                .metadata()
+                .map(|value| value.len())
+                .unwrap_or_default();
+            if size.saturating_add(incoming_len) <= LOG_SEGMENT_BYTES {
+                candidate = Some((path, size));
+            }
+        }
+    }
+    candidate.unwrap_or_else(|| {
+        (
+            directory.join(format!("{day_prefix}{}_{}.jsonl", now_millis(), uuid())),
+            0,
+        )
+    })
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct DiagnosticRecord {
@@ -141,6 +397,7 @@ pub(crate) fn snapshot(
     since: i64,
     limit: usize,
 ) -> Result<Vec<StoredDiagnostic>, String> {
+    flush_writer(false);
     prune(app);
     let _ = active_scope(scope)?;
     let mut rows = Vec::new();
@@ -172,6 +429,7 @@ pub(crate) fn snapshot(
 
 pub(crate) fn clear_scope(app: &AppHandle, scope: &str) -> Result<(), String> {
     let _ = active_scope(scope)?;
+    flush_writer(true);
     for path in scope_files(app, scope) {
         fs::remove_file(path).map_err(|error| error.to_string())?;
     }
@@ -263,69 +521,35 @@ fn append_active_event(app: &AppHandle, mut event: serde_json::Value) {
 }
 
 fn append_stored(app: &AppHandle, scope: &str, row: &StoredDiagnostic) -> bool {
-    let Ok(text) = serde_json::to_string(row).map(|value| format!("{value}\n")) else {
+    let Ok(line) = serde_json::to_string(row).map(|value| format!("{value}\n")) else {
         return false;
     };
-    if text.len() > LOG_EVENT_BYTES {
+    if line.len() > LOG_EVENT_BYTES {
         return false;
     }
     let directory = log_dir(app);
-    if create_dir_all(&directory).is_err() {
-        return false;
+    let scope_prefix = scope_prefix(scope);
+    match writer_sender().try_send(LogWriteTask::Scoped {
+        directory,
+        scope_prefix,
+        line,
+    }) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
     }
-    prune(app);
-    let day = Utc::now().format("%Y-%m-%d").to_string();
-    let prefix = scope_prefix(scope);
-    let mut candidate = None;
-    if let Ok(entries) = fs::read_dir(&directory) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default();
-            if !name.starts_with(&format!("{prefix}_{day}_")) || !name.ends_with(".jsonl") {
-                continue;
-            }
-            let size = entry
-                .metadata()
-                .map(|value| value.len())
-                .unwrap_or_default();
-            if size + text.len() as u64 <= LOG_SEGMENT_BYTES {
-                candidate = Some(path);
-            }
-        }
-    }
-    let path = candidate.unwrap_or_else(|| {
-        directory.join(format!("{prefix}_{day}_{}_{}.jsonl", now_millis(), uuid()))
-    });
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .is_ok()
 }
 
 fn write_unscoped_log(app: &AppHandle, event: serde_json::Value) {
-    let directory = log_dir(app);
-    if create_dir_all(&directory).is_err() {
-        return;
-    }
-    prune(app);
-    let path = log_path(app);
-    let Ok(text) = serde_json::to_string(&event).map(|value| format!("{value}\n")) else {
+    let Ok(line) = serde_json::to_string(&event).map(|value| format!("{value}\n")) else {
         return;
     };
-    let should_reset = fs::metadata(&path)
-        .map(|metadata| should_reset_unscoped_log(&metadata, text.len()))
-        .unwrap_or(false);
-    if should_reset {
-        let _ = fs::write(&path, []);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(text.as_bytes());
-    }
+    let directory = log_dir(app);
+    let path = directory.join(LOG_FILE_NAME);
+    let _ = writer_sender().try_send(LogWriteTask::Unscoped {
+        directory,
+        path,
+        line,
+    });
 }
 
 fn should_reset_unscoped_log(metadata: &fs::Metadata, incoming_bytes: usize) -> bool {
@@ -455,9 +679,12 @@ fn scope_files(app: &AppHandle, scope: &str) -> Vec<PathBuf> {
 }
 
 fn prune(app: &AppHandle) {
-    let directory = log_dir(app);
-    let Ok(entries) = fs::read_dir(&directory) else {
-        return;
+    let _ = prune_directory(&log_dir(app));
+}
+
+fn prune_directory(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
     };
     let mut files = entries
         .flatten()
@@ -467,38 +694,30 @@ fn prune(app: &AppHandle) {
             if !name.ends_with(".jsonl") && name != LOG_FILE_NAME {
                 return None;
             }
-            let modified_at = entry
-                .metadata()
-                .ok()?
+            let metadata = entry.metadata().ok()?;
+            let modified_at = metadata
                 .modified()
                 .ok()?
                 .duration_since(UNIX_EPOCH)
                 .ok()?
                 .as_millis() as i64;
-            Some((path, modified_at))
+            Some((path, modified_at, metadata.len()))
         })
         .collect::<Vec<_>>();
-    files.sort_by_key(|(_, modified_at)| *modified_at);
-    let mut bytes = files
-        .iter()
-        .map(|(path, _)| {
-            fs::metadata(path)
-                .map(|value| value.len())
-                .unwrap_or_default()
-        })
-        .sum::<u64>();
+    files.sort_by_key(|(_, modified_at, _)| *modified_at);
+    let mut bytes = files.iter().map(|(_, _, size)| *size).sum::<u64>();
     let cutoff = now_millis() - LOG_RETENTION_MS;
-    for (path, modified_at) in files {
+    let mut removed = Vec::new();
+    for (path, modified_at, size) in files {
         if modified_at >= cutoff && bytes <= LOG_CAPACITY_BYTES {
             continue;
         }
-        let size = fs::metadata(&path)
-            .map(|value| value.len())
-            .unwrap_or_default();
-        if fs::remove_file(path).is_ok() {
+        if fs::remove_file(&path).is_ok() {
             bytes = bytes.saturating_sub(size);
+            removed.push(path);
         }
     }
+    removed
 }
 
 fn scope_prefix(scope: &str) -> String {
@@ -687,5 +906,28 @@ mod tests {
             &metadata,
             LOG_CAPACITY_BYTES as usize,
         ));
+    }
+
+    #[test]
+    fn scoped_writer_reuses_active_segment_and_rotates_at_segment_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = LogWriterState::new();
+        let prefix = scope_prefix("account-perf-test");
+
+        assert!(state.write_scoped(dir.path().to_path_buf(), prefix.clone(), "line-1\n".into()));
+        let first_path = state.active_segment.as_ref().unwrap().path.clone();
+        assert!(state.write_scoped(dir.path().to_path_buf(), prefix.clone(), "line-2\n".into()));
+        assert_eq!(state.active_segment.as_ref().unwrap().path, first_path);
+
+        // Exceed LOG_SEGMENT_BYTES so the next write rotates to a new file.
+        let chunk = format!("{}\n", "x".repeat(LOG_SEGMENT_BYTES as usize - 10));
+        assert!(state.write_scoped(dir.path().to_path_buf(), prefix.clone(), chunk));
+        let second_path = state.active_segment.as_ref().unwrap().path.clone();
+        assert_ne!(second_path, first_path);
+
+        state.flush(true);
+        assert!(state.active_segment.is_none());
+        let first_contents = fs::read_to_string(&first_path).unwrap();
+        assert_eq!(first_contents, "line-1\nline-2\n");
     }
 }

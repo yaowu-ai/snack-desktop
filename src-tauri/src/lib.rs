@@ -298,10 +298,20 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (&app, &event);
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                // A visible recording overlay must never prevent a Dock click from restoring
-                // the main window. Restoring keeps the user's current route unchanged.
-                app_menu::show_main_window(app);
+            match event {
+                tauri::RunEvent::Reopen { .. } => {
+                    notification_permission::invalidate_cache();
+                    // A visible recording overlay must never prevent a Dock click from restoring
+                    // the main window. Restoring keeps the user's current route unchanged.
+                    app_menu::show_main_window(app);
+                }
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Focused(true),
+                    ..
+                } => {
+                    notification_permission::invalidate_cache();
+                }
+                _ => {}
             }
         });
 }
