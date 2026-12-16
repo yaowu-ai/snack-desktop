@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, UserAttentionType, WebviewWindow};
 
 #[cfg(target_os = "macos")]
-use crate::constants::{TRAY_ATTENTION_ICON, TRAY_DEFAULT_ICON, TRAY_ID};
+use crate::constants::TRAY_ID;
 #[cfg(windows)]
 use crate::constants::{TRAY_DEFAULT_ICON, TRAY_ID};
 
@@ -49,14 +49,7 @@ fn should_request_window_attention() -> bool {
 
 #[cfg(target_os = "macos")]
 fn set_badge_label(window: &WebviewWindow, unread_count: u32) {
-    let badge_label = if unread_count == 0 {
-        None
-    } else if unread_count > 99 {
-        Some("99+".to_string())
-    } else {
-        Some(unread_count.to_string())
-    };
-    let _ = window.set_badge_label(badge_label);
+    let _ = window.set_badge_label(format_unread_badge_label(unread_count));
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -65,12 +58,13 @@ fn set_badge_label(_window: &WebviewWindow, _unread_count: u32) {}
 #[cfg(target_os = "macos")]
 fn update_tray_attention(app: &AppHandle, unread_count: u32) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if unread_count > 0 {
-            let _ = tray.set_icon(Some(TRAY_ATTENTION_ICON));
-            let _ = tray.set_tooltip(Some("Snack - 有未读消息"));
-        } else {
-            let _ = tray.set_icon_with_as_template(Some(TRAY_DEFAULT_ICON), true);
+        let title = format_macos_tray_title(unread_count);
+        // tray-icon on macOS ignores `None`, so pass `Some("")` to clear the previous title.
+        let _ = tray.set_title(Some(title.as_str()));
+        if title.is_empty() {
             let _ = tray.set_tooltip(Some("Snack"));
+        } else {
+            let _ = tray.set_tooltip(Some(format!("Snack - {title} 条未读")));
         }
     }
 }
@@ -95,11 +89,51 @@ fn update_tray_attention(app: &AppHandle, unread_count: u32) {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn update_tray_attention(_app: &AppHandle, _unread_count: u32) {}
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn format_unread_badge_label(unread_count: u32) -> Option<String> {
+    if unread_count == 0 {
+        None
+    } else {
+        Some(format_unread_count(unread_count))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_tray_title(unread_count: u32) -> String {
+    format_unread_badge_label(unread_count).unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn format_unread_count(unread_count: u32) -> String {
     if unread_count > 99 {
         "99+".to_string()
     } else {
         unread_count.to_string()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::{format_macos_tray_title, format_unread_badge_label};
+
+    #[test]
+    fn macos_tray_title_matches_dock_badge_label() {
+        assert_eq!(format_unread_badge_label(0), None);
+        assert_eq!(format_macos_tray_title(0), "");
+
+        assert_eq!(format_unread_badge_label(1), Some("1".to_string()));
+        assert_eq!(format_macos_tray_title(1), "1");
+
+        assert_eq!(format_unread_badge_label(42), Some("42".to_string()));
+        assert_eq!(format_macos_tray_title(42), "42");
+
+        assert_eq!(format_unread_badge_label(99), Some("99".to_string()));
+        assert_eq!(format_macos_tray_title(99), "99");
+
+        assert_eq!(format_unread_badge_label(100), Some("99+".to_string()));
+        assert_eq!(format_macos_tray_title(100), "99+");
+
+        assert_eq!(format_unread_badge_label(999), Some("99+".to_string()));
+        assert_eq!(format_macos_tray_title(999), "99+");
     }
 }
