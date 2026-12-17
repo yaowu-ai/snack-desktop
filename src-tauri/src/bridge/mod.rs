@@ -296,6 +296,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn updater_prefetch_requires_contract_fifteen() {
+        let request = probe("updater.prefetch", 15, 1);
+        let old = resolve_probe_for_revision(&request, 14);
+        assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+        assert_eq!(old.current_contract_revision, 14);
+        assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+        assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+        assert_eq!(
+            resolve_probe(&probe("updater.prefetch", 15, 2)).status,
+            BridgeProbeStatus::Unsupported
+        );
+    }
+
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {
         BridgeProbeRequest {
             method: method.to_string(),

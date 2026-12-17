@@ -249,8 +249,16 @@ pub(crate) struct MessagePageQuery {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EvictionPolicy {
+    #[serde(default)]
     pub(crate) max_total: usize,
+    #[serde(default)]
     pub(crate) keep_per_conv: usize,
+    #[serde(default)]
+    pub(crate) max_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) target_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) min_keep_per_conv: Option<usize>,
     #[serde(default)]
     pub(crate) active_conv_ids: Vec<String>,
 }
@@ -450,6 +458,7 @@ pub(crate) enum StoreCommand {
     MediaUpsert {
         entry: MediaEntry,
         quota_bytes: u64,
+        target_bytes: Option<u64>,
     },
     MediaStats,
     MediaClear {
@@ -874,8 +883,12 @@ pub(crate) fn execute_on_connection(
             media_touch(conn, &hash, &kind, accessed_at)?;
             Ok(serde_json::json!({ "ok": true }))
         }
-        StoreCommand::MediaUpsert { entry, quota_bytes } => {
-            let evicted_paths = media_upsert_and_evict(conn, &entry, quota_bytes)?;
+        StoreCommand::MediaUpsert {
+            entry,
+            quota_bytes,
+            target_bytes,
+        } => {
+            let evicted_paths = media_upsert_and_evict(conn, &entry, quota_bytes, target_bytes)?;
             serialize_json(evicted_paths)
         }
         StoreCommand::MediaStats => {
@@ -1875,7 +1888,225 @@ pub(crate) fn delete_recall_editable(conn: &Connection, conv_id: &str) -> Result
     Ok(())
 }
 
+const EVICT_FAST_CHECK_MIN_QUOTA_BYTES: u64 = 4 * 1024 * 1024;
+const EVICT_TRIM_BATCH_SIZE: usize = 200;
+const DEFAULT_MIN_KEEP_PER_CONV: usize = 50;
+const MEDIA_HYSTERESIS_MIN_QUOTA_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn default_media_target_bytes(quota_bytes: u64) -> u64 {
+    if quota_bytes >= MEDIA_HYSTERESIS_MIN_QUOTA_BYTES {
+        (quota_bytes.saturating_mul(85)) / 100
+    } else {
+        quota_bytes
+    }
+}
+
+fn estimate_active_db_bytes_o1(conn: &Connection) -> Option<u64> {
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).ok()?;
+    let freelist_count: i64 = conn
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .ok()?;
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0)).ok()?;
+    let active_pages = page_count.saturating_sub(freelist_count).max(0) as u64;
+    Some(active_pages.saturating_mul(page_size.max(0) as u64))
+}
+
 pub(crate) fn evict(conn: &mut Connection, policy: &EvictionPolicy) -> Result<(), StoreError> {
+    if let Some(max_bytes) = policy.max_total_bytes.filter(|&v| v > 0) {
+        let target_bytes = policy
+            .target_total_bytes
+            .filter(|&v| v > 0 && v < max_bytes)
+            .unwrap_or_else(|| (max_bytes.saturating_mul(80)) / 100);
+        let min_keep = policy.min_keep_per_conv.unwrap_or(DEFAULT_MIN_KEEP_PER_CONV);
+        return evict_by_bytes(conn, max_bytes, target_bytes, min_keep, &policy.active_conv_ids);
+    }
+    evict_by_count(conn, policy)
+}
+
+fn evict_by_bytes(
+    conn: &mut Connection,
+    max_total_bytes: u64,
+    target_total_bytes: u64,
+    min_keep_per_conv: usize,
+    active_conv_ids: &[String],
+) -> Result<(), StoreError> {
+    // O(1) 快速水位预检：整个库活跃页字节仍远低于 90% 高水位时，messages 裸字节必然未超限，直接返回避免扫表
+    if max_total_bytes >= EVICT_FAST_CHECK_MIN_QUOTA_BYTES {
+        if let Some(active_db_bytes) = estimate_active_db_bytes_o1(conn) {
+            if active_db_bytes < (max_total_bytes.saturating_mul(90)) / 100 {
+                return Ok(());
+            }
+        }
+    }
+
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    let mut conv_stats: HashMap<String, (usize, u64)> = HashMap::new();
+    let mut total_bytes: u64 = 0;
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT conv_id, COUNT(*), COALESCE(SUM(LENGTH(CAST(body_json AS BLOB)) + COALESCE(LENGTH(CAST(layout_json AS BLOB)), 0)), 0)
+                 FROM messages
+                 GROUP BY conv_id",
+            )
+            .map_err(StoreError::from_sqlite)?;
+        let iter = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })
+            .map_err(StoreError::from_sqlite)?;
+        for item in iter {
+            let (cid, cnt, bytes) = item.map_err(StoreError::from_sqlite)?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            conv_stats.insert(cid, (cnt, bytes));
+        }
+    }
+
+    if total_bytes <= max_total_bytes {
+        tx.commit().map_err(StoreError::from_sqlite)?;
+        return Ok(());
+    }
+
+    let mut did_delete = false;
+    let active: HashSet<&str> = active_conv_ids.iter().map(String::as_str).collect();
+
+    // 第一级：按 last_access 升序整会话清理非活跃冷会话消息，直至总字节 <= target_total_bytes（滞回低水位）
+    let mut last_access_map: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT conv_id, last_access FROM conv_meta")
+            .map_err(StoreError::from_sqlite)?;
+        let iter = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(StoreError::from_sqlite)?;
+        for item in iter {
+            let (cid, la) = item.map_err(StoreError::from_sqlite)?;
+            last_access_map.insert(cid, la);
+        }
+    }
+
+    let mut cold_candidates: Vec<(String, u64, i64)> = conv_stats
+        .iter()
+        .filter(|(cid, (cnt, bytes))| *cnt > 0 && *bytes > 0 && !active.contains(cid.as_str()))
+        .map(|(cid, (_, bytes))| {
+            let la = last_access_map.get(cid).copied().unwrap_or(0);
+            (cid.clone(), *bytes, la)
+        })
+        .collect();
+    cold_candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
+
+    for (conv_id, conv_bytes, _) in cold_candidates {
+        if total_bytes <= target_total_bytes {
+            break;
+        }
+        tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
+            .map_err(StoreError::from_sqlite)?;
+        tx.execute(
+            "UPDATE conv_meta
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
+             WHERE conv_id = ?1",
+            params![conv_id],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        total_bytes = total_bytes.saturating_sub(conv_bytes);
+        conv_stats.remove(&conv_id);
+        did_delete = true;
+    }
+
+    // 第二级兜底：所有冷会话清空后仍高于 target_total_bytes（例如单/少数活跃超级大群占满空间），
+    // 按会话占用字节降序从最旧端分批裁剪，保留每个会话至少 min_keep_per_conv 条最新连续消息。
+    if total_bytes > target_total_bytes {
+        let mut heavy_convs: Vec<(String, usize, u64)> = conv_stats
+            .into_iter()
+            .filter(|(_, (cnt, bytes))| *cnt > min_keep_per_conv && *bytes > 0)
+            .map(|(cid, (cnt, bytes))| (cid, cnt, bytes))
+            .collect();
+        heavy_convs.sort_by(|a, b| b.2.cmp(&a.2));
+
+        for (conv_id, mut remaining_count, _) in heavy_convs {
+            if total_bytes <= target_total_bytes {
+                break;
+            }
+            let mut trimmed_any = false;
+            while total_bytes > target_total_bytes && remaining_count > min_keep_per_conv {
+                let max_droppable = remaining_count - min_keep_per_conv;
+                let batch_limit = max_droppable.min(EVICT_TRIM_BATCH_SIZE);
+                let oldest_batch: Vec<(String, u64)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id, LENGTH(CAST(body_json AS BLOB)) + COALESCE(LENGTH(CAST(layout_json AS BLOB)), 0)
+                             FROM messages
+                             WHERE conv_id = ?1
+                             ORDER BY seq ASC, length(id) ASC, id ASC
+                             LIMIT ?2",
+                        )
+                        .map_err(StoreError::from_sqlite)?;
+                    let rows = stmt
+                        .query_map(params![conv_id, batch_limit as i64], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                        })
+                        .map_err(StoreError::from_sqlite)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(StoreError::from_sqlite)?;
+                    rows
+                };
+                if oldest_batch.is_empty() {
+                    break;
+                }
+                let mut dropped_in_batch = 0usize;
+                for (msg_id, msg_bytes) in oldest_batch {
+                    if total_bytes <= target_total_bytes || remaining_count <= min_keep_per_conv {
+                        break;
+                    }
+                    tx.execute(
+                        "DELETE FROM messages WHERE conv_id = ?1 AND id = ?2",
+                        params![conv_id, msg_id],
+                    )
+                    .map_err(StoreError::from_sqlite)?;
+                    total_bytes = total_bytes.saturating_sub(msg_bytes);
+                    remaining_count = remaining_count.saturating_sub(1);
+                    dropped_in_batch += 1;
+                    trimmed_any = true;
+                    did_delete = true;
+                }
+                if dropped_in_batch == 0 {
+                    break;
+                }
+            }
+
+            if trimmed_any {
+                let new_min_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT MIN(seq) FROM messages WHERE conv_id = ?1 AND seq > 0",
+                        params![conv_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(StoreError::from_sqlite)?;
+                upsert_meta_in_tx(
+                    &tx,
+                    &conv_id,
+                    ConvMetaPatch {
+                        local_min_seq: Some(new_min_seq.unwrap_or(0)),
+                        has_more_older: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+    }
+
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    if did_delete {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+    Ok(())
+}
+
+fn evict_by_count(conn: &mut Connection, policy: &EvictionPolicy) -> Result<(), StoreError> {
     let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
     let total_before: usize = tx
         .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
@@ -2184,12 +2415,14 @@ pub(crate) fn media_touch(
     Ok(())
 }
 
-/// 写入或更新媒体缓存记录，并在超出该 kind 配额时执行 LRU 淘汰（优先淘汰 ref_count = 0，再按 last_access 升序）。
+/// 写入或更新媒体缓存记录，并在超出该 kind 配额时执行高低水位滞回 LRU 淘汰
+/// （优先淘汰 ref_count = 0，再按 last_access 升序，清理至 target_bytes 以下）。
 /// 返回需要从磁盘物理删除的文件路径列表。
 pub(crate) fn media_upsert_and_evict(
     conn: &mut Connection,
     entry: &MediaEntry,
     quota_bytes: u64,
+    target_bytes: Option<u64>,
 ) -> Result<Vec<String>, StoreError> {
     let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
     tx.execute(
@@ -2222,6 +2455,10 @@ pub(crate) fn media_upsert_and_evict(
         .map_err(StoreError::from_sqlite)?
         .max(0) as u64;
 
+    let effective_target = target_bytes
+        .map(|t| t.min(quota_bytes))
+        .unwrap_or_else(|| default_media_target_bytes(quota_bytes));
+
     let mut evicted_paths = Vec::new();
     if quota_bytes > 0 && total_bytes > quota_bytes {
         // 优先淘汰 ref_count = 0 的孤儿记录，仍超限时按 last_access 升序淘汰最久未读记录；不淘汰刚写入的当前条目
@@ -2248,7 +2485,7 @@ pub(crate) fn media_upsert_and_evict(
         };
 
         for (cand_hash, cand_size, cand_path) in candidates {
-            if total_bytes <= quota_bytes {
+            if total_bytes <= effective_target {
                 break;
             }
             tx.execute(
@@ -2543,6 +2780,7 @@ pub(crate) fn get_capabilities(conn: &Connection) -> Result<StorageCapabilities,
             "batch_scan".to_string(),
             "migration_rewrite".to_string(),
             "draft_rescue".to_string(),
+            "byte_eviction".to_string(),
         ],
     })
 }

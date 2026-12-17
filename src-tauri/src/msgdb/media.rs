@@ -21,10 +21,10 @@ use super::MsgDbManager;
 
 pub(crate) const MEDIA_CACHE_SCHEME: &str = "snack-media-cache";
 
-pub(crate) const QUOTA_THUMB_BYTES: u64 = 50 * 1024 * 1024;
-pub(crate) const QUOTA_COVER_BYTES: u64 = 50 * 1024 * 1024;
-pub(crate) const QUOTA_IMAGE_BYTES: u64 = 200 * 1024 * 1024;
-pub(crate) const QUOTA_VIDEO_BYTES: u64 = 300 * 1024 * 1024;
+pub(crate) const QUOTA_THUMB_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const QUOTA_COVER_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const QUOTA_IMAGE_BYTES: u64 = 640 * 1024 * 1024;
+pub(crate) const QUOTA_VIDEO_BYTES: u64 = 1152 * 1024 * 1024;
 
 const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DOWNLOAD_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
@@ -463,6 +463,7 @@ impl MediaCacheManager {
                 StoreCommand::MediaUpsert {
                     entry,
                     quota_bytes: quota,
+                    target_bytes: None,
                 },
             )
             .await
@@ -552,6 +553,7 @@ impl MediaCacheManager {
                 StoreCommand::MediaUpsert {
                     entry,
                     quota_bytes: quota,
+                    target_bytes: None,
                 },
             )
             .await?;

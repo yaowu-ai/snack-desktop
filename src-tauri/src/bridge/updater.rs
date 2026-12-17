@@ -1,9 +1,17 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use futures_util::StreamExt;
+use minisign_verify::{PublicKey, Signature};
+use reqwest::header::{HeaderValue, ACCEPT};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use tokio::sync::Notify;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{watch, Notify};
 
 use super::protocol::{
     BridgeUpdateProgress, BridgeUpdateSnapshot, BridgeUpdateStage, BRIDGE_UPDATE_PROGRESS_EVENT,
@@ -16,15 +24,195 @@ const QUIET_SETTLE_DURATION: Duration = Duration::from_millis(1500);
 const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+const DEFAULT_PREFETCH_RATE_LIMIT_BPS: u64 = 512 * 1024;
+const MIN_PREFETCH_RATE_LIMIT_BPS: u64 = 32 * 1024;
+const RATE_LIMIT_WINDOW_RESET: Duration = Duration::from_secs(2);
+const DOWNLOAD_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const UPDATER_USER_AGENT: &str = concat!("snack-desktop-updater/", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PrefetchUpdateRequest {
+    #[serde(default)]
+    pub(crate) version: Option<String>,
+    #[serde(default)]
+    pub(crate) rate_limit_bytes_per_sec: Option<u64>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PrefetchUpdateResponse {
+    pub(crate) status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdaterPluginConfig {
+    #[serde(default)]
+    pubkey: String,
+    #[serde(default)]
+    dangerous_accept_invalid_certs: bool,
+    #[serde(default)]
+    dangerous_accept_invalid_hostnames: bool,
+}
+
+enum StagedPayload {
+    File(tempfile::NamedTempFile),
+}
+
+impl StagedPayload {
+    async fn read_bytes(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::File(file) => tokio::fs::read(file.path())
+                .await
+                .map_err(|error| format!("failed to read staged update file: {error}")),
+        }
+    }
+}
+
 struct StagedUpdate {
     update: Update,
-    bytes: Vec<u8>,
+    payload: StagedPayload,
+}
+
+/// Shared runtime controls for an in-flight download, allowing a silent,
+/// rate-limited background prefetch to be seamlessly promoted to an
+/// unthrottled foreground update without restarting the HTTP stream.
+struct DownloadControl {
+    /// 0 = unlimited (full speed); > 0 = max bytes/sec.
+    rate_limit_bps: AtomicU64,
+    /// Whether progress events should be emitted to the Web UI.
+    emit_progress: AtomicBool,
+    /// Set once the user explicitly clicks update; prevents aborting on blockers.
+    promoted: AtomicBool,
+    downloaded_bytes: AtomicU64,
+    /// 0 = unknown content length.
+    total_bytes: AtomicU64,
+    verifying: AtomicBool,
+    wake: Notify,
+}
+
+impl DownloadControl {
+    fn new_prefetch(rate_limit_bps: u64) -> Self {
+        Self {
+            rate_limit_bps: AtomicU64::new(normalize_prefetch_rate_limit(rate_limit_bps)),
+            emit_progress: AtomicBool::new(false),
+            promoted: AtomicBool::new(false),
+            downloaded_bytes: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            verifying: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    fn new_foreground() -> Self {
+        Self {
+            rate_limit_bps: AtomicU64::new(0),
+            emit_progress: AtomicBool::new(true),
+            promoted: AtomicBool::new(true),
+            downloaded_bytes: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            verifying: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    fn promote_to_foreground(&self) {
+        self.promoted.store(true, Ordering::Release);
+        self.rate_limit_bps.store(0, Ordering::Release);
+        self.emit_progress.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    fn unthrottle_silently(&self) {
+        self.promoted.store(true, Ordering::Release);
+        self.rate_limit_bps.store(0, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    fn rate_limit_bps(&self) -> u64 {
+        self.rate_limit_bps.load(Ordering::Acquire)
+    }
+
+    fn should_emit_progress(&self) -> bool {
+        self.emit_progress.load(Ordering::Acquire)
+    }
+
+    fn is_promoted(&self) -> bool {
+        self.promoted.load(Ordering::Acquire)
+    }
+
+    fn is_verifying(&self) -> bool {
+        self.verifying.load(Ordering::Acquire)
+    }
+
+    fn progress_snapshot(&self) -> (u64, Option<u64>) {
+        let downloaded = self.downloaded_bytes.load(Ordering::Acquire);
+        let total = self.total_bytes.load(Ordering::Acquire);
+        (downloaded, (total > 0).then_some(total))
+    }
+}
+
+struct RateLimiter {
+    window_start: Instant,
+    bytes_in_window: u64,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            bytes_in_window: 0,
+        }
+    }
+
+    async fn throttle(&mut self, chunk_len: usize, control: &DownloadControl) {
+        let limit = control.rate_limit_bps();
+        if limit == 0 || chunk_len == 0 {
+            return;
+        }
+
+        self.bytes_in_window = self.bytes_in_window.saturating_add(chunk_len as u64);
+        let expected = Duration::from_secs_f64(self.bytes_in_window as f64 / limit as f64);
+        let elapsed = self.window_start.elapsed();
+
+        if expected > elapsed {
+            let delay = expected - elapsed;
+            let notified = control.wake.notified();
+            if control.rate_limit_bps() == 0 {
+                return;
+            }
+            let _ = tokio::time::timeout(delay, notified).await;
+        } else if elapsed >= RATE_LIMIT_WINDOW_RESET {
+            self.window_start = Instant::now();
+            self.bytes_in_window = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrefetchOutcome {
+    Staged(String),
+    NoUpdate,
+    Aborted,
+    Failed(String),
+}
+
+struct ActivePrefetch {
+    version: Option<String>,
+    control: Arc<DownloadControl>,
+    done_rx: watch::Receiver<Option<PrefetchOutcome>>,
 }
 
 struct CoordinatorInner {
     snapshot: BridgeUpdateSnapshot,
     worker_running: bool,
     staged_update: Option<StagedUpdate>,
+    active_prefetch: Option<ActivePrefetch>,
 }
 
 pub(crate) struct BridgeUpdateCoordinator {
@@ -58,11 +246,41 @@ enum EnqueueAction {
     InstallStaged {
         version: Option<String>,
     },
+    AttachPrefetch {
+        version: Option<String>,
+        control: Arc<DownloadControl>,
+        done_rx: watch::Receiver<Option<PrefetchOutcome>>,
+    },
     CheckNow,
+}
+
+enum PrefetchAction {
+    Busy,
+    AlreadyReady(String),
+    AlreadyDownloading(Option<String>),
+    Start {
+        control: Arc<DownloadControl>,
+        done_tx: watch::Sender<Option<PrefetchOutcome>>,
+    },
+}
+
+enum WorkerStart {
+    InitialUpdate(Update),
+    AttachPrefetch {
+        control: Arc<DownloadControl>,
+        done_rx: watch::Receiver<Option<PrefetchOutcome>>,
+    },
+    QueuedOrStaged,
 }
 
 enum InstallOutcome {
     Deferred(StagedUpdate, String),
+    Failed(String),
+}
+
+enum DownloadOutcome {
+    Completed(StagedPayload),
+    Aborted,
     Failed(String),
 }
 
@@ -84,6 +302,40 @@ impl Drop for WorkerGuard {
     }
 }
 
+struct PrefetchGuard {
+    app: AppHandle,
+    done_tx: Option<watch::Sender<Option<PrefetchOutcome>>>,
+}
+
+impl PrefetchGuard {
+    fn new(app: AppHandle, done_tx: watch::Sender<Option<PrefetchOutcome>>) -> Self {
+        Self {
+            app,
+            done_tx: Some(done_tx),
+        }
+    }
+
+    fn finish(&mut self, outcome: PrefetchOutcome) {
+        if let Some(coordinator) = self.app.try_state::<BridgeUpdateCoordinator>() {
+            coordinator.clear_active_prefetch();
+        }
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Some(coordinator) = self.app.try_state::<BridgeUpdateCoordinator>() {
+            coordinator.clear_active_prefetch();
+        }
+        if let Some(tx) = self.done_tx.take() {
+            let _ = tx.send(Some(PrefetchOutcome::Aborted));
+        }
+    }
+}
+
 impl BridgeUpdateCoordinator {
     pub(crate) fn new() -> Self {
         Self {
@@ -91,6 +343,7 @@ impl BridgeUpdateCoordinator {
                 snapshot: idle_snapshot(),
                 worker_running: false,
                 staged_update: None,
+                active_prefetch: None,
             }),
             notify: Arc::new(Notify::new()),
         }
@@ -112,6 +365,99 @@ impl BridgeUpdateCoordinator {
         Arc::clone(&self.notify)
     }
 
+    fn begin_prefetch(&self, expected_version: Option<&str>, rate_limit_bps: u64) -> PrefetchAction {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stage = inner.snapshot.stage;
+
+        if is_actively_updating(stage) || stage == BridgeUpdateStage::Queued || inner.worker_running
+        {
+            return PrefetchAction::Busy;
+        }
+
+        if let Some(staged) = inner.staged_update.as_ref() {
+            let version_matches = expected_version
+                .map(|expected| expected == staged.update.version)
+                .unwrap_or(true);
+            if version_matches {
+                return PrefetchAction::AlreadyReady(staged.update.version.clone());
+            }
+            // Server announced a newer/different version than what we staged earlier.
+            inner.staged_update = None;
+        }
+
+        if let Some(active) = inner.active_prefetch.as_ref() {
+            return PrefetchAction::AlreadyDownloading(active.version.clone());
+        }
+
+        let control = Arc::new(DownloadControl::new_prefetch(rate_limit_bps));
+        let (done_tx, done_rx) = watch::channel(None);
+        inner.active_prefetch = Some(ActivePrefetch {
+            version: expected_version.map(str::to_string),
+            control: Arc::clone(&control),
+            done_rx,
+        });
+
+        PrefetchAction::Start { control, done_tx }
+    }
+
+    fn set_prefetch_version(&self, version: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = inner.active_prefetch.as_mut() {
+            active.version = Some(version.to_string());
+        }
+    }
+
+    fn staged_version(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .staged_update
+            .as_ref()
+            .map(|staged| staged.update.version.clone())
+    }
+
+    fn store_staged_silent(&self, staged: StagedUpdate) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.staged_update = Some(staged);
+    }
+
+    fn clear_active_prefetch(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_prefetch = None;
+    }
+
+    fn attach_active_prefetch(
+        &self,
+    ) -> Option<(
+        Option<String>,
+        Arc<DownloadControl>,
+        watch::Receiver<Option<PrefetchOutcome>>,
+    )> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active_prefetch.as_ref().map(|active| {
+            (
+                active.version.clone(),
+                Arc::clone(&active.control),
+                active.done_rx.clone(),
+            )
+        })
+    }
+
     fn enqueue(&self, blocker: Option<String>) -> EnqueueAction {
         let mut inner = self
             .inner
@@ -128,6 +474,9 @@ impl BridgeUpdateCoordinator {
                 let message_changed = inner.snapshot.message.as_deref() != Some(reason.as_str());
                 inner.snapshot.message = Some(reason.clone());
                 let version = inner.snapshot.version.clone();
+                if let Some(active) = inner.active_prefetch.as_ref() {
+                    active.control.unthrottle_silently();
+                }
                 if !inner.worker_running {
                     inner.worker_running = true;
                     return EnqueueAction::SpawnQueuedWorker {
@@ -150,16 +499,38 @@ impl BridgeUpdateCoordinator {
                 inner.snapshot = stage_snapshot(BridgeUpdateStage::Installing, version.clone(), None);
                 return EnqueueAction::InstallStaged { version };
             }
+            if let Some(active) = inner.active_prefetch.as_ref() {
+                let prefetch_version = active.version.clone().or(version);
+                let control = Arc::clone(&active.control);
+                let done_rx = active.done_rx.clone();
+                control.promote_to_foreground();
+                let initial_stage = initial_stage_for_prefetch(&control, prefetch_version.is_some());
+                inner.snapshot = stage_snapshot(initial_stage, prefetch_version.clone(), None);
+                return EnqueueAction::AttachPrefetch {
+                    version: prefetch_version,
+                    control,
+                    done_rx,
+                };
+            }
             inner.snapshot = stage_snapshot(BridgeUpdateStage::Checking, None, None);
             return EnqueueAction::CheckNow;
         }
 
-        // Idle or Error: start fresh or enter the idempotent queue.
+        // Idle or Error: start fresh, attach to an in-flight prefetch, install staged, or enter the idempotent queue.
         if let Some(reason) = blocker {
+            if let Some(active) = inner.active_prefetch.as_ref() {
+                active.control.unthrottle_silently();
+            }
             let version = inner
                 .staged_update
                 .as_ref()
-                .map(|staged| staged.update.version.clone());
+                .map(|staged| staged.update.version.clone())
+                .or_else(|| {
+                    inner
+                        .active_prefetch
+                        .as_ref()
+                        .and_then(|active| active.version.clone())
+                });
             inner.snapshot =
                 stage_snapshot(BridgeUpdateStage::Queued, version.clone(), Some(reason.clone()));
             inner.worker_running = true;
@@ -174,6 +545,19 @@ impl BridgeUpdateCoordinator {
             let version = Some(staged.update.version.clone());
             inner.snapshot = stage_snapshot(BridgeUpdateStage::Installing, version.clone(), None);
             return EnqueueAction::InstallStaged { version };
+        }
+        if let Some(active) = inner.active_prefetch.as_ref() {
+            let version = active.version.clone();
+            let control = Arc::clone(&active.control);
+            let done_rx = active.done_rx.clone();
+            control.promote_to_foreground();
+            let initial_stage = initial_stage_for_prefetch(&control, version.is_some());
+            inner.snapshot = stage_snapshot(initial_stage, version.clone(), None);
+            return EnqueueAction::AttachPrefetch {
+                version,
+                control,
+                done_rx,
+            };
         }
         inner.snapshot = stage_snapshot(BridgeUpdateStage::Checking, None, None);
         EnqueueAction::CheckNow
@@ -265,6 +649,72 @@ pub(crate) fn desktop_update_block_reason(app: &AppHandle) -> Option<String> {
     None
 }
 
+pub(crate) fn start_prefetch(
+    app: &AppHandle,
+    request: PrefetchUpdateRequest,
+) -> PrefetchUpdateResponse {
+    let expected_version = request
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    if let Some(reason) = desktop_update_block_reason(app) {
+        return PrefetchUpdateResponse {
+            status: "deferred",
+            version: expected_version,
+            reason: Some(reason),
+        };
+    }
+
+    let rate_limit_bps = normalize_prefetch_rate_limit(
+        request
+            .rate_limit_bytes_per_sec
+            .unwrap_or(DEFAULT_PREFETCH_RATE_LIMIT_BPS),
+    );
+    let coordinator = app.state::<BridgeUpdateCoordinator>();
+
+    match coordinator.begin_prefetch(expected_version.as_deref(), rate_limit_bps) {
+        PrefetchAction::Busy => PrefetchUpdateResponse {
+            status: "busy",
+            version: expected_version,
+            reason: None,
+        },
+        PrefetchAction::AlreadyReady(version) => PrefetchUpdateResponse {
+            status: "ready",
+            version: Some(version),
+            reason: None,
+        },
+        PrefetchAction::AlreadyDownloading(version) => PrefetchUpdateResponse {
+            status: "downloading",
+            version: version.or(expected_version),
+            reason: None,
+        },
+        PrefetchAction::Start { control, done_tx } => {
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "bridge.updater",
+                "Starting background throttled update prefetch",
+                Some(&serde_json::json!({
+                    "expectedVersion": expected_version,
+                    "rateLimitBytesPerSec": rate_limit_bps,
+                })),
+            );
+            let task_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                run_prefetch_worker(task_app, control, done_tx).await;
+            });
+            PrefetchUpdateResponse {
+                status: "started",
+                version: expected_version,
+                reason: None,
+            }
+        }
+    }
+}
+
 pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
     let blocker = desktop_update_block_reason(app);
     let coordinator = app.state::<BridgeUpdateCoordinator>();
@@ -300,15 +750,52 @@ pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
             let task_app = app.clone();
             let guard = WorkerGuard::new(task_app.clone());
             tauri::async_runtime::spawn(async move {
-                run_update_worker(task_app, None, guard).await;
+                run_update_worker(task_app, WorkerStart::QueuedOrStaged, guard).await;
             });
             StartUpdateResult::Queued { version, message }
         }
         EnqueueAction::InstallStaged { version } => {
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "bridge.updater",
+                "Installing already-prefetched desktop update",
+                Some(&serde_json::json!({ "version": version })),
+            );
             let task_app = app.clone();
             let guard = WorkerGuard::new(task_app.clone());
             tauri::async_runtime::spawn(async move {
-                run_update_worker(task_app, None, guard).await;
+                run_update_worker(task_app, WorkerStart::QueuedOrStaged, guard).await;
+            });
+            StartUpdateResult::Updating(version)
+        }
+        EnqueueAction::AttachPrefetch {
+            version,
+            control,
+            done_rx,
+        } => {
+            let (downloaded, total) = control.progress_snapshot();
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "bridge.updater",
+                "Promoted background update prefetch to unthrottled foreground download",
+                Some(&serde_json::json!({
+                    "version": version,
+                    "downloadedBytes": downloaded,
+                    "totalBytes": total,
+                })),
+            );
+            emit_attached_prefetch_progress(app, version.as_deref(), &control);
+            let task_app = app.clone();
+            let guard = WorkerGuard::new(task_app.clone());
+            tauri::async_runtime::spawn(async move {
+                run_update_worker(
+                    task_app,
+                    WorkerStart::AttachPrefetch { control, done_rx },
+                    guard,
+                )
+                .await;
             });
             StartUpdateResult::Updating(version)
         }
@@ -329,6 +816,89 @@ pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
     }
 }
 
+async fn run_prefetch_worker(
+    app: AppHandle,
+    control: Arc<DownloadControl>,
+    done_tx: watch::Sender<Option<PrefetchOutcome>>,
+) {
+    let mut guard = PrefetchGuard::new(app.clone(), done_tx);
+    let coordinator = app.state::<BridgeUpdateCoordinator>();
+
+    if !control.is_promoted() && desktop_update_block_reason(&app).is_some() {
+        guard.finish(PrefetchOutcome::Aborted);
+        return;
+    }
+
+    let update = match check_for_update(&app).await {
+        Ok(Some(update)) => update,
+        Ok(None) => {
+            guard.finish(PrefetchOutcome::NoUpdate);
+            return;
+        }
+        Err(error) => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge.updater",
+                "Background update prefetch check failed",
+                Some(&serde_json::json!({ "error": error })),
+            );
+            guard.finish(PrefetchOutcome::Failed(error));
+            return;
+        }
+    };
+
+    let version = update.version.clone();
+    coordinator.set_prefetch_version(&version);
+
+    if coordinator.staged_version().as_deref() == Some(version.as_str()) {
+        guard.finish(PrefetchOutcome::Staged(version));
+        return;
+    }
+
+    if control.should_emit_progress() {
+        set_stage_and_emit(&app, BridgeUpdateStage::Downloading, &version, 0, None, None);
+    }
+
+    match download_update_with_control(&app, &update, &control).await {
+        DownloadOutcome::Completed(payload) => {
+            coordinator.store_staged_silent(StagedUpdate { update, payload });
+            crate::logging::write_app_log(
+                &app,
+                "info",
+                "bridge.updater",
+                "Background update prefetch completed and verified",
+                Some(&serde_json::json!({
+                    "version": version,
+                    "promoted": control.is_promoted(),
+                })),
+            );
+            guard.finish(PrefetchOutcome::Staged(version));
+            coordinator.notify();
+        }
+        DownloadOutcome::Aborted => {
+            crate::logging::write_app_log(
+                &app,
+                "info",
+                "bridge.updater",
+                "Background update prefetch aborted because active work started",
+                Some(&serde_json::json!({ "version": version })),
+            );
+            guard.finish(PrefetchOutcome::Aborted);
+        }
+        DownloadOutcome::Failed(error) => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge.updater",
+                "Background update prefetch download failed",
+                Some(&serde_json::json!({ "version": version, "error": error })),
+            );
+            guard.finish(PrefetchOutcome::Failed(error));
+        }
+    }
+}
+
 async fn check_for_update(app: &AppHandle) -> Result<Option<Update>, String> {
     app.updater()
         .map_err(|error| error.to_string())?
@@ -342,20 +912,57 @@ fn start_install(app: &AppHandle, update: Update, guard: WorkerGuard) -> StartUp
     set_stage_and_emit(app, BridgeUpdateStage::Downloading, &version, 0, None, None);
     let task_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        run_update_worker(task_app, Some(update), guard).await;
+        run_update_worker(task_app, WorkerStart::InitialUpdate(update), guard).await;
     });
     StartUpdateResult::Updating(Some(version))
 }
 
-async fn run_update_worker(
-    app: AppHandle,
-    mut initial_update: Option<Update>,
-    _guard: WorkerGuard,
-) {
+async fn run_update_worker(app: AppHandle, start: WorkerStart, _guard: WorkerGuard) {
     let coordinator = app.state::<BridgeUpdateCoordinator>();
     let notify = coordinator.notifier();
+    let mut initial_update = None;
+    let mut attached_prefetch = None;
+
+    match start {
+        WorkerStart::InitialUpdate(update) => initial_update = Some(update),
+        WorkerStart::AttachPrefetch { control, done_rx } => {
+            attached_prefetch = Some((control, done_rx));
+        }
+        WorkerStart::QueuedOrStaged => {}
+    }
 
     loop {
+        if let Some((_control, done_rx)) = attached_prefetch.take() {
+            match await_prefetch_outcome(done_rx).await {
+                PrefetchOutcome::Staged(_) => {
+                    if let Some(staged) = coordinator.take_staged_update() {
+                        match install_staged_or_defer(&app, staged).await {
+                            InstallOutcome::Deferred(staged, reason) => {
+                                requeue_staged(&app, &coordinator, staged, reason);
+                                continue;
+                            }
+                            InstallOutcome::Failed(error) => {
+                                fail_update(&app, error);
+                                return;
+                            }
+                        }
+                    }
+                }
+                PrefetchOutcome::NoUpdate => {
+                    coordinator.set_stage(BridgeUpdateStage::Idle, None, None);
+                    emit_progress(&app, progress(BridgeUpdateStage::Idle, "", 0, None, None));
+                    return;
+                }
+                PrefetchOutcome::Failed(error) => {
+                    fail_update(&app, error);
+                    return;
+                }
+                PrefetchOutcome::Aborted => {
+                    // Fall through to fresh check + unthrottled download.
+                }
+            }
+        }
+
         if let Some(update) = initial_update.take() {
             match download_and_try_install(&app, update).await {
                 InstallOutcome::Deferred(staged, reason) => {
@@ -381,6 +988,13 @@ async fn run_update_worker(
             QUEUE_POLL_INTERVAL,
         )
         .await;
+
+        if let Some((version, control, done_rx)) = coordinator.attach_active_prefetch() {
+            control.promote_to_foreground();
+            emit_attached_prefetch_progress(&app, version.as_deref(), &control);
+            attached_prefetch = Some((control, done_rx));
+            continue;
+        }
 
         if let Some(staged) = coordinator.take_staged_update() {
             match install_staged_or_defer(&app, staged).await {
@@ -423,44 +1037,156 @@ async fn run_update_worker(
     }
 }
 
-async fn download_and_try_install(app: &AppHandle, update: Update) -> InstallOutcome {
-    match download_update_bytes(app, &update).await {
-        Ok(bytes) => install_staged_or_defer(app, StagedUpdate { update, bytes }).await,
-        Err(error) => InstallOutcome::Failed(error),
+async fn await_prefetch_outcome(
+    mut done_rx: watch::Receiver<Option<PrefetchOutcome>>,
+) -> PrefetchOutcome {
+    loop {
+        if let Some(outcome) = done_rx.borrow().clone() {
+            return outcome;
+        }
+        if done_rx.changed().await.is_err() {
+            return done_rx
+                .borrow()
+                .clone()
+                .unwrap_or(PrefetchOutcome::Aborted);
+        }
     }
 }
 
-async fn download_update_bytes(app: &AppHandle, update: &Update) -> Result<Vec<u8>, String> {
-    let version = update.version.clone();
-    let download_version = version.clone();
-    let verify_version = version;
-    let download_app = app.clone();
-    let verify_app = app.clone();
-    let mut downloaded_bytes = 0_u64;
-    update
-        .download(
-            move |chunk_length, total_bytes| {
-                downloaded_bytes = downloaded_bytes.saturating_add(chunk_length as u64);
-                emit_download(
-                    &download_app,
-                    &download_version,
-                    downloaded_bytes,
-                    total_bytes,
-                );
-            },
-            move || {
-                set_stage_and_emit(
-                    &verify_app,
-                    BridgeUpdateStage::Verifying,
-                    &verify_version,
-                    0,
-                    None,
-                    None,
-                )
-            },
-        )
+async fn download_and_try_install(app: &AppHandle, update: Update) -> InstallOutcome {
+    let control = DownloadControl::new_foreground();
+    match download_update_with_control(app, &update, &control).await {
+        DownloadOutcome::Completed(payload) => {
+            install_staged_or_defer(app, StagedUpdate { update, payload }).await
+        }
+        DownloadOutcome::Aborted => {
+            InstallOutcome::Failed("desktop update download was interrupted".to_string())
+        }
+        DownloadOutcome::Failed(error) => InstallOutcome::Failed(error),
+    }
+}
+
+async fn download_update_with_control(
+    app: &AppHandle,
+    update: &Update,
+    control: &DownloadControl,
+) -> DownloadOutcome {
+    let plugin_config = read_updater_plugin_config(app);
+    let client = match build_updater_http_client(update, &plugin_config) {
+        Ok(client) => client,
+        Err(error) => return DownloadOutcome::Failed(error),
+    };
+
+    let mut headers = update.headers.clone();
+    if !headers.contains_key(ACCEPT) {
+        headers.insert(ACCEPT, HeaderValue::from_static("application/octet-stream"));
+    }
+
+    let response = match client
+        .get(update.download_url.clone())
+        .headers(headers)
+        .send()
         .await
-        .map_err(|error| error.to_string())
+    {
+        Ok(response) => response,
+        Err(error) => return DownloadOutcome::Failed(error.to_string()),
+    };
+
+    if !response.status().is_success() {
+        return DownloadOutcome::Failed(format!(
+            "Download request failed with status: {}",
+            response.status()
+        ));
+    }
+
+    let total_bytes = response.content_length();
+    if let Some(total) = total_bytes {
+        control.total_bytes.store(total, Ordering::Release);
+    }
+
+    let staging_dir = resolve_staging_dir(app);
+    let mut temp_file = match create_staging_tempfile(&staging_dir) {
+        Ok(file) => file,
+        Err(error) => return DownloadOutcome::Failed(error),
+    };
+    let mut async_file = match temp_file
+        .reopen()
+        .map(tokio::fs::File::from_std)
+        .map_err(|error| format!("failed to open staging file: {error}"))
+    {
+        Ok(file) => file,
+        Err(error) => return DownloadOutcome::Failed(error),
+    };
+
+    let version = update.version.clone();
+    let mut stream = response.bytes_stream();
+    let mut downloaded_bytes = 0_u64;
+    let mut rate_limiter = RateLimiter::new();
+    let mut last_emit = Instant::now()
+        .checked_sub(DOWNLOAD_PROGRESS_EMIT_INTERVAL)
+        .unwrap_or_else(Instant::now);
+
+    while let Some(chunk_result) = stream.next().await {
+        if !control.is_promoted() && desktop_update_block_reason(app).is_some() {
+            return DownloadOutcome::Aborted;
+        }
+
+        let chunk = match chunk_result {
+            Ok(chunk) => chunk,
+            Err(error) => return DownloadOutcome::Failed(error.to_string()),
+        };
+
+        if let Err(error) = async_file.write_all(&chunk).await {
+            return DownloadOutcome::Failed(format!("failed to write staged update: {error}"));
+        }
+
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        control
+            .downloaded_bytes
+            .store(downloaded_bytes, Ordering::Release);
+
+        if control.should_emit_progress() && last_emit.elapsed() >= DOWNLOAD_PROGRESS_EMIT_INTERVAL
+        {
+            emit_download(app, &version, downloaded_bytes, total_bytes);
+            last_emit = Instant::now();
+        }
+
+        rate_limiter.throttle(chunk.len(), control).await;
+    }
+
+    if let Err(error) = async_file.flush().await {
+        return DownloadOutcome::Failed(format!("failed to flush staged update: {error}"));
+    }
+    drop(async_file);
+
+    if control.should_emit_progress() {
+        emit_download(app, &version, downloaded_bytes, total_bytes);
+    }
+
+    control.verifying.store(true, Ordering::Release);
+    if control.should_emit_progress() {
+        set_stage_and_emit(app, BridgeUpdateStage::Verifying, &version, 0, None, None);
+    }
+
+    let file_path = temp_file.path().to_path_buf();
+    let signature = update.signature.clone();
+    let pubkey = plugin_config.pubkey;
+    let verify_result = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&file_path)
+            .map_err(|error| format!("failed to read staged update for verification: {error}"))?;
+        verify_signature(&bytes, &signature, &pubkey)
+    })
+    .await
+    .map_err(|error| format!("signature verification task failed: {error}"))
+    .and_then(|inner| inner);
+
+    if let Err(error) = verify_result {
+        return DownloadOutcome::Failed(error);
+    }
+
+    // Keep the verified NamedTempFile on disk (zero resident RAM while waiting for user click).
+    let _ = &mut temp_file;
+    DownloadOutcome::Completed(StagedPayload::File(temp_file))
 }
 
 async fn install_staged_or_defer(app: &AppHandle, staged: StagedUpdate) -> InstallOutcome {
@@ -469,11 +1195,150 @@ async fn install_staged_or_defer(app: &AppHandle, staged: StagedUpdate) -> Insta
     }
     let version = staged.update.version.clone();
     set_stage_and_emit(app, BridgeUpdateStage::Installing, &version, 0, None, None);
-    if let Err(error) = staged.update.install(&staged.bytes) {
+
+    let bytes = match staged.payload.read_bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => return InstallOutcome::Failed(error),
+    };
+
+    let pubkey = read_updater_plugin_config(app).pubkey;
+    let signature = staged.update.signature.clone();
+    let verify_bytes = bytes;
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_signature(&verify_bytes, &signature, &pubkey)?;
+        Ok::<Vec<u8>, String>(verify_bytes)
+    })
+    .await
+    .map_err(|error| format!("install verification task failed: {error}"))
+    .and_then(|inner| inner);
+
+    let bytes = match verified {
+        Ok(bytes) => bytes,
+        Err(error) => return InstallOutcome::Failed(error),
+    };
+
+    if let Err(error) = staged.update.install(&bytes) {
         return InstallOutcome::Failed(error.to_string());
     }
     set_stage_and_emit(app, BridgeUpdateStage::Relaunching, &version, 0, None, None);
     app.restart();
+}
+
+fn read_updater_plugin_config(app: &AppHandle) -> UpdaterPluginConfig {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|value| serde_json::from_value::<UpdaterPluginConfig>(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn build_updater_http_client(
+    update: &Update,
+    plugin_config: &UpdaterPluginConfig,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().user_agent(UPDATER_USER_AGENT);
+    if plugin_config.dangerous_accept_invalid_certs {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if plugin_config.dangerous_accept_invalid_hostnames {
+        builder = builder.danger_accept_invalid_hostnames(true);
+    }
+    if let Some(timeout) = update.timeout {
+        builder = builder.timeout(timeout);
+    }
+    if update.no_proxy {
+        builder = builder.no_proxy();
+    } else if let Some(ref proxy_url) = update.proxy {
+        let proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|error| error.to_string())?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| error.to_string())
+}
+
+fn resolve_staging_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_cache_dir()
+        .map(|dir| dir.join("updater-staging"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("snack-updater-staging"))
+}
+
+fn create_staging_tempfile(dir: &std::path::Path) -> Result<tempfile::NamedTempFile, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("failed to create updater staging dir: {error}"))?;
+    tempfile::Builder::new()
+        .prefix("snack-update-")
+        .tempfile_in(dir)
+        .map_err(|error| format!("failed to create updater staging file: {error}"))
+}
+
+fn verify_signature(data: &[u8], release_signature: &str, pub_key: &str) -> Result<(), String> {
+    if pub_key.trim().is_empty() {
+        return Err("updater public key is missing".to_string());
+    }
+    let pub_key_decoded = base64_to_string(pub_key)?;
+    let public_key =
+        PublicKey::decode(&pub_key_decoded).map_err(|error| format!("invalid pubkey: {error}"))?;
+    let signature_decoded = base64_to_string(release_signature)?;
+    let signature = Signature::decode(&signature_decoded)
+        .map_err(|error| format!("invalid signature: {error}"))?;
+    public_key
+        .verify(data, &signature, true)
+        .map_err(|error| format!("signature verification failed: {error}"))
+}
+
+fn base64_to_string(base64_string: &str) -> Result<String, String> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(base64_string)
+        .map_err(|error| format!("failed to decode base64: {error}"))?;
+    String::from_utf8(decoded).map_err(|error| format!("decoded base64 is not UTF-8: {error}"))
+}
+
+fn normalize_prefetch_rate_limit(bytes_per_sec: u64) -> u64 {
+    if bytes_per_sec == 0 {
+        return DEFAULT_PREFETCH_RATE_LIMIT_BPS;
+    }
+    bytes_per_sec.max(MIN_PREFETCH_RATE_LIMIT_BPS)
+}
+
+fn initial_stage_for_prefetch(control: &DownloadControl, has_version: bool) -> BridgeUpdateStage {
+    if control.is_verifying() {
+        BridgeUpdateStage::Verifying
+    } else if has_version {
+        BridgeUpdateStage::Downloading
+    } else {
+        BridgeUpdateStage::Checking
+    }
+}
+
+fn emit_attached_prefetch_progress(
+    app: &AppHandle,
+    version: Option<&str>,
+    control: &DownloadControl,
+) {
+    let version_str = version.unwrap_or_default();
+    if control.is_verifying() {
+        set_stage_and_emit(
+            app,
+            BridgeUpdateStage::Verifying,
+            version_str,
+            0,
+            None,
+            None,
+        );
+        return;
+    }
+    let (downloaded, total) = control.progress_snapshot();
+    if !version_str.is_empty() {
+        app.state::<BridgeUpdateCoordinator>().set_stage(
+            BridgeUpdateStage::Downloading,
+            Some(version_str.to_string()),
+            None,
+        );
+        emit_download(app, version_str, downloaded, total);
+    } else {
+        set_stage_and_emit(app, BridgeUpdateStage::Checking, "", 0, None, None);
+    }
 }
 
 fn requeue_staged(
@@ -747,6 +1612,128 @@ mod tests {
         assert_eq!(calculate_percent(20, 100), Some(20));
         assert_eq!(calculate_percent(200, 100), Some(100));
         assert_eq!(calculate_percent(1, 0), None);
+    }
+
+    #[test]
+    fn prefetch_is_silent_idempotent_and_promotes_to_unthrottled_on_user_click() {
+        let coordinator = BridgeUpdateCoordinator::new();
+
+        let control = match coordinator.begin_prefetch(Some("1.6.0"), 256 * 1024) {
+            PrefetchAction::Start { control, .. } => control,
+            _ => panic!("expected prefetch to start"),
+        };
+
+        // Background prefetch keeps snapshot Idle and starts throttled + silent.
+        assert_eq!(coordinator.snapshot().stage, BridgeUpdateStage::Idle);
+        assert_eq!(control.rate_limit_bps(), 256 * 1024);
+        assert!(!control.should_emit_progress());
+        assert!(!control.is_promoted());
+
+        // Duplicate prefetch call while downloading is idempotent.
+        assert!(matches!(
+            coordinator.begin_prefetch(Some("1.6.0"), 256 * 1024),
+            PrefetchAction::AlreadyDownloading(Some(ref version)) if version == "1.6.0"
+        ));
+
+        // User actively clicks update with no blocker -> attaches to in-flight prefetch and unthrottles!
+        match coordinator.enqueue(None) {
+            EnqueueAction::AttachPrefetch {
+                version,
+                control: attached,
+                ..
+            } => {
+                assert_eq!(version.as_deref(), Some("1.6.0"));
+                assert_eq!(attached.rate_limit_bps(), 0);
+                assert!(attached.should_emit_progress());
+                assert!(attached.is_promoted());
+            }
+            _ => panic!("expected enqueue to attach to active prefetch"),
+        }
+        assert_eq!(coordinator.snapshot().stage, BridgeUpdateStage::Downloading);
+        assert!(matches!(
+            coordinator.begin_prefetch(Some("1.6.0"), 256 * 1024),
+            PrefetchAction::Busy
+        ));
+    }
+
+    #[test]
+    fn queued_click_during_prefetch_unthrottles_silently_without_overwriting_queued_ui() {
+        let coordinator = BridgeUpdateCoordinator::new();
+        let control = match coordinator.begin_prefetch(Some("1.6.0"), 512 * 1024) {
+            PrefetchAction::Start { control, .. } => control,
+            _ => panic!("expected prefetch to start"),
+        };
+
+        let action = coordinator.enqueue(Some("正在录音".to_string()));
+        assert!(matches!(
+            action,
+            EnqueueAction::SpawnQueuedWorker {
+                version: Some(ref v),
+                ref message
+            } if v == "1.6.0" && message == "正在录音"
+        ));
+        assert_eq!(coordinator.snapshot().stage, BridgeUpdateStage::Queued);
+        assert_eq!(control.rate_limit_bps(), 0);
+        assert!(control.is_promoted());
+        assert!(!control.should_emit_progress());
+    }
+
+    #[test]
+    fn rate_limiter_throttles_and_wakes_immediately_when_promoted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let control = Arc::new(DownloadControl::new_prefetch(MIN_PREFETCH_RATE_LIMIT_BPS));
+            let mut limiter = RateLimiter::new();
+
+            // Requesting 1 second worth of bytes at MIN_PREFETCH_RATE_LIMIT_BPS would sleep ~1s.
+            // Promoting after 30ms must wake the limiter immediately instead of waiting 1s.
+            let promoter = Arc::clone(&control);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                promoter.promote_to_foreground();
+            });
+
+            let started = Instant::now();
+            limiter
+                .throttle(MIN_PREFETCH_RATE_LIMIT_BPS as usize, &control)
+                .await;
+            let elapsed = started.elapsed();
+
+            assert!(
+                elapsed < Duration::from_millis(300),
+                "expected immediate wake on promote, took {elapsed:?}"
+            );
+            assert_eq!(control.rate_limit_bps(), 0);
+
+            // Subsequent chunks after promotion do not sleep at all.
+            let after_promote = Instant::now();
+            limiter
+                .throttle(MIN_PREFETCH_RATE_LIMIT_BPS as usize, &control)
+                .await;
+            assert!(after_promote.elapsed() < Duration::from_millis(20));
+        });
+    }
+
+    #[test]
+    fn normalize_prefetch_rate_limit_applies_default_and_floor() {
+        assert_eq!(
+            normalize_prefetch_rate_limit(0),
+            DEFAULT_PREFETCH_RATE_LIMIT_BPS
+        );
+        assert_eq!(
+            normalize_prefetch_rate_limit(1024),
+            MIN_PREFETCH_RATE_LIMIT_BPS
+        );
+        assert_eq!(normalize_prefetch_rate_limit(256 * 1024), 256 * 1024);
+    }
+
+    #[test]
+    fn verify_signature_rejects_missing_pubkey() {
+        let err = verify_signature(b"payload", "c2ln", "").unwrap_err();
+        assert!(err.contains("public key is missing"));
     }
 
     #[test]
