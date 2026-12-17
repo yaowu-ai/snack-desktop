@@ -64,7 +64,7 @@ pub(crate) fn set_desktop_attention(
 }
 
 #[tauri::command]
-pub(crate) fn write_desktop_log(
+pub(crate) async fn write_desktop_log(
     app: AppHandle,
     window: WebviewWindow,
     request: DesktopLogRequest,

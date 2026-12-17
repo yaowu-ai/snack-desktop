@@ -13,8 +13,8 @@ permissions:
   packages: write
 
 jobs:
-  build-macos:
-    name: macOS (${{ matrix.name }})
+  build-macos-arch:
+    name: macOS Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -24,9 +24,7 @@ jobs:
             runner: macos-latest
             target: aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
-            dmg_arch_suffix: apple-silicon
-            release_arch_suffix: arm64
-            artifact_label: apple-silicon
+            artifact_name: snack-macos-arm64-app
           - name: Intel
             # screencapturekit 1.5.x builds its native Swift bridge during the
             # Tauri build and is not reliable with the Xcode 26 Intel image.
@@ -34,9 +32,7 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
-            dmg_arch_suffix: intel
-            release_arch_suffix: x64
-            artifact_label: intel
+            artifact_name: snack-macos-x64-app
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +92,94 @@ jobs:
           done
           exit "$missing"
 
+      - name: Build unsigned macOS app
+        env:
+          CI: true
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          SNACK_PROD_UPDATER_ENDPOINT: ${{ secrets.SNACK_PROD_UPDATER_ENDPOINT }}
+          SNACK_QA_UPDATER_ENDPOINT: ${{ secrets.SNACK_QA_UPDATER_ENDPOINT }}
+          SNACK_DESKTOP_BASE_UA: ${{ secrets.SNACK_DESKTOP_BASE_UA }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          uname -a || true
+          sw_vers || true
+          xcodebuild -version || true
+          rustc -Vv || true
+          npm run build -- --bundles app --target "${TARGET_TRIPLE}" --no-sign
+          APP_PATH="src-tauri/target/${TARGET_TRIPLE}/release/bundle/macos/Snack.app"
+          if [[ ! -d "${APP_PATH}" ]]; then
+            echo "Expected app bundle not found: ${APP_PATH}" >&2
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -cf "${RUNNER_TEMP}/${{ matrix.artifact_name }}.tar" \
+            -C "src-tauri/target/${TARGET_TRIPLE}/release/bundle/macos" \
+            Snack.app
+
+      - name: Upload unsigned macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/${{ matrix.artifact_name }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  package-macos-universal:
+    name: macOS (Universal)
+    needs:
+      - build-macos-arch
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Prepare release context
+        id: version
+        uses: ./.github/actions/prepare-release-context
+        with:
+          prod_host: ${{ vars.SNACK_HOST }}
+          qa_host: ${{ vars.SNACK_QA_HOST }}
+
+      - name: Validate required secrets
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=0
+          for name in \
+            TAURI_UPDATER_PUBKEY \
+            TAURI_SIGNING_PRIVATE_KEY \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID
+          do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing required GitHub secret: ${name}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
       - name: Validate updater signing key
         shell: bash
         env:
@@ -107,6 +191,26 @@ jobs:
             -k "$TAURI_SIGNING_PRIVATE_KEY" \
             ${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:+-p "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"} \
             "$RUNNER_TEMP/updater-signing-check.txt" >/dev/null
+
+      - name: Download Apple Silicon app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: snack-macos-arm64-app
+          path: ${{ runner.temp }}/artifacts-arm64
+
+      - name: Download Intel app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: snack-macos-x64-app
+          path: ${{ runner.temp }}/artifacts-x64
+
+      - name: Extract arch app bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/macos-arm64" "$RUNNER_TEMP/macos-x64"
+          tar -xf "$RUNNER_TEMP/artifacts-arm64/snack-macos-arm64-app.tar" -C "$RUNNER_TEMP/macos-arm64"
+          tar -xf "$RUNNER_TEMP/artifacts-x64/snack-macos-x64-app.tar" -C "$RUNNER_TEMP/macos-x64"
 
       - name: Import Apple certificate
         env:
@@ -133,30 +237,26 @@ jobs:
             -S apple-tool:,apple:,codesign: \
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-      - name: Package signed macOS app
+      - name: Package signed universal macOS app
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          SNACK_PROD_UPDATER_ENDPOINT: ${{ secrets.SNACK_PROD_UPDATER_ENDPOINT }}
-          SNACK_QA_UPDATER_ENDPOINT: ${{ secrets.SNACK_QA_UPDATER_ENDPOINT }}
-          SNACK_DESKTOP_BASE_UA: ${{ secrets.SNACK_DESKTOP_BASE_UA }}
-          TARGET_TRIPLE: ${{ matrix.target }}
+          ARM64_APP_PATH: ${{ runner.temp }}/macos-arm64/Snack.app
+          X64_APP_PATH: ${{ runner.temp }}/macos-x64/Snack.app
           APP_VERSION: ${{ steps.version.outputs.artifact_version }}
-          DMG_ARCH_SUFFIX: ${{ matrix.dmg_arch_suffix }}
         run: bash scripts/package-macos-release.sh
 
-      - name: Upload macOS bundle to Release
+      - name: Upload universal macOS bundle to Release
         uses: softprops/action-gh-release@v1
         with:
           files: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/Snack_${{ steps.version.outputs.artifact_version }}_macos_${{ matrix.release_arch_suffix }}.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/macos/Snack_${{ steps.version.outputs.artifact_version }}_macos_${{ matrix.release_arch_suffix }}.app.tar.gz
-            src-tauri/target/${{ matrix.target }}/release/bundle/macos/Snack_${{ steps.version.outputs.artifact_version }}_macos_${{ matrix.release_arch_suffix }}.app.tar.gz.sig
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/Snack_${{ steps.version.outputs.artifact_version }}_macos_universal.dmg
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/Snack_${{ steps.version.outputs.artifact_version }}_macos_universal.app.tar.gz
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/Snack_${{ steps.version.outputs.artifact_version }}_macos_universal.app.tar.gz.sig
           token: ${{ secrets.GITHUB_TOKEN }}
           prerelease: ${{ steps.version.outputs.release_prerelease }}
           make_latest: ${{ steps.version.outputs.release_make_latest }}
@@ -300,13 +400,13 @@ jobs:
   notify-wecom:
     name: Notify WeCom
     needs:
-      - build-macos
+      - package-macos-universal
       - build-windows-x64
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
     env:
-      MACOS_RESULT: ${{ needs.build-macos.result }}
+      MACOS_RESULT: ${{ needs.package-macos-universal.result }}
       WINDOWS_RESULT: ${{ needs.build-windows-x64.result }}
       NOTICE_RELEASE_URL: ${{ secrets.NOTICE_RELEASE_URL }}
       NOTICE_WECOM: ${{ secrets.NOTICE_WECOM }}

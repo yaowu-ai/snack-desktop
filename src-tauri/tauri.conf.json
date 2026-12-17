@@ -57,6 +57,9 @@
       "minimumSystemVersion": "10.15",
       "entitlements": "Entitlements.plist",
       "infoPlist": "Info.plist",
+      "files": {
+        "Resources/Assets.car": "icons/Assets.car"
+      },
       "dmg": {
         "windowSize": {
           "width": 440,

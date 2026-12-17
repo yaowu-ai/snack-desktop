@@ -21,6 +21,7 @@ mod platform;
 mod record_import;
 mod site;
 mod startup_recovery;
+mod system_idle;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
@@ -173,6 +174,7 @@ pub fn run() {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             web_cache::apply_pending_reset(app.handle());
             bridge::initialize(app.handle());
+            system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
@@ -236,6 +238,7 @@ pub fn run() {
                     }
                     if payload.event() == PageLoadEvent::Started {
                         download::clear_inline_downloads(window.label());
+                        bridge::notify_update_queue(&page_load_app_handle);
                         navigation::close_image_previews(&page_load_app_handle);
                         media_preview::close_all(&page_load_app_handle);
                         meeting::reset_note_notification_handler();
@@ -296,10 +299,20 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let _ = (&app, &event);
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                // A visible recording overlay must never prevent a Dock click from restoring
-                // the main window. Restoring keeps the user's current route unchanged.
-                app_menu::show_main_window(app);
+            match event {
+                tauri::RunEvent::Reopen { .. } => {
+                    notification_permission::invalidate_cache();
+                    // A visible recording overlay must never prevent a Dock click from restoring
+                    // the main window. Restoring keeps the user's current route unchanged.
+                    app_menu::show_main_window(app);
+                }
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Focused(true),
+                    ..
+                } => {
+                    notification_permission::invalidate_cache();
+                }
+                _ => {}
             }
         });
 }

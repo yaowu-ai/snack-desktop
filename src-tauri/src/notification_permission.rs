@@ -9,14 +9,51 @@ mod windows_permission;
 extern "C" {}
 
 #[cfg(target_os = "macos")]
+const MACOS_PERMISSION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+static MACOS_PERMISSION_CACHE: std::sync::Mutex<Option<(&'static str, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn invalidate_cache() {
+    if let Ok(mut cache) = MACOS_PERMISSION_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cached_macos_permission(now: std::time::Instant) -> Option<&'static str> {
+    let cache = MACOS_PERMISSION_CACHE.lock().ok()?;
+    let (status, cached_at) = (*cache)?;
+    if now.saturating_duration_since(cached_at) < MACOS_PERMISSION_CACHE_TTL {
+        Some(status)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn store_macos_permission(status: &'static str, now: std::time::Instant) {
+    if let Ok(mut cache) = MACOS_PERMISSION_CACHE.lock() {
+        *cache = Some((status, now));
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) async fn current(app: &tauri::AppHandle) -> Result<&'static str, String> {
+    if let Some(cached) = cached_macos_permission(std::time::Instant::now()) {
+        return Ok(cached);
+    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || read_macos_settings(sender))
         .map_err(|error| error.to_string())?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
         .await
         .map_err(|_| crate::i18n::t(app, "desktop.permissionTimeout"))?
-        .map_err(|_| crate::i18n::t(app, "desktop.permissionCancelled"))
+        .map_err(|_| crate::i18n::t(app, "desktop.permissionCancelled"))?;
+    store_macos_permission(status, std::time::Instant::now());
+    Ok(status)
 }
 
 #[cfg(target_os = "windows")]
@@ -132,5 +169,26 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::oneshot::channel();
         super::read_macos_settings(sender);
         assert_eq!(receiver.try_recv().unwrap(), "unsupported");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_permission_cache_respects_ttl_and_invalidation() {
+        let now = std::time::Instant::now();
+        super::invalidate_cache();
+        assert_eq!(super::cached_macos_permission(now), None);
+
+        super::store_macos_permission("denied", now);
+        assert_eq!(
+            super::cached_macos_permission(now + std::time::Duration::from_secs(2)),
+            Some("denied")
+        );
+        assert_eq!(
+            super::cached_macos_permission(now + super::MACOS_PERMISSION_CACHE_TTL),
+            None
+        );
+
+        super::invalidate_cache();
+        assert_eq!(super::cached_macos_permission(now), None);
     }
 }

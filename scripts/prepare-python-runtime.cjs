@@ -37,6 +37,7 @@ function targetKey() {
     process.env.TAURI_ENV_TARGET_TRIPLE
   )?.trim();
   if (!triple) return `${process.platform}-${process.arch}`;
+  if (triple === "universal-apple-darwin") return "darwin-universal";
   if (triple.includes("apple-darwin")) {
     return triple.startsWith("aarch64") ? "darwin-arm64" : "darwin-x64";
   }
@@ -46,13 +47,27 @@ function targetKey() {
   return triple;
 }
 
-function resolveAsset() {
-  const key = targetKey();
+function buildAssetEntry(key, destinationRoot) {
   const asset = assets[key];
   if (!asset) throw new Error(`Unsupported Snack Python runtime target: ${key}`);
   const filename =
     `${RUNTIME_ID}-${asset.target}-install_only_stripped.tar.gz`;
-  return { ...asset, filename, url: `${RELEASE_BASE}/${filename.replace("+", "%2B")}` };
+  return {
+    ...asset,
+    destinationRoot,
+    filename,
+    url: `${RELEASE_BASE}/${filename.replace("+", "%2B")}`,
+  };
+}
+
+function resolveAssets() {
+  const key = targetKey();
+  if (key === "darwin-universal") {
+    return ["darwin-arm64", "darwin-x64"].map((archKey) =>
+      buildAssetEntry(archKey, path.join(outputRoot, assets[archKey].target)),
+    );
+  }
+  return [buildAssetEntry(key, outputRoot)];
 }
 
 function sha256(filePath) {
@@ -127,23 +142,25 @@ function validatedRuntimePath(temporary, asset) {
 }
 
 function installExtractedRuntime(extracted, temporary, asset) {
-  fs.mkdirSync(outputRoot, { recursive: true });
-  fs.rmSync(path.join(outputRoot, "python"), { recursive: true, force: true });
-  fs.renameSync(extracted, path.join(outputRoot, "python"));
+  const destination = asset.destinationRoot;
+  fs.mkdirSync(destination, { recursive: true });
+  fs.rmSync(path.join(destination, "python"), { recursive: true, force: true });
+  fs.renameSync(extracted, path.join(destination, "python"));
   fs.rmSync(temporary, { recursive: true, force: true });
   fs.writeFileSync(
-    path.join(outputRoot, "runtime-manifest.json"),
+    path.join(destination, "runtime-manifest.json"),
     `${JSON.stringify({ runtimeId: RUNTIME_ID, pythonVersion: PYTHON_VERSION, target: asset.target, sha256: asset.sha256 }, null, 2)}\n`,
   );
 }
 
 function runtimeIsCurrent(asset) {
-  const manifestPath = path.join(outputRoot, "runtime-manifest.json");
+  const destination = asset.destinationRoot;
+  const manifestPath = path.join(destination, "runtime-manifest.json");
   if (!fs.existsSync(manifestPath)) return false;
   try {
     const current = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const executableName = asset.target.includes("windows") ? "python.exe" : "bin/python3";
-    const executable = path.join(outputRoot, "python", executableName);
+    const executable = path.join(destination, "python", executableName);
     return current.runtimeId === RUNTIME_ID &&
       current.target === asset.target &&
       current.sha256 === asset.sha256 &&
@@ -153,15 +170,33 @@ function runtimeIsCurrent(asset) {
   }
 }
 
-async function main() {
-  const asset = resolveAsset();
-  if (process.argv.includes("--print-manifest")) {
-    console.log(JSON.stringify({ runtimeId: RUNTIME_ID, ...asset }, null, 2));
+function cleanupOtherLayouts(resolvedAssets) {
+  const isUniversal = resolvedAssets.length > 1;
+  if (isUniversal) {
+    fs.rmSync(path.join(outputRoot, "python"), { recursive: true, force: true });
+    fs.rmSync(path.join(outputRoot, "runtime-manifest.json"), { force: true });
     return;
   }
-  if (runtimeIsCurrent(asset)) return;
-  extractRuntime(await ensureArchive(asset), asset);
-  console.log(`Prepared ${RUNTIME_ID} for ${asset.target}.`);
+  for (const entry of Object.values(assets)) {
+    fs.rmSync(path.join(outputRoot, entry.target), { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const resolvedAssets = resolveAssets();
+  if (process.argv.includes("--print-manifest")) {
+    const payload = resolvedAssets.length === 1
+      ? { runtimeId: RUNTIME_ID, ...resolvedAssets[0] }
+      : { runtimeId: RUNTIME_ID, targets: resolvedAssets };
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  cleanupOtherLayouts(resolvedAssets);
+  for (const asset of resolvedAssets) {
+    if (runtimeIsCurrent(asset)) continue;
+    extractRuntime(await ensureArchive(asset), asset);
+    console.log(`Prepared ${RUNTIME_ID} for ${asset.target}.`);
+  }
 }
 
 main().catch((error) => {

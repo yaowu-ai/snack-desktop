@@ -4,6 +4,7 @@ use futures_util::StreamExt;
 pub(crate) use inline::clear_window as clear_inline_downloads;
 use reqwest::header::{COOKIE, LOCATION, USER_AGENT};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tauri::path::BaseDirectory;
 use tauri::window::{ProgressBarState, ProgressBarStatus};
@@ -17,6 +18,30 @@ const DOWNLOAD_PROGRESS_EVENT: &str = "snack-download-progress";
 const MAX_GENERATED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+
+static ACTIVE_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveDownloadGuard {
+    app: AppHandle,
+}
+
+impl ActiveDownloadGuard {
+    fn enter(app: &AppHandle) -> Self {
+        ACTIVE_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
+        Self { app: app.clone() }
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        ACTIVE_DOWNLOADS.fetch_sub(1, Ordering::SeqCst);
+        crate::bridge::notify_update_queue(&self.app);
+    }
+}
+
+pub(crate) fn has_active_downloads() -> bool {
+    ACTIVE_DOWNLOADS.load(Ordering::SeqCst) > 0 || inline::has_active_transfers()
+}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +108,7 @@ pub(crate) async fn download_snack_file_inner(
     }
     let filename = sanitize_filename(&request.filename)?;
     let destination_dir = resolve_destination_dir(&app)?;
+    let _active_download = ActiveDownloadGuard::enter(&app);
     emit_download_progress(
         &window,
         DownloadProgressPayload {
@@ -260,6 +286,7 @@ async fn save_download_bytes(
 ) -> Result<DownloadSnackFileResult, String> {
     let total_bytes = bytes.len() as u64;
     let destination_dir = resolve_destination_dir(&app)?;
+    let _active_download = ActiveDownloadGuard::enter(&app);
     emit_generated_image_started(&window, &download_id, &filename, total_bytes);
     let (mut file, staging) = stage_download(&destination_dir).await?;
     file.write_all(&bytes)

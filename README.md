@@ -12,7 +12,7 @@
 
 ### 现在就能试
 
-1. 到 [Releases](https://github.com/yaowu-ai/snack-desktop/releases/latest) 下载安装包：macOS Apple 芯片选 `Snack_<版本>_macos_arm64.dmg`，Intel 选 `Snack_<版本>_macos_x64.dmg`，Windows 选 `Snack_<版本>_windows_x64.exe`。
+1. 到 [Releases](https://github.com/yaowu-ai/snack-desktop/releases/latest) 下载安装包：macOS（通用版，同时支持 Apple 芯片和 Intel）选 `Snack_<版本>_macos_universal.dmg`，Windows 选 `Snack_<版本>_windows_x64.exe`。
 2. 安装后打开。第一次录会议时，macOS 会请求麦克风、系统录音和录屏权限，按提示允许。
 3. 想从源码跑：装好 Node.js 22 和 Rust（Snack Desktop 基于 Tauri 2），`npm install`，在 `.env` 里填 `SNACK_HOST`，再 `npm run dev`。细节见下方「本地开发及打包」。
 
@@ -106,12 +106,9 @@ GitHub Actions 在推送符合条件的 tag 时触发构建。tag 支持 `v*` �
 ```text
 Snack_{version}_windows_x64.exe
 Snack_{version}_windows_x64.exe.sig
-Snack_{version}_macos_arm64.dmg
-Snack_{version}_macos_arm64.app.tar.gz
-Snack_{version}_macos_arm64.app.tar.gz.sig
-Snack_{version}_macos_x64.dmg
-Snack_{version}_macos_x64.app.tar.gz
-Snack_{version}_macos_x64.app.tar.gz.sig
+Snack_{version}_macos_universal.dmg
+Snack_{version}_macos_universal.app.tar.gz
+Snack_{version}_macos_universal.app.tar.gz.sig
 ```
 
 远端构建使用 Node.js 22。Windows 构建需要 `TAURI_UPDATER_PUBKEY` 和 `TAURI_SIGNING_PRIVATE_KEY`；macOS 构建还需要 Apple 签名与公证相关的 GitHub Secrets。工作流会为 updater 安装包生成并上传 `.sig` 签名文件。

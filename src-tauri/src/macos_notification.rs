@@ -231,6 +231,7 @@ async fn is_permission_granted(app: AppHandle) -> Result<Option<bool>, String> {
 
 #[tauri::command]
 async fn request_permission(app: AppHandle) -> Result<&'static str, String> {
+    crate::notification_permission::invalidate_cache();
     let (send, receive) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let completion: Completion = Box::new(move |result| {
@@ -239,11 +240,9 @@ async fn request_permission(app: AppHandle) -> Result<&'static str, String> {
         unsafe { snack_notification_request(Box::into_raw(Box::new(completion)).cast(), complete) }
     })
     .map_err(|error| error.to_string())?;
-    Ok(if await_permission_completion(receive).await? == 1 {
-        "granted"
-    } else {
-        "denied"
-    })
+    let granted = await_permission_completion(receive).await? == 1;
+    crate::notification_permission::invalidate_cache();
+    Ok(if granted { "granted" } else { "denied" })
 }
 
 pub(crate) fn plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
