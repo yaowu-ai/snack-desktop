@@ -58,6 +58,7 @@ pub(super) async fn receive(
             .lock()
             .map_err(|_| "inline queue unavailable")?
             .remove(&key);
+        crate::task_queue::set_inline_download_active(&app, has_active_transfers());
         crate::bridge::notify_update_queue(&app);
         return Ok(DownloadSnackFileResult {
             download_id: id,
@@ -75,8 +76,10 @@ pub(super) async fn receive(
         .unwrap_or_default();
     if written == total {
         emit_generated_image_completed(&window, &id, &filename, &result_path, total);
+        crate::task_queue::set_inline_download_active(&app, has_active_transfers());
         crate::bridge::notify_update_queue(&app);
     } else {
+        crate::task_queue::set_inline_download_active(&app, true);
         emit_download_progress(
             &window,
             DownloadProgressPayload {

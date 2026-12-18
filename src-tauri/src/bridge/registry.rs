@@ -30,6 +30,14 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "updater.prefetch",
+            introduced_contract_revision: 15,
+            api_versions: &[1],
+        },
+        handler: updater_prefetch_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "presence.getIdleSeconds",
             introduced_contract_revision: 14,
             api_versions: &[1],
@@ -807,6 +815,20 @@ fn validate_empty_payload(payload: &serde_json::Value) -> Result<(), BridgeHandl
     })
 }
 
+fn updater_prefetch_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: super::updater::PrefetchUpdateRequest = parse_payload(payload)?;
+        let response = super::updater::start_prefetch(&context.app, request);
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
 fn presence_get_idle_seconds_handler(
     _context: BridgeContext,
     payload: serde_json::Value,
@@ -1009,7 +1031,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 46);
+        assert_eq!(descriptors().len(), 47);
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
@@ -1063,6 +1085,9 @@ mod tests {
         let presence_idle = find("presence.getIdleSeconds").expect("presence.getIdleSeconds");
         assert_eq!(presence_idle.descriptor.introduced_contract_revision, 14);
         assert_eq!(presence_idle.descriptor.api_versions, &[1]);
+        let updater_prefetch = find("updater.prefetch").expect("updater.prefetch");
+        assert_eq!(updater_prefetch.descriptor.introduced_contract_revision, 15);
+        assert_eq!(updater_prefetch.descriptor.api_versions, &[1]);
         assert!(find("media.preview").is_some());
         assert!(find("video.prepare").is_some());
         assert!(find("browser.open").is_some());

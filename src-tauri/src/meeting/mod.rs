@@ -33,7 +33,7 @@ pub(crate) mod shortcut_policy;
 mod state;
 mod transcribe;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -124,6 +124,10 @@ static ACTIVE_TRANSCRIPTIONS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static PENDING_TRANSCRIPTION_RESTARTS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Stop handle per running worker so a command can terminate the Python child
+/// immediately instead of waiting for the next progress heartbeat.
+static TRANSCRIPTION_CONTROLS: LazyLock<Mutex<HashMap<String, Arc<transcribe::TranscriptionControl>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static TRANSCRIPTION_GATE: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
@@ -201,6 +205,7 @@ struct MeetingCapabilities {
     record_note_binding: bool,
     transcript_project_assets: bool,
     transcription_task_controls: bool,
+    transcription_stop: bool,
     inline_recording: bool,
     deferred_transcription: bool,
     local_audio_retention: bool,
@@ -215,6 +220,7 @@ impl MeetingCapabilities {
             record_note_binding: true,
             transcript_project_assets: true,
             transcription_task_controls: true,
+            transcription_stop: true,
             inline_recording: true,
             deferred_transcription: true,
             local_audio_retention: true,
@@ -236,15 +242,15 @@ fn compute_snapshot_version(store: &MeetingStore, disk_free_bytes: Option<u64>) 
     store.snapshot_fingerprint(account_key.as_deref(), disk_free_bucket(disk_free_bytes))
 }
 
-fn build_snapshot_with_version(
+fn build_snapshot_for_disk(
     store: &MeetingStore,
     disk_free_bytes: Option<u64>,
-    snapshot_version: u64,
 ) -> MeetingSnapshot {
     let resource = store.load_resource();
     let mut tasks = store.load_task_records();
     let history_revision =
         store.decorate_record_history(&mut tasks, shortcut_policy::account_key().as_deref());
+    let snapshot_version = compute_snapshot_version(store, disk_free_bytes);
     // Permissions are NOT probed here: the ScreenCaptureKit probe can trigger
     // the system permission prompt, and snapshots are emitted frequently
     // (and polled). Explicit checks only (meeting_check_permissions /
@@ -270,12 +276,10 @@ fn build_snapshot_with_version(
 
 pub(crate) fn build_snapshot(store: &MeetingStore) -> MeetingSnapshot {
     let disk_free_bytes = install::free_disk_bytes(store).ok();
-    let snapshot_version = compute_snapshot_version(store, disk_free_bytes);
-    build_snapshot_with_version(store, disk_free_bytes, snapshot_version)
+    build_snapshot_for_disk(store, disk_free_bytes)
 }
 
-fn resolve_snapshot_if_changed(
-    app: &AppHandle,
+fn resolve_snapshot_for_store(
     store: &MeetingStore,
     known_version: Option<u64>,
 ) -> Option<MeetingSnapshot> {
@@ -284,7 +288,15 @@ fn resolve_snapshot_if_changed(
     if known_version == Some(snapshot_version) {
         return None;
     }
-    let snapshot = build_snapshot_with_version(store, disk_free_bytes, snapshot_version);
+    Some(build_snapshot_for_disk(store, disk_free_bytes))
+}
+
+fn resolve_snapshot_if_changed(
+    app: &AppHandle,
+    store: &MeetingStore,
+    known_version: Option<u64>,
+) -> Option<MeetingSnapshot> {
+    let snapshot = resolve_snapshot_for_store(store, known_version)?;
     allow_recording_audio(app, &snapshot);
     Some(snapshot)
 }
@@ -292,8 +304,30 @@ fn resolve_snapshot_if_changed(
 pub(crate) fn emit_state(app: &AppHandle, store: &MeetingStore) {
     let snapshot = build_snapshot(store);
     allow_recording_audio(app, &snapshot);
+    sync_meeting_blocker_from_snapshot(app, &snapshot);
     let _ = app.emit(STATE_EVENT, snapshot);
     crate::bridge::notify_update_queue(app);
+}
+
+fn sync_meeting_blocker_from_snapshot(app: &AppHandle, snapshot: &MeetingSnapshot) {
+    let Some(state) = app.try_state::<MeetingManagerState>() else {
+        return;
+    };
+    let recorder_active = state.recorder.lock().expect("recorder poisoned").is_some();
+    let background_notes_active = state.background_notes_active.load(Ordering::Relaxed);
+    let reason = desktop_update_block_reason_from_state(
+        recorder_active,
+        background_notes_active,
+        snapshot.task.as_ref(),
+        &snapshot.tasks,
+        snapshot.resource.state,
+    );
+    crate::task_queue::set_meeting_blocker(app, reason);
+}
+
+fn sync_meeting_blocker(app: &AppHandle) {
+    let reason = desktop_update_block_reason(app);
+    crate::task_queue::set_meeting_blocker(app, reason);
 }
 
 // Grant only concrete audio files already known to the native recording store.
@@ -359,9 +393,8 @@ fn desktop_update_block_reason_from_state(
     {
         return Some("会议纪要或转写文件正在处理中，完成后将自动更新桌面端".to_string());
     }
-    if any_task(|task| task.state == TaskState::TranscriptionPaused) {
-        return Some("本地转写已暂停，继续并完成转写（或移除任务）后将自动更新桌面端".to_string());
-    }
+    // TranscriptionPaused terminates the native worker and persists a resumable
+    // task, so restarting for an update while paused is safe.
     if !resource_state.is_idle() {
         return Some(
             if resource_state == ResourceState::Paused {
@@ -375,6 +408,12 @@ fn desktop_update_block_reason_from_state(
     None
 }
 
+/// Pausing terminates the native worker and persists a resumable task, so it
+/// is safe to restart the desktop app for an update while that task is paused.
+fn task_blocks_desktop_update(task: &MeetingTask) -> bool {
+    task.state.is_active() && task.state != TaskState::TranscriptionPaused
+}
+
 fn has_desktop_update_blocking_task(store: &MeetingStore) -> bool {
     has_desktop_update_blocking_state(store.load_task(), store.load_task_records())
 }
@@ -383,8 +422,8 @@ fn has_desktop_update_blocking_state(
     current: Option<MeetingTask>,
     records: Vec<MeetingTask>,
 ) -> bool {
-    records.into_iter().any(|task| task.state.is_active())
-        || current.is_some_and(|task| task.state.is_active())
+    records.iter().any(task_blocks_desktop_update)
+        || current.as_ref().is_some_and(task_blocks_desktop_update)
 }
 
 pub(crate) fn site_switch_block_reason(app: &AppHandle) -> Option<String> {
@@ -515,18 +554,21 @@ pub(crate) fn initialize(app: &AppHandle) -> Result<(), String> {
 }
 
 fn reconcile_tasks(app: &AppHandle, store: &MeetingStore) {
-    let tasks = store.load_task_records();
-    let current_task_id = store.load_task().map(|task| task.recording_id);
     if let Some(mut task) = store.load_task() {
         if normalize_retained_task(&mut task) {
             let _ = store.save_task(&task);
         }
         let _ = store.save_task_record(&task);
     }
-    for mut task in tasks {
+    for mut task in store.load_task_records() {
         if normalize_retained_task(&mut task) {
             let _ = store.save_task_progress(&task);
         }
+    }
+    reconcile_current_task(app, store);
+    settle_interrupted_captures(app, store);
+    let current_task_id = store.load_task().map(|task| task.recording_id);
+    for task in store.load_task_records() {
         if task.state == TaskState::TranscribingLocal
             && current_task_id.as_deref() != Some(task.recording_id.as_str())
         {
@@ -537,7 +579,6 @@ fn reconcile_tasks(app: &AppHandle, store: &MeetingStore) {
             );
         }
     }
-    reconcile_current_task(app, store);
     if let Err(error) = store.prune_recording_audio(10) {
         crate::logging::write_app_log(
             app,
@@ -546,6 +587,80 @@ fn reconcile_tasks(app: &AppHandle, store: &MeetingStore) {
             "old meeting audio could not be pruned",
             Some(&serde_json::json!({ "error": error })),
         );
+    }
+}
+
+/// Settle saved tasks that still claim to be capturing.
+///
+/// A restart can never resume a capture, so a task left in `checking`,
+/// `recording` or `finalizing` is interrupted by definition. Without this sweep
+/// such a record keeps `is_active()` true forever and permanently blocks the
+/// desktop update — even when its audio file no longer exists.
+fn settle_interrupted_captures(app: &AppHandle, store: &MeetingStore) {
+    let mut changed = false;
+    for mut task in store.load_task_records() {
+        if !task.state.blocks_recording() {
+            continue;
+        }
+        recover_interrupted_capture(store, &mut task);
+        if store.save_task_progress(&task).is_ok() {
+            changed = true;
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "meeting",
+                "interrupted capture settled",
+                Some(&serde_json::json!({
+                    "recordingId": task.recording_id.as_str(),
+                    "state": task.state,
+                    "audioPath": task.audio_path.as_deref(),
+                })),
+            );
+        }
+    }
+    if changed {
+        emit_state(app, store);
+    }
+}
+
+/// Recover the WAV of an interrupted capture, or mark the task failed when the
+/// recording is gone.
+fn recover_interrupted_capture(store: &MeetingStore, task: &mut MeetingTask) {
+    let now = now_rfc3339();
+    task.updated_at = now.clone();
+    let path = task.audio_path.as_deref().map(PathBuf::from).or_else(|| {
+        // Capture may have created the WAV before its path was persisted.
+        (task.audio_file_owned && validate_record_key(&task.recording_id).is_ok())
+            .then(|| store.audio_path(&task.recording_id))
+    });
+    let existing = path
+        .as_deref()
+        .and_then(|path| path.try_exists().ok().filter(|exists| *exists).map(|_| path));
+    let Some(path) = existing else {
+        task.state = TaskState::CaptureFailed;
+        task.audio_capture_issue = None;
+        task.ended_at.get_or_insert(now);
+        task.error = Some("录音已中断，找不到可恢复的录音文件".to_string());
+        return;
+    };
+    match recover_recording_state(path, task.defer_transcription) {
+        Ok((recovered_state, duration_ms, audio_capture_issue)) => {
+            task.audio_path = Some(path.to_string_lossy().into_owned());
+            task.duration_ms = Some(duration_ms);
+            task.ended_at.get_or_insert(now);
+            task.audio_bytes = fs::metadata(path).ok().map(|meta| meta.len());
+            task.state = recovered_state;
+            task.audio_capture_issue = audio_capture_issue;
+            // Recovery cannot reconstruct authorization at the interrupted capture's end.
+            task.microphone_permission_at_end
+                .get_or_insert(PermissionAccess::Unknown);
+            task.error = Some("应用在上次录音中退出，已自动恢复录音文件".to_string());
+        }
+        Err(message) => {
+            task.state = TaskState::CaptureFailed;
+            task.audio_capture_issue = None;
+            task.error = Some(format!("录音文件无法恢复: {message}"));
+        }
     }
 }
 
@@ -2014,6 +2129,7 @@ pub(crate) fn meeting_set_notes_activity(
     app.state::<MeetingManagerState>()
         .background_notes_active
         .store(active, Ordering::Relaxed);
+    sync_meeting_blocker(&app);
     if !active {
         crate::bridge::notify_update_queue(&app);
     }
@@ -2057,6 +2173,7 @@ fn handoff_completed_transcript(app: &AppHandle, recording_id: &str) {
             );
         }
     }
+    sync_meeting_blocker(app);
     crate::bridge::notify_update_queue(app);
 }
 
@@ -2261,10 +2378,66 @@ pub(crate) fn meeting_set_transcription_paused(
     task.updated_at = now_rfc3339();
     store.save_task_progress(&task)?;
     emit_state(&app, &store);
-    if !paused {
+    if paused {
+        // Pausing must release the CPU and the update block immediately: stop
+        // the running worker instead of waiting for its next progress message.
+        cancel_transcription_worker(&recording_id);
+    } else {
         spawn_transcription(app, store, recording_id);
     }
     Ok(())
+}
+
+/// Permanently finish the current transcription for a recording.
+///
+/// The recording file and the history card are kept so the user can transcribe
+/// again later; only the in-flight worker and its partial output are discarded.
+#[tauri::command]
+pub(crate) fn meeting_stop_transcription(
+    app: AppHandle,
+    window: WebviewWindow,
+    recording_id: String,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let state = app.state::<MeetingManagerState>();
+    let store = state.store.clone_for_task();
+    let mut task = store
+        .load_task_record(&recording_id)
+        .ok_or_else(|| "没有找到本地转写任务".to_string())?;
+    if !matches!(
+        task.state,
+        TaskState::TranscribingLocal | TaskState::TranscriptionPaused
+    ) {
+        return Err("当前任务不在转写中，无需停止".to_string());
+    }
+    // Settle the task first: the worker's failure path leaves any state other
+    // than `transcribing_local` untouched, so it cannot overwrite the stop.
+    task.state = TaskState::TranscriptionStopped;
+    task.error = None;
+    task.updated_at = now_rfc3339();
+    store.save_task_progress(&task)?;
+    cancel_transcription_worker(&recording_id);
+    emit_state(&app, &store);
+    crate::logging::write_app_log(
+        &app,
+        "info",
+        "meeting-transcribe",
+        "local transcription stopped by user",
+        Some(&serde_json::json!({ "recordingId": recording_id.as_str() })),
+    );
+    Ok(())
+}
+
+/// Terminate the Python worker for one recording, if it is still running.
+fn cancel_transcription_worker(recording_id: &str) {
+    let control = TRANSCRIPTION_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(recording_id)
+        .cloned();
+    if let Some(control) = control {
+        control.cancel();
+    }
 }
 
 fn next_transcription_pause_state(state: TaskState, paused: bool) -> Result<TaskState, String> {
@@ -2290,10 +2463,13 @@ pub(crate) fn meeting_delete_transcription_task(
         .ok_or_else(|| "没有找到本地转写任务".to_string())?;
     if !matches!(
         task.state,
-        TaskState::TranscribingLocal | TaskState::TranscriptionPaused
+        TaskState::TranscribingLocal
+            | TaskState::TranscriptionPaused
+            | TaskState::TranscriptionStopped
     ) {
-        return Err("只能移除进行中或已暂停的转写任务".to_string());
+        return Err("只能移除进行中、已暂停或已停止的转写任务".to_string());
     }
+    cancel_transcription_worker(&recording_id);
     state.store.delete_task_record(&recording_id)?;
     emit_state(&app, &state.store);
     Ok(())
@@ -2355,7 +2531,7 @@ pub(crate) fn meeting_retranscribe(
 // ---------------------------------------------------------------------------
 
 fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String) {
-    if !register_transcription(&recording_id) {
+    let Some(control) = register_transcription(&recording_id) else {
         crate::logging::write_app_log(
             &app,
             "info",
@@ -2364,7 +2540,7 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
             Some(&serde_json::json!({ "recordingId": recording_id.as_str() })),
         );
         return;
-    }
+    };
     crate::logging::write_app_log(
         &app,
         "info",
@@ -2496,6 +2672,7 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
                     wav_path: &wav_path,
                     language: &language,
                 },
+                control.as_ref(),
                 ensure_runtime,
                 move |progress| {
                     if last_progress_log_at.elapsed() >= std::time::Duration::from_secs(15)
@@ -2622,6 +2799,7 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&failure_recording_id);
+        forget_transcription_control(&failure_recording_id);
         fail_transcription_task(
             &failure_app,
             &failure_store,
@@ -2676,7 +2854,7 @@ fn fail_transcription_task(
     );
 }
 
-fn register_transcription(recording_id: &str) -> bool {
+fn register_transcription(recording_id: &str) -> Option<Arc<transcribe::TranscriptionControl>> {
     let inserted = ACTIVE_TRANSCRIPTIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2686,8 +2864,21 @@ fn register_transcription(recording_id: &str) -> bool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(recording_id.to_string());
+        return None;
     }
-    inserted
+    let control = transcribe::TranscriptionControl::new();
+    TRANSCRIPTION_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(recording_id.to_string(), control.clone());
+    Some(control)
+}
+
+fn forget_transcription_control(recording_id: &str) {
+    TRANSCRIPTION_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(recording_id);
 }
 
 struct TranscriptionRegistration {
@@ -2712,6 +2903,7 @@ impl Drop for TranscriptionRegistration {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&self.recording_id);
+        forget_transcription_control(&self.recording_id);
         let should_restart = PENDING_TRANSCRIPTION_RESTARTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3068,6 +3260,9 @@ mod tests {
         let value = serde_json::to_value(MeetingCapabilities::current()).unwrap();
 
         assert_eq!(value["transcriptionTaskControls"], true);
+        // The web gates "停止转写" on this flag, so an older shell without the
+        // native command never renders the button.
+        assert_eq!(value["transcriptionStop"], true);
         assert_eq!(value["transcriptProjectAssets"], true);
         assert_eq!(value["inlineRecording"], true);
     }
@@ -3186,6 +3381,52 @@ mod tests {
     }
 
     #[test]
+    fn stopped_transcription_releases_the_desktop_update_block() {
+        assert!(has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscribingLocal)]
+        ));
+        assert!(!has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscriptionStopped)]
+        ));
+        assert!(!has_desktop_update_blocking_state(
+            Some(task_with_state(TaskState::TranscriptionStopped)),
+            Vec::new()
+        ));
+    }
+
+    #[test]
+    fn paused_transcription_releases_the_desktop_update_block() {
+        assert!(!has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscriptionPaused)]
+        ));
+        assert!(!has_desktop_update_blocking_state(
+            Some(task_with_state(TaskState::TranscriptionPaused)),
+            Vec::new()
+        ));
+        assert!(has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::TranscribingLocal)]
+        ));
+    }
+
+    #[test]
+    fn interrupted_capture_state_no_longer_blocks_updates() {
+        // The stale `recording` record is what blocks updates on a restarted app;
+        // settling it as a failed capture is what releases them.
+        assert!(has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::Recording)]
+        ));
+        assert!(!has_desktop_update_blocking_state(
+            None,
+            vec![task_with_state(TaskState::CaptureFailed)]
+        ));
+    }
+
+    #[test]
     fn site_switch_guard_allows_local_transcription_but_blocks_recording_and_notes() {
         for state in [
             TaskState::Checking,
@@ -3289,15 +3530,18 @@ mod tests {
             None
         );
 
-        assert!(desktop_update_block_reason_from_state(
-            false,
-            false,
-            None,
-            &[task_with_state(TaskState::TranscriptionPaused)],
-            ResourceState::Ready
-        )
-        .unwrap()
-        .contains("本地转写已暂停"));
+        // Paused transcription terminates the worker and persists a resumable task,
+        // so it must not block or stall desktop updates.
+        assert_eq!(
+            desktop_update_block_reason_from_state(
+                false,
+                false,
+                None,
+                &[task_with_state(TaskState::TranscriptionPaused)],
+                ResourceState::Ready
+            ),
+            None
+        );
 
         assert!(desktop_update_block_reason_from_state(
             false,
@@ -3482,5 +3726,56 @@ mod tests {
 
         assert!(normalize_recording_projects(invalid_id).is_err());
         assert!(normalize_recording_projects(missing_name).is_err());
+    }
+
+    #[test]
+    fn known_version_polling_cleans_up_record_after_external_transcript_deletion() {
+        let root = std::env::temp_dir().join(format!(
+            "snack-meeting-poll-delete-{}",
+            super::unix_millis()
+        ));
+        let state_root = root.join("state");
+        let recordings_root = root.join("recordings");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&recordings_root).unwrap();
+        let store = super::MeetingStore::for_test(state_root, recordings_root.clone());
+
+        let transcript_file = recordings_root.join("meeting-transcript.txt");
+        fs::write(&transcript_file, "meeting transcript body").unwrap();
+
+        let mut task = MeetingTask::new("poll-del-rec".to_string(), "zh".to_string());
+        task.state = TaskState::TranscriptReady;
+        task.transcript_path = Some(transcript_file.to_string_lossy().into_owned());
+        store.save_task(&task).unwrap();
+
+        // Initial poll returns the task and its snapshot version.
+        let initial = super::resolve_snapshot_for_store(&store, None).expect("initial snapshot");
+        assert_eq!(initial.tasks.len(), 1);
+        assert_eq!(initial.tasks[0].recording_id, "poll-del-rec");
+
+        // Subsequent poll with known_version short-circuits when unchanged.
+        assert!(
+            super::resolve_snapshot_for_store(&store, Some(initial.snapshot_version)).is_none()
+        );
+
+        // User deletes the exported transcript file in Finder/Explorer.
+        fs::remove_file(&transcript_file).unwrap();
+
+        // Next poll with the same known_version must detect the deletion,
+        // clean up the stale record, and return a fresh snapshot version.
+        let after_delete =
+            super::resolve_snapshot_for_store(&store, Some(initial.snapshot_version))
+                .expect("poll must refresh after external transcript deletion");
+        assert!(after_delete.tasks.is_empty());
+        assert!(after_delete.task.is_none());
+        assert_ne!(after_delete.snapshot_version, initial.snapshot_version);
+
+        // Following poll with the updated version settles cleanly with None.
+        assert!(
+            super::resolve_snapshot_for_store(&store, Some(after_delete.snapshot_version))
+                .is_none()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

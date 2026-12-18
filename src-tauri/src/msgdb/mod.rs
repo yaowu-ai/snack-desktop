@@ -556,6 +556,8 @@ pub(crate) async fn handle_bridge_call(
             let req: ClearRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
             let is_drop = req.clear_scope.drop_db.unwrap_or(false);
+            let clear_kind = req.clear_scope.kind.clone();
+            let clear_conv = req.clear_scope.conv_id.clone();
             let res = manager
                 .execute(
                     &scope_key,
@@ -569,6 +571,17 @@ pub(crate) async fn handle_bridge_call(
                     cache.remove_scope_cache(&scope_key);
                 }
             }
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "msgdb",
+                "Cleared local message store",
+                Some(&serde_json::json!({
+                    "dropDb": is_drop,
+                    "kind": clear_kind,
+                    "convId": clear_conv,
+                })),
+            );
             Ok(res)
         }
         "msgdb.stats" => {
@@ -609,7 +622,7 @@ pub(crate) async fn handle_bridge_call(
             cache.set_active_scope(&scope_key);
             let (resolved_url, cookie_token) =
                 media::resolve_remote_download_auth(window, &req.remote_url)?;
-            let res = cache
+            let res = match cache
                 .resolve_media(
                     &manager,
                     &scope_key,
@@ -619,7 +632,24 @@ pub(crate) async fn handle_bridge_call(
                     req.mime_type.as_deref(),
                     cookie_token,
                 )
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    crate::logging::write_app_log(
+                        app,
+                        "warn",
+                        "msgdb.media",
+                        "Failed to resolve local media cache",
+                        Some(&serde_json::json!({
+                            "kind": req.kind,
+                            "hashPrefix": req.hash.chars().take(8).collect::<String>(),
+                            "errorCode": err.code,
+                        })),
+                    );
+                    return Err(err);
+                }
+            };
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
@@ -639,6 +669,19 @@ pub(crate) async fn handle_bridge_call(
             let res = cache
                 .clear(&manager, &scope_key, req.kinds, req.older_than_ms, req.all)
                 .await?;
+            if res.deleted_count > 0 {
+                crate::logging::write_app_log(
+                    app,
+                    "info",
+                    "msgdb.media",
+                    "Cleared local media cache",
+                    Some(&serde_json::json!({
+                        "deletedCount": res.deleted_count,
+                        "freedBytes": res.freed_bytes,
+                        "all": req.all,
+                    })),
+                );
+            }
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
@@ -1114,6 +1157,9 @@ mod tests {
             &EvictionPolicy {
                 max_total: 2000,
                 keep_per_conv: 150,
+                max_total_bytes: None,
+                target_total_bytes: None,
+                min_keep_per_conv: None,
                 active_conv_ids: vec!["conv_14".to_string()],
             },
         )
@@ -1542,6 +1588,7 @@ mod tests {
                         ref_count: 0,
                     },
                     quota_bytes: 20,
+                    target_bytes: None,
                 },
             )
             .await
@@ -1938,31 +1985,49 @@ mod tests {
                 .unwrap();
         }
 
-        // 用 v5 打开并验证平滑升级、localOpId 读写与清消息重置
+        // 用当前最新 schema 打开并验证平滑升级、localOpId / gaps 读写与清消息重置
         let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
-        assert!(recovered.is_none(), "v4 -> v5 should migrate cleanly");
+        assert!(recovered.is_none(), "v4 -> latest should migrate cleanly");
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, schema::SCHEMA_VERSION);
 
         let before = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(before.local_max_seq, 20);
         assert_eq!(before.local_op_id, None);
+        assert_eq!(before.gaps, None);
 
         set_meta(
             &mut conn,
             "conv_v4",
             ConvMetaPatch {
                 local_op_id: Some(Some("999999999999".to_string())),
+                gaps: Some(Some(vec![
+                    store::SeqGap {
+                        from_seq: 10,
+                        to_seq: 15,
+                    },
+                    store::SeqGap {
+                        from_seq: 16,
+                        to_seq: 19,
+                    },
+                ])),
                 ..Default::default()
             },
         )
         .unwrap();
         let updated = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(updated.local_op_id.as_deref(), Some("999999999999"));
+        assert_eq!(
+            updated.gaps,
+            Some(vec![store::SeqGap {
+                from_seq: 10,
+                to_seq: 19,
+            }])
+        );
 
-        // 仅清理消息缓存时重置 local_op_id，但保留草稿
+        // 仅清理消息缓存时重置 local_op_id 与 gaps，但保留草稿
         store::clear(
             &mut conn,
             &ClearScope {
@@ -1975,7 +2040,247 @@ mod tests {
         let after_clear = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(after_clear.local_max_seq, 0);
         assert_eq!(after_clear.local_op_id, None);
+        assert_eq!(after_clear.gaps, None);
         let draft = store::get_draft(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(draft.plain_text, "keep-draft");
+    }
+
+    #[test]
+    fn evict_by_bytes_hysteresis_and_stage2_fallback_preserve_active_and_drafts() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "d".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        let big_payload = "x".repeat(450); // 每条消息约 ~500 字节
+        // 写入 4 个会话，每个会话 4 条消息（每个会话约 ~2000 字节，总计 ~8000 字节）
+        for idx in 0..4 {
+            let cid = format!("conv_{idx}");
+            let msgs: Vec<_> = (1..=4)
+                .map(|seq| make_message(&cid, &format!("{cid}_{seq}"), seq, 1, &big_payload))
+                .collect();
+            upsert_messages(&mut conn, &cid, msgs).unwrap();
+            set_meta(
+                &mut conn,
+                &cid,
+                ConvMetaPatch {
+                    kind: Some("team_chat".to_string()),
+                    team_id: Some(Some(format!("team_{idx}"))),
+                    local_min_seq: Some(1),
+                    local_max_seq: Some(4),
+                    has_more_older: Some(false),
+                    last_access: Some(1000 + idx as i64 * 100),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        save_draft(
+            &conn,
+            "conv_0",
+            StoredDraft {
+                conv_id: "conv_0".to_string(),
+                editor_json: None,
+                plain_text: "keep-me".to_string(),
+                input_v2: None,
+                quote: None,
+                attachments: None,
+                skill_tags: None,
+                updated_at: 9999,
+            },
+        )
+        .unwrap();
+
+        let before = stats(&conn).unwrap();
+        assert_eq!(before.message_count, 16);
+        let total_before = before.estimated_message_bytes as u64;
+
+        // 1. 未超 max_total_bytes 时不触发淘汰
+        evict(
+            &mut conn,
+            &EvictionPolicy {
+                max_total: 2, // 故意给很小，验证按字节策略优先于 max_total
+                keep_per_conv: 1,
+                max_total_bytes: Some(total_before + 100),
+                target_total_bytes: Some(total_before / 2),
+                min_keep_per_conv: Some(2),
+                active_conv_ids: vec!["conv_0".to_string()],
+            },
+        )
+        .unwrap();
+        assert_eq!(stats(&conn).unwrap().message_count, 16);
+
+        // 2. 超过 max_total_bytes 时，按滞回低水位 target_total_bytes 一次清理冷会话，跳过活跃会话 conv_0，并保留草稿与 teamId
+        let per_conv_bytes = total_before / 4;
+        evict(
+            &mut conn,
+            &EvictionPolicy {
+                max_total: 2000,
+                keep_per_conv: 150,
+                max_total_bytes: Some(total_before - 1),
+                target_total_bytes: Some(per_conv_bytes * 2 + 100),
+                min_keep_per_conv: Some(2),
+                active_conv_ids: vec!["conv_0".to_string()],
+            },
+        )
+        .unwrap();
+        let after_stage1 = stats(&conn).unwrap();
+        assert!(after_stage1.estimated_message_bytes as u64 <= per_conv_bytes * 2 + 100);
+        // conv_0 是活跃会话必须保留；conv_1 和 conv_2 作为最老冷会话被整会话清理；conv_3 保留
+        assert_eq!(
+            get_page(
+                &conn,
+                "conv_0",
+                &MessagePageQuery {
+                    latest: Some(true),
+                    before_seq: None,
+                    after_seq: None,
+                    before_id: None,
+                    limit: 10,
+                }
+            )
+            .unwrap()
+            .len(),
+            4
+        );
+        assert!(get_page(
+            &conn,
+            "conv_1",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            }
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            resolve_session_id_by_team_id(&conn, "team_1").unwrap().as_deref(),
+            Some("conv_1")
+        );
+        assert_eq!(get_draft(&conn, "conv_0").unwrap().unwrap().plain_text, "keep-me");
+
+        // 3. 第二级兜底：所有冷会话清理后剩余活跃会话仍超目标水位，从最旧端裁剪但保留至少 min_keep_per_conv 条，并更新 local_min_seq & has_more_older
+        evict(
+            &mut conn,
+            &EvictionPolicy {
+                max_total: 2000,
+                keep_per_conv: 150,
+                max_total_bytes: Some(per_conv_bytes),
+                target_total_bytes: Some(per_conv_bytes / 2),
+                min_keep_per_conv: Some(2),
+                active_conv_ids: vec!["conv_0".to_string(), "conv_3".to_string()],
+            },
+        )
+        .unwrap();
+        let c0_rows = get_page(
+            &conn,
+            "conv_0",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(c0_rows.len(), 2);
+        assert_eq!(c0_rows[0].seq, 3);
+        assert_eq!(c0_rows[1].seq, 4);
+        let c0_meta = get_meta(&conn, "conv_0").unwrap().unwrap();
+        assert_eq!(c0_meta.local_min_seq, 3);
+        assert!(c0_meta.has_more_older);
+    }
+
+    #[test]
+    fn media_2gb_total_quota_and_85_percent_hysteresis_eviction() {
+        // 1. 校验共享多媒体与文件池总额严格等于 2 GB (2048 MB) 且 85% 滞回
+        assert_eq!(media::QUOTA_TOTAL_MEDIA_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            media::default_quota_for_kind("file"),
+            media::QUOTA_TOTAL_MEDIA_BYTES
+        );
+        assert_eq!(
+            store::default_media_target_bytes(media::QUOTA_TOTAL_MEDIA_BYTES),
+            (media::QUOTA_TOTAL_MEDIA_BYTES * 85) / 100
+        );
+
+        // 2. 校验多媒体共享池滞回淘汰：超出高水位后一次降至低水位，且优先淘汰 file/video/image 软保护 thumb/cover
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "e".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        let quota = 100u64;
+        let target = 80u64;
+        // 写入一个很老的 thumb（应受到软保护）以及 4 个 video/file，总计 100 == quota
+        let old_thumb = store::MediaEntry {
+            hash: format!("{:064x}", 1),
+            kind: "thumb".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size: 20,
+            path: "/tmp/t1.jpg".to_string(),
+            last_access: 10,
+            ref_count: 1,
+        };
+        assert!(store::media_upsert_and_evict(&mut conn, &old_thumb, quota, Some(target))
+            .unwrap()
+            .is_empty());
+
+        for i in 2..=5u64 {
+            let is_file = i == 2;
+            let entry = store::MediaEntry {
+                hash: format!("{:064x}", i),
+                kind: if is_file { "file" } else { "video" }.to_string(),
+                mime_type: if is_file {
+                    "application/pdf"
+                } else {
+                    "video/mp4"
+                }
+                .to_string(),
+                size: 20,
+                path: if is_file {
+                    "/tmp/f2.pdf".to_string()
+                } else {
+                    format!("/tmp/v{i}.mp4")
+                },
+                last_access: (i * 100) as i64,
+                ref_count: 1,
+            };
+            let evicted =
+                store::media_upsert_and_evict(&mut conn, &entry, quota, Some(target)).unwrap();
+            assert!(evicted.is_empty());
+        }
+        // 写入第 6 个 file（总计 120 > 100）应一次清理至 <= 80：优先淘汰最老的 file/video（f2、v3），保留更老但受软保护的 thumb（t1）
+        let sixth = store::MediaEntry {
+            hash: format!("{:064x}", 6),
+            kind: "file".to_string(),
+            mime_type: "application/pdf".to_string(),
+            size: 20,
+            path: "/tmp/f6.pdf".to_string(),
+            last_access: 600,
+            ref_count: 1,
+        };
+        let evicted =
+            store::media_upsert_and_evict(&mut conn, &sixth, quota, Some(target)).unwrap();
+        assert_eq!(
+            evicted,
+            vec!["/tmp/f2.pdf".to_string(), "/tmp/v3.mp4".to_string()]
+        );
+        let mstats = store::media_stats(&conn).unwrap();
+        assert_eq!(mstats.thumb.count, 1);
+        assert_eq!(mstats.file.count, 1);
+        assert_eq!(mstats.file.bytes, 20);
+        assert_eq!(mstats.video.count, 2);
+        assert_eq!(mstats.total_bytes, 80);
+
+        // 验证 get_capabilities 声明了 byte_eviction 能力位
+        let caps = store::get_capabilities(&conn).unwrap();
+        assert!(caps.features.contains(&"byte_eviction".to_string()));
     }
 }

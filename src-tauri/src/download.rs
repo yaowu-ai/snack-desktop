@@ -23,24 +23,34 @@ static ACTIVE_DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 
 struct ActiveDownloadGuard {
     app: AppHandle,
+    _lease: Option<crate::task_queue::TaskLease>,
 }
 
 impl ActiveDownloadGuard {
     fn enter(app: &AppHandle) -> Self {
         ACTIVE_DOWNLOADS.fetch_add(1, Ordering::SeqCst);
-        Self { app: app.clone() }
+        let lease = crate::task_queue::acquire_download_lease(app);
+        Self {
+            app: app.clone(),
+            _lease: lease,
+        }
     }
 }
 
 impl Drop for ActiveDownloadGuard {
     fn drop(&mut self) {
         ACTIVE_DOWNLOADS.fetch_sub(1, Ordering::SeqCst);
+        drop(self._lease.take());
         crate::bridge::notify_update_queue(&self.app);
     }
 }
 
 pub(crate) fn has_active_downloads() -> bool {
     ACTIVE_DOWNLOADS.load(Ordering::SeqCst) > 0 || inline::has_active_transfers()
+}
+
+pub(crate) fn has_active_inline_transfers() -> bool {
+    inline::has_active_transfers()
 }
 
 #[derive(Debug, serde::Deserialize)]

@@ -22,6 +22,7 @@ mod record_import;
 mod site;
 mod startup_recovery;
 mod system_idle;
+mod task_queue;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
@@ -158,6 +159,7 @@ pub fn run() {
             meeting::meeting_set_recording_projects,
             meeting::meeting_set_transcript_project,
             meeting::meeting_set_transcription_paused,
+            meeting::meeting_stop_transcription,
             meeting::meeting_stop_recording,
             meeting::meeting_update_settings,
             meeting::meeting_uninstall_model,
@@ -172,6 +174,7 @@ pub fn run() {
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             web_cache::apply_pending_reset(app.handle());
+            task_queue::initialize(app.handle());
             bridge::initialize(app.handle());
             system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
@@ -237,6 +240,10 @@ pub fn run() {
                     }
                     if payload.event() == PageLoadEvent::Started {
                         download::clear_inline_downloads(window.label());
+                        task_queue::set_inline_download_active(
+                            &page_load_app_handle,
+                            download::has_active_inline_transfers(),
+                        );
                         bridge::notify_update_queue(&page_load_app_handle);
                         navigation::close_image_previews(&page_load_app_handle);
                         media_preview::close_all(&page_load_app_handle);

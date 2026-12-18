@@ -3,8 +3,9 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,11 +18,16 @@ use crate::meeting::state::TranscriptSegment;
 
 const FUNASR_TRANSCRIBER: &str = include_str!("funasr_transcribe.py");
 const TRANSCRIPTION_STALLED: &str = "本地转写长时间停留在 95%";
+/// Returned whenever the user stops (or pauses) the running worker.
+pub(crate) const TRANSCRIPTION_STOPPED: &str = "本地转写已停止";
 const TRANSCRIPTION_STALL_GRACE: Duration = Duration::from_secs(120);
 // A healthy worker emits a progress heartbeat every second.  Keep a bounded
 // wait around the pipe so a Python startup/model deadlock cannot leave the task
 // in `transcribing_local` forever.
 const TRANSCRIPTION_OUTPUT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+// Poll the pipe at this interval so a stop request terminates the worker
+// immediately instead of waiting for the next progress heartbeat.
+const TRANSCRIPTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const AUDIO_NORMALIZATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 static SCRIPT_UPDATE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static NORMALIZED_AUDIO_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +56,67 @@ pub(crate) struct TranscriptionProgress {
     pub(crate) remaining_seconds: Option<u64>,
     pub(crate) current_text: String,
     pub(crate) segment_count: usize,
+}
+
+/// Shared stop handle for one transcription worker.
+///
+/// The command layer only knows a recording id, so the running Python child is
+/// parked here: cancelling then flags the worker and terminates the process at
+/// once instead of waiting for the next progress message.
+#[derive(Default)]
+pub(crate) struct TranscriptionControl {
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+impl TranscriptionControl {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Flag the worker and kill whatever Python process it currently owns.
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.kill_child();
+    }
+
+    /// Terminate the current child without flagging the worker (used on error
+    /// paths that may still retry with a normalized file).
+    fn kill_child(&self) {
+        let mut slot = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn adopt(&self, child: Child) {
+        let mut slot = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(child);
+        if self.is_cancelled() {
+            if let Some(mut child) = slot.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn release(&self) -> Option<Child> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,44 +153,52 @@ enum ModelScopeMessage {
 /// Transcribe one local audio file and stream task-scoped progress updates.
 pub(crate) fn transcribe_file(
     request: TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     ensure_runtime: impl FnOnce() -> Result<(), String>,
     mut on_progress: impl FnMut(TranscriptionProgress) -> bool + 'static,
 ) -> Result<TranscriptionOutcome, String> {
     validate_request(&request)?;
-    if !on_progress(progress_update(2, None)) {
-        return Err("本地转写已停止".to_string());
+    if control.is_cancelled() || !on_progress(progress_update(2, None)) {
+        return Err(TRANSCRIPTION_STOPPED.to_string());
     }
     if audio_is_silent(&request)? {
-        if !on_progress(progress_update(100, Some(0))) {
-            return Err("本地转写已停止".to_string());
+        if control.is_cancelled() || !on_progress(progress_update(100, Some(0))) {
+            return Err(TRANSCRIPTION_STOPPED.to_string());
         }
         return Ok(TranscriptionOutcome::NoAudioDetected { silent_input: true });
     }
+    if control.is_cancelled() {
+        return Err(TRANSCRIPTION_STOPPED.to_string());
+    }
     ensure_runtime()?;
-    let decoded = run_modelscope_with_format_fallback(&request, &mut on_progress)?;
-    if !on_progress(completion_update(&decoded)) {
-        return Err("本地转写已停止".to_string());
+    if control.is_cancelled() {
+        return Err(TRANSCRIPTION_STOPPED.to_string());
+    }
+    let decoded = run_modelscope_with_format_fallback(&request, control, &mut on_progress)?;
+    if control.is_cancelled() || !on_progress(completion_update(&decoded)) {
+        return Err(TRANSCRIPTION_STOPPED.to_string());
     }
     Ok(transcription_outcome(decoded, request.language))
 }
 
 fn run_modelscope_with_format_fallback(
     request: &TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<ModelScopeTranscript, String> {
-    match run_modelscope(request, on_progress) {
+    match run_modelscope(request, control, on_progress) {
         Err(message) if message == TRANSCRIPTION_STALLED => {
-            if !on_progress(format_fallback_update()) {
-                return Err("本地转写已停止".to_string());
+            if control.is_cancelled() || !on_progress(format_fallback_update()) {
+                return Err(TRANSCRIPTION_STOPPED.to_string());
             }
-            let normalized = normalize_audio_for_retry(request, on_progress)?;
+            let normalized = normalize_audio_for_retry(request, control, on_progress)?;
             let retry = TranscriptionRequest {
                 model_key: request.model_key,
                 model_dir: request.model_dir,
                 wav_path: normalized.path(),
                 language: request.language,
             };
-            run_modelscope(&retry, on_progress).map_err(format_retry_error)
+            run_modelscope(&retry, control, on_progress).map_err(format_retry_error)
         }
         result => result,
     }
@@ -162,6 +237,7 @@ fn audio_is_silent(request: &TranscriptionRequest<'_>) -> Result<bool, String> {
 
 fn run_modelscope(
     request: &TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<ModelScopeTranscript, String> {
     let (mut child, stderr_thread) = spawn_transcriber(request)?;
@@ -169,14 +245,25 @@ fn run_modelscope(
         .stdout
         .take()
         .ok_or_else(|| "无法读取本地转写进度".to_string())?;
-    let protocol_result = consume_protocol(&mut child, BufReader::new(stdout), on_progress);
-    let status = child
-        .wait()
-        .map_err(|error| format!("等待本地 FunASR 转写失败: {error}"))?;
+    control.adopt(child);
+    let protocol_result = consume_protocol(control, BufReader::new(stdout), on_progress);
+    if protocol_result.is_err() {
+        control.kill_child();
+    }
+    let status = match control.release() {
+        Some(mut child) => child.wait().ok(),
+        None => None,
+    };
+    let cancelled = control.is_cancelled();
     let stderr = stderr_thread.join().unwrap_or_default();
     let transcript = protocol_result?;
-    if !status.success() {
-        return Err(transcriber_failure_message(&stderr, status));
+    if cancelled {
+        return Err(TRANSCRIPTION_STOPPED.to_string());
+    }
+    if let Some(status) = status {
+        if !status.success() {
+            return Err(transcriber_failure_message(&stderr, status));
+        }
     }
     transcript.ok_or_else(|| "本地转写结果无效：模型未返回结果".to_string())
 }
@@ -240,7 +327,7 @@ fn ensure_transcriber_script(runtime_dir: &Path) -> Result<std::path::PathBuf, S
 }
 
 fn consume_protocol(
-    child: &mut Child,
+    control: &TranscriptionControl,
     reader: impl BufRead + Send + 'static,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<Option<ModelScopeTranscript>, String> {
@@ -267,18 +354,25 @@ fn consume_protocol(
     });
     let mut transcript = None;
     let mut stall = TranscriptionStall::default();
+    let mut last_message_at = Instant::now();
     let result = loop {
-        let message = match receiver.recv_timeout(TRANSCRIPTION_OUTPUT_TIMEOUT) {
+        if control.is_cancelled() {
+            break Err(TRANSCRIPTION_STOPPED.to_string());
+        }
+        let message = match receiver.recv_timeout(TRANSCRIPTION_POLL_INTERVAL) {
             Ok(message) => message?,
             Err(RecvTimeoutError::Timeout) => {
-                child.kill().ok();
-                break Err(format!(
-                    "本地转写进程超过 {} 分钟没有输出",
-                    TRANSCRIPTION_OUTPUT_TIMEOUT.as_secs() / 60
-                ));
+                if last_message_at.elapsed() >= TRANSCRIPTION_OUTPUT_TIMEOUT {
+                    break Err(format!(
+                        "本地转写进程超过 {} 分钟没有输出",
+                        TRANSCRIPTION_OUTPUT_TIMEOUT.as_secs() / 60
+                    ));
+                }
+                continue;
             }
             Err(RecvTimeoutError::Disconnected) => break Ok(transcript),
         };
+        last_message_at = Instant::now();
         let Some(line) = message else {
             break Ok(transcript);
         };
@@ -288,12 +382,10 @@ fn consume_protocol(
                 remaining_seconds,
             }) => {
                 if stall.observe(percent, remaining_seconds, Instant::now()) {
-                    child.kill().ok();
                     break Err(TRANSCRIPTION_STALLED.to_string());
                 }
-                if !on_progress(progress_update(percent.min(99), Some(remaining_seconds))) {
-                    child.kill().ok();
-                    break Err("本地转写已停止".to_string());
+                if control.is_cancelled() || !on_progress(progress_update(percent.min(99), Some(remaining_seconds))) {
+                    break Err(TRANSCRIPTION_STOPPED.to_string());
                 }
             }
             Some(ModelScopeMessage::Result { text, segments }) => {
@@ -413,11 +505,12 @@ impl Drop for NormalizedAudio {
 
 fn normalize_audio_for_retry(
     request: &TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<NormalizedAudio, String> {
     let path = normalized_audio_path(request.model_dir);
-    let result =
-        normalize_audio(request, &path, on_progress).and_then(|_| validate_normalized_audio(&path));
+    let result = normalize_audio(request, control, &path, on_progress)
+        .and_then(|_| validate_normalized_audio(&path));
     if let Err(message) = result {
         std::fs::remove_file(&path).ok();
         return Err(message);
@@ -435,12 +528,13 @@ fn normalized_audio_path(model_dir: &Path) -> PathBuf {
 
 fn normalize_audio(
     request: &TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     output: &Path,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<(), String> {
     match crate::meeting::audio::read_wav_i16(request.wav_path) {
         Ok((samples, _)) => write_normalized_wav(output, &samples),
-        Err(_) => normalize_audio_with_python(request, output, on_progress),
+        Err(_) => normalize_audio_with_python(request, control, output, on_progress),
     }
 }
 
@@ -452,6 +546,7 @@ fn write_normalized_wav(output: &Path, samples: &[i16]) -> Result<(), String> {
 
 fn normalize_audio_with_python(
     request: &TranscriptionRequest<'_>,
+    control: &TranscriptionControl,
     output: &Path,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<(), String> {
@@ -479,22 +574,41 @@ fn normalize_audio_with_python(
         .take()
         .map(drain_stderr)
         .ok_or_else(|| "无法读取音频格式转换日志".to_string())?;
-    wait_for_normalizer(&mut child, stderr, on_progress)
+    control.adopt(child);
+    let result = wait_for_normalizer(control, stderr, on_progress);
+    if result.is_err() {
+        control.kill_child();
+    }
+    result
 }
 
 fn wait_for_normalizer(
-    child: &mut Child,
+    control: &TranscriptionControl,
     stderr: JoinHandle<String>,
     on_progress: &mut impl FnMut(TranscriptionProgress) -> bool,
 ) -> Result<(), String> {
     let started_at = Instant::now();
     let mut last_progress_at = started_at;
     loop {
-        if let Some(status) = child
-            .try_wait()
+        if control.is_cancelled() {
+            return Err(TRANSCRIPTION_STOPPED.to_string());
+        }
+        let status = control
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .map(|child| child.try_wait())
+            .transpose()
             .map_err(|error| format!("等待音频格式转换失败: {error}"))?
-        {
+            .flatten();
+        if let Some(status) = status {
+            if control.is_cancelled() {
+                stderr.join().ok();
+                return Err(TRANSCRIPTION_STOPPED.to_string());
+            }
             let stderr_output = stderr.join().unwrap_or_default();
+            control.release();
             return if status.success() {
                 Ok(())
             } else {
@@ -505,17 +619,13 @@ fn wait_for_normalizer(
             };
         }
         if started_at.elapsed() >= AUDIO_NORMALIZATION_TIMEOUT {
-            child.kill().ok();
-            child.wait().ok();
+            control.kill_child();
             let stderr_output = stderr.join().unwrap_or_default();
             return Err(format!("音频格式转换超时: {}", diagnostic(&stderr_output)));
         }
         if last_progress_at.elapsed() >= Duration::from_secs(1) {
-            if !on_progress(format_fallback_update()) {
-                child.kill().ok();
-                child.wait().ok();
-                stderr.join().ok();
-                return Err("本地转写已停止".to_string());
+            if control.is_cancelled() || !on_progress(format_fallback_update()) {
+                return Err(TRANSCRIPTION_STOPPED.to_string());
             }
             last_progress_at = Instant::now();
         }
@@ -588,6 +698,7 @@ mod tests {
         writer.finalize().unwrap();
         let observed = Arc::new(Mutex::new(Vec::new()));
         let observed_for_callback = Arc::clone(&observed);
+        let control = TranscriptionControl::new();
         let outcome = transcribe_file(
             TranscriptionRequest {
                 model_key: ModelKey::FunAsr2G,
@@ -595,6 +706,7 @@ mod tests {
                 wav_path: &wav_path,
                 language: "zh",
             },
+            &control,
             || panic!("silent audio must not initialize the Python runtime"),
             move |progress| {
                 observed_for_callback
@@ -639,6 +751,15 @@ mod tests {
         assert!(!stall.observe(95, 15, started_at + Duration::from_secs(119)));
         assert!(stall.observe(95, 15, started_at + Duration::from_secs(120)));
         assert!(!stall.observe(94, 16, started_at + Duration::from_secs(121)));
+    }
+
+    #[test]
+    fn cancelling_the_control_settles_the_worker() {
+        let control = TranscriptionControl::new();
+        assert!(!control.is_cancelled());
+        control.cancel();
+        assert!(control.is_cancelled());
+        assert!(control.release().is_none());
     }
 
     #[test]
