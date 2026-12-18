@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use reqwest::header::{HeaderValue, ACCEPT};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{watch, Notify};
 
 use super::protocol::{
@@ -27,7 +28,12 @@ const QUEUE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_PREFETCH_RATE_LIMIT_BPS: u64 = 512 * 1024;
 const MIN_PREFETCH_RATE_LIMIT_BPS: u64 = 32 * 1024;
 const RATE_LIMIT_WINDOW_RESET: Duration = Duration::from_secs(2);
+const PREFETCH_BLOCKER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DOWNLOAD_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const STAGING_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const VERIFY_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+/// Upper bound on an update package read into memory for `tauri_plugin_updater::Update::install`.
+const MAX_UPDATE_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 const UPDATER_USER_AGENT: &str = concat!("snack-desktop-updater/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Deserialize)]
@@ -67,9 +73,15 @@ enum StagedPayload {
 impl StagedPayload {
     async fn read_bytes(&self) -> Result<Vec<u8>, String> {
         match self {
-            Self::File(file) => tokio::fs::read(file.path())
-                .await
-                .map_err(|error| format!("failed to read staged update file: {error}")),
+            Self::File(file) => {
+                let metadata = tokio::fs::metadata(file.path())
+                    .await
+                    .map_err(|error| format!("failed to stat staged update file: {error}"))?;
+                validate_update_package_size(metadata.len())?;
+                tokio::fs::read(file.path())
+                    .await
+                    .map_err(|error| format!("failed to read staged update file: {error}"))
+            }
         }
     }
 }
@@ -154,6 +166,30 @@ impl DownloadControl {
         let downloaded = self.downloaded_bytes.load(Ordering::Acquire);
         let total = self.total_bytes.load(Ordering::Acquire);
         (downloaded, (total > 0).then_some(total))
+    }
+}
+
+struct BlockerCheckThrottle {
+    interval: Duration,
+    last_checked: Option<Instant>,
+}
+
+impl BlockerCheckThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_checked: None,
+        }
+    }
+
+    fn should_check_at(&mut self, now: Instant) -> bool {
+        match self.last_checked {
+            Some(previous) if now.saturating_duration_since(previous) < self.interval => false,
+            _ => {
+                self.last_checked = Some(now);
+                true
+            }
+        }
     }
 }
 
@@ -1101,6 +1137,9 @@ async fn download_update_with_control(
 
     let total_bytes = response.content_length();
     if let Some(total) = total_bytes {
+        if let Err(error) = validate_update_package_size(total) {
+            return DownloadOutcome::Failed(error);
+        }
         control.total_bytes.store(total, Ordering::Release);
     }
 
@@ -1112,6 +1151,7 @@ async fn download_update_with_control(
     let mut async_file = match temp_file
         .reopen()
         .map(tokio::fs::File::from_std)
+        .map(|file| BufWriter::with_capacity(STAGING_WRITE_BUFFER_BYTES, file))
         .map_err(|error| format!("failed to open staging file: {error}"))
     {
         Ok(file) => file,
@@ -1122,12 +1162,16 @@ async fn download_update_with_control(
     let mut stream = response.bytes_stream();
     let mut downloaded_bytes = 0_u64;
     let mut rate_limiter = RateLimiter::new();
+    let mut blocker_throttle = BlockerCheckThrottle::new(PREFETCH_BLOCKER_CHECK_INTERVAL);
     let mut last_emit = Instant::now()
         .checked_sub(DOWNLOAD_PROGRESS_EMIT_INTERVAL)
         .unwrap_or_else(Instant::now);
 
     while let Some(chunk_result) = stream.next().await {
-        if !control.is_promoted() && desktop_update_block_reason(app).is_some() {
+        if !control.is_promoted()
+            && blocker_throttle.should_check_at(Instant::now())
+            && desktop_update_block_reason(app).is_some()
+        {
             return DownloadOutcome::Aborted;
         }
 
@@ -1136,11 +1180,16 @@ async fn download_update_with_control(
             Err(error) => return DownloadOutcome::Failed(error.to_string()),
         };
 
+        let next_downloaded = downloaded_bytes.saturating_add(chunk.len() as u64);
+        if let Err(error) = validate_update_package_size(next_downloaded) {
+            return DownloadOutcome::Failed(error);
+        }
+
         if let Err(error) = async_file.write_all(&chunk).await {
             return DownloadOutcome::Failed(format!("failed to write staged update: {error}"));
         }
 
-        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        downloaded_bytes = next_downloaded;
         control
             .downloaded_bytes
             .store(downloaded_bytes, Ordering::Release);
@@ -1171,14 +1220,11 @@ async fn download_update_with_control(
     let file_path = temp_file.path().to_path_buf();
     let signature = update.signature.clone();
     let pubkey = plugin_config.pubkey;
-    let verify_result = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(&file_path)
-            .map_err(|error| format!("failed to read staged update for verification: {error}"))?;
-        verify_signature(&bytes, &signature, &pubkey)
-    })
-    .await
-    .map_err(|error| format!("signature verification task failed: {error}"))
-    .and_then(|inner| inner);
+    let verify_result =
+        tokio::task::spawn_blocking(move || verify_file_signature(&file_path, &signature, &pubkey))
+            .await
+            .map_err(|error| format!("signature verification task failed: {error}"))
+            .and_then(|inner| inner);
 
     if let Err(error) = verify_result {
         return DownloadOutcome::Failed(error);
@@ -1272,7 +1318,19 @@ fn create_staging_tempfile(dir: &std::path::Path) -> Result<tempfile::NamedTempF
         .map_err(|error| format!("failed to create updater staging file: {error}"))
 }
 
-fn verify_signature(data: &[u8], release_signature: &str, pub_key: &str) -> Result<(), String> {
+fn validate_update_package_size(bytes: u64) -> Result<(), String> {
+    if bytes > MAX_UPDATE_PACKAGE_BYTES {
+        return Err(format!(
+            "update package size ({bytes} bytes) exceeds safety limit ({MAX_UPDATE_PACKAGE_BYTES} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn decode_pubkey_and_signature(
+    release_signature: &str,
+    pub_key: &str,
+) -> Result<(PublicKey, Signature), String> {
     if pub_key.trim().is_empty() {
         return Err("updater public key is missing".to_string());
     }
@@ -1282,6 +1340,52 @@ fn verify_signature(data: &[u8], release_signature: &str, pub_key: &str) -> Resu
     let signature_decoded = base64_to_string(release_signature)?;
     let signature = Signature::decode(&signature_decoded)
         .map_err(|error| format!("invalid signature: {error}"))?;
+    Ok((public_key, signature))
+}
+
+fn verify_file_signature(
+    file_path: &Path,
+    release_signature: &str,
+    pub_key: &str,
+) -> Result<(), String> {
+    let (public_key, signature) = decode_pubkey_and_signature(release_signature, pub_key)?;
+    let metadata = std::fs::metadata(file_path)
+        .map_err(|error| format!("failed to stat staged update for verification: {error}"))?;
+    validate_update_package_size(metadata.len())?;
+
+    match public_key.verify_stream(&signature) {
+        Ok(mut verifier) => {
+            let mut file = std::fs::File::open(file_path).map_err(|error| {
+                format!("failed to open staged update for verification: {error}")
+            })?;
+            let mut buffer = vec![0_u8; VERIFY_STREAM_BUFFER_BYTES];
+            loop {
+                let read = file.read(&mut buffer).map_err(|error| {
+                    format!("failed to read staged update for verification: {error}")
+                })?;
+                if read == 0 {
+                    break;
+                }
+                verifier.update(&buffer[..read]);
+            }
+            verifier
+                .finalize()
+                .map_err(|error| format!("signature verification failed: {error}"))
+        }
+        Err(minisign_verify::Error::UnsupportedLegacyMode) => {
+            let bytes = std::fs::read(file_path).map_err(|error| {
+                format!("failed to read staged update for verification: {error}")
+            })?;
+            public_key
+                .verify(&bytes, &signature, true)
+                .map_err(|error| format!("signature verification failed: {error}"))
+        }
+        Err(error) => Err(format!("signature verification failed: {error}")),
+    }
+}
+
+fn verify_signature(data: &[u8], release_signature: &str, pub_key: &str) -> Result<(), String> {
+    let (public_key, signature) = decode_pubkey_and_signature(release_signature, pub_key)?;
     public_key
         .verify(data, &signature, true)
         .map_err(|error| format!("signature verification failed: {error}"))
@@ -1733,6 +1837,34 @@ mod tests {
     #[test]
     fn verify_signature_rejects_missing_pubkey() {
         let err = verify_signature(b"payload", "c2ln", "").unwrap_err();
+        assert!(err.contains("public key is missing"));
+    }
+
+    #[test]
+    fn blocker_check_throttle_limits_checks_to_interval() {
+        let mut throttle = BlockerCheckThrottle::new(Duration::from_secs(1));
+        let t0 = Instant::now();
+        assert!(throttle.should_check_at(t0));
+        assert!(!throttle.should_check_at(t0 + Duration::from_millis(10)));
+        assert!(!throttle.should_check_at(t0 + Duration::from_millis(999)));
+        assert!(throttle.should_check_at(t0 + Duration::from_secs(1)));
+        assert!(!throttle.should_check_at(t0 + Duration::from_millis(1500)));
+        assert!(throttle.should_check_at(t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn validate_update_package_size_enforces_safety_ceiling() {
+        assert!(validate_update_package_size(0).is_ok());
+        assert!(validate_update_package_size(MAX_UPDATE_PACKAGE_BYTES).is_ok());
+        let err = validate_update_package_size(MAX_UPDATE_PACKAGE_BYTES + 1).unwrap_err();
+        assert!(err.contains("exceeds safety limit"));
+    }
+
+    #[test]
+    fn verify_file_signature_rejects_missing_pubkey() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"payload").unwrap();
+        let err = verify_file_signature(temp.path(), "c2ln", "").unwrap_err();
         assert!(err.contains("public key is missing"));
     }
 
