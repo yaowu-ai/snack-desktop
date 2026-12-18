@@ -304,8 +304,30 @@ fn resolve_snapshot_if_changed(
 pub(crate) fn emit_state(app: &AppHandle, store: &MeetingStore) {
     let snapshot = build_snapshot(store);
     allow_recording_audio(app, &snapshot);
+    sync_meeting_blocker_from_snapshot(app, &snapshot);
     let _ = app.emit(STATE_EVENT, snapshot);
     crate::bridge::notify_update_queue(app);
+}
+
+fn sync_meeting_blocker_from_snapshot(app: &AppHandle, snapshot: &MeetingSnapshot) {
+    let Some(state) = app.try_state::<MeetingManagerState>() else {
+        return;
+    };
+    let recorder_active = state.recorder.lock().expect("recorder poisoned").is_some();
+    let background_notes_active = state.background_notes_active.load(Ordering::Relaxed);
+    let reason = desktop_update_block_reason_from_state(
+        recorder_active,
+        background_notes_active,
+        snapshot.task.as_ref(),
+        &snapshot.tasks,
+        snapshot.resource.state,
+    );
+    crate::task_queue::set_meeting_blocker(app, reason);
+}
+
+fn sync_meeting_blocker(app: &AppHandle) {
+    let reason = desktop_update_block_reason(app);
+    crate::task_queue::set_meeting_blocker(app, reason);
 }
 
 // Grant only concrete audio files already known to the native recording store.
@@ -2107,6 +2129,7 @@ pub(crate) fn meeting_set_notes_activity(
     app.state::<MeetingManagerState>()
         .background_notes_active
         .store(active, Ordering::Relaxed);
+    sync_meeting_blocker(&app);
     if !active {
         crate::bridge::notify_update_queue(&app);
     }
@@ -2150,6 +2173,7 @@ fn handoff_completed_transcript(app: &AppHandle, recording_id: &str) {
             );
         }
     }
+    sync_meeting_blocker(app);
     crate::bridge::notify_update_queue(app);
 }
 

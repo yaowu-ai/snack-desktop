@@ -112,11 +112,13 @@ pub(crate) async fn handle(
     );
     let result = tauri::async_runtime::spawn_blocking(move || operate(root, owner, req))
         .await
-        .map_err(|_| "VIDEO_WORKER".to_string())?;
-    if !has_active_job() {
+        .map_err(|_| "VIDEO_WORKER".to_string());
+    let active = has_active_job();
+    crate::task_queue::set_chat_video_active(&app, active);
+    if !active {
         crate::bridge::notify_update_queue(&app);
     }
-    result
+    result?
 }
 fn operate(root: PathBuf, owner: (String, String), req: Request) -> Result<Value, String> {
     let slot = JOB.get_or_init(|| Mutex::new(None));

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use futures_util::future::{select, Either};
 use futures_util::StreamExt;
 use minisign_verify::{PublicKey, Signature};
 use reqwest::header::{HeaderValue, ACCEPT};
@@ -673,14 +674,17 @@ impl BridgeUpdateCoordinator {
 }
 
 pub(crate) fn desktop_update_block_reason(app: &AppHandle) -> Option<String> {
+    if let Some(queue) = app.try_state::<crate::task_queue::TaskQueue>() {
+        return queue.current_blocker();
+    }
     if let Some(reason) = crate::meeting::desktop_update_block_reason(app) {
         return Some(reason);
     }
     if crate::download::has_active_downloads() {
-        return Some("文件正在下载中，下载完成后将自动更新桌面端".to_string());
+        return Some(crate::task_queue::DOWNLOAD_BLOCK_REASON.to_string());
     }
     if crate::chat_video::has_active_job() {
-        return Some("视频正在本地处理中，完成后将自动更新桌面端".to_string());
+        return Some(crate::task_queue::CHAT_VIDEO_BLOCK_REASON.to_string());
     }
     None
 }
@@ -783,11 +787,8 @@ pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
                 })),
             );
             emit_queued_progress(app, version.as_deref(), &message);
-            let task_app = app.clone();
-            let guard = WorkerGuard::new(task_app.clone());
-            tauri::async_runtime::spawn(async move {
-                run_update_worker(task_app, WorkerStart::QueuedOrStaged, guard).await;
-            });
+            let guard = WorkerGuard::new(app.clone());
+            schedule_update_worker(app, WorkerStart::QueuedOrStaged, guard);
             StartUpdateResult::Queued { version, message }
         }
         EnqueueAction::InstallStaged { version } => {
@@ -798,11 +799,8 @@ pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
                 "Installing already-prefetched desktop update",
                 Some(&serde_json::json!({ "version": version })),
             );
-            let task_app = app.clone();
-            let guard = WorkerGuard::new(task_app.clone());
-            tauri::async_runtime::spawn(async move {
-                run_update_worker(task_app, WorkerStart::QueuedOrStaged, guard).await;
-            });
+            let guard = WorkerGuard::new(app.clone());
+            schedule_update_worker(app, WorkerStart::QueuedOrStaged, guard);
             StartUpdateResult::Updating(version)
         }
         EnqueueAction::AttachPrefetch {
@@ -823,16 +821,8 @@ pub(crate) async fn start_update(app: &AppHandle) -> StartUpdateResult {
                 })),
             );
             emit_attached_prefetch_progress(app, version.as_deref(), &control);
-            let task_app = app.clone();
-            let guard = WorkerGuard::new(task_app.clone());
-            tauri::async_runtime::spawn(async move {
-                run_update_worker(
-                    task_app,
-                    WorkerStart::AttachPrefetch { control, done_rx },
-                    guard,
-                )
-                .await;
-            });
+            let guard = WorkerGuard::new(app.clone());
+            schedule_update_worker(app, WorkerStart::AttachPrefetch { control, done_rx }, guard);
             StartUpdateResult::Updating(version)
         }
         EnqueueAction::CheckNow => {
@@ -943,13 +933,25 @@ async fn check_for_update(app: &AppHandle) -> Result<Option<Update>, String> {
         .map_err(|error| error.to_string())
 }
 
+fn schedule_update_worker(app: &AppHandle, start: WorkerStart, guard: WorkerGuard) {
+    let task_app = app.clone();
+    let job = crate::task_queue::QueuedTask::new("desktop-update", move || async move {
+        run_update_worker(task_app, start, guard).await;
+    })
+    .with_priority(crate::task_queue::TaskPriority::Normal)
+    .with_mode(crate::task_queue::ExecutionMode::Sequential);
+
+    if let Some(queue) = app.try_state::<crate::task_queue::TaskQueue>() {
+        let _ = queue.enqueue(job);
+    } else {
+        tauri::async_runtime::spawn((job.run)());
+    }
+}
+
 fn start_install(app: &AppHandle, update: Update, guard: WorkerGuard) -> StartUpdateResult {
     let version = update.version.clone();
     set_stage_and_emit(app, BridgeUpdateStage::Downloading, &version, 0, None, None);
-    let task_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        run_update_worker(task_app, WorkerStart::InitialUpdate(update), guard).await;
-    });
+    schedule_update_worker(app, WorkerStart::InitialUpdate(update), guard);
     StartUpdateResult::Updating(Some(version))
 }
 
@@ -1012,18 +1014,32 @@ async fn run_update_worker(app: AppHandle, start: WorkerStart, _guard: WorkerGua
             }
         }
 
-        wait_until_blockers_clear(
-            &notify,
-            || desktop_update_block_reason(&app),
-            |reason| {
-                if let Some(snapshot) = coordinator.update_queued_message(reason) {
-                    emit_queued_progress(&app, snapshot.version.as_deref(), reason);
-                }
-            },
-            QUIET_SETTLE_DURATION,
-            QUEUE_POLL_INTERVAL,
-        )
-        .await;
+        if let Some(queue) = app.try_state::<crate::task_queue::TaskQueue>() {
+            let mut blocker_rx = queue.subscribe_blockers();
+            crate::task_queue::await_idle_on_watch(
+                &mut blocker_rx,
+                QUIET_SETTLE_DURATION,
+                |reason| {
+                    if let Some(snapshot) = coordinator.update_queued_message(reason) {
+                        emit_queued_progress(&app, snapshot.version.as_deref(), reason);
+                    }
+                },
+            )
+            .await;
+        } else {
+            wait_until_blockers_clear(
+                &notify,
+                || desktop_update_block_reason(&app),
+                |reason| {
+                    if let Some(snapshot) = coordinator.update_queued_message(reason) {
+                        emit_queued_progress(&app, snapshot.version.as_deref(), reason);
+                    }
+                },
+                QUIET_SETTLE_DURATION,
+                QUEUE_POLL_INTERVAL,
+            )
+            .await;
+        }
 
         if let Some((version, control, done_rx)) = coordinator.attach_active_prefetch() {
             control.promote_to_foreground();
@@ -1162,18 +1178,53 @@ async fn download_update_with_control(
     let mut stream = response.bytes_stream();
     let mut downloaded_bytes = 0_u64;
     let mut rate_limiter = RateLimiter::new();
+    let mut blocker_rx = app
+        .try_state::<crate::task_queue::TaskQueue>()
+        .map(|queue| queue.subscribe_blockers());
     let mut blocker_throttle = BlockerCheckThrottle::new(PREFETCH_BLOCKER_CHECK_INTERVAL);
     let mut last_emit = Instant::now()
         .checked_sub(DOWNLOAD_PROGRESS_EMIT_INTERVAL)
         .unwrap_or_else(Instant::now);
 
-    while let Some(chunk_result) = stream.next().await {
-        if !control.is_promoted()
-            && blocker_throttle.should_check_at(Instant::now())
-            && desktop_update_block_reason(app).is_some()
-        {
-            return DownloadOutcome::Aborted;
-        }
+    loop {
+        let maybe_chunk = match blocker_rx.as_mut() {
+            Some(rx) if !control.is_promoted() => {
+                if rx.borrow_and_update().is_some() {
+                    return DownloadOutcome::Aborted;
+                }
+                let outcome = {
+                    let next_chunk = std::pin::pin!(stream.next());
+                    let changed = std::pin::pin!(rx.changed());
+                    match select(next_chunk, changed).await {
+                        Either::Left((chunk, _)) => Ok(chunk),
+                        Either::Right((res, _)) => Err(res.is_ok()),
+                    }
+                };
+                match outcome {
+                    Ok(chunk) => chunk,
+                    Err(changed_ok) => {
+                        if changed_ok && !control.is_promoted() && rx.borrow().is_some() {
+                            return DownloadOutcome::Aborted;
+                        }
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                if blocker_rx.is_none()
+                    && !control.is_promoted()
+                    && blocker_throttle.should_check_at(Instant::now())
+                    && desktop_update_block_reason(app).is_some()
+                {
+                    return DownloadOutcome::Aborted;
+                }
+                stream.next().await
+            }
+        };
+
+        let Some(chunk_result) = maybe_chunk else {
+            break;
+        };
 
         let chunk = match chunk_result {
             Ok(chunk) => chunk,
@@ -1200,7 +1251,21 @@ async fn download_update_with_control(
             last_emit = Instant::now();
         }
 
-        rate_limiter.throttle(chunk.len(), control).await;
+        match blocker_rx.as_mut() {
+            Some(rx) if !control.is_promoted() => {
+                let blocker_changed = {
+                    let throttle = std::pin::pin!(rate_limiter.throttle(chunk.len(), control));
+                    let changed = std::pin::pin!(rx.changed());
+                    matches!(select(throttle, changed).await, Either::Right((Ok(()), _)))
+                };
+                if blocker_changed && !control.is_promoted() && rx.borrow().is_some() {
+                    return DownloadOutcome::Aborted;
+                }
+            }
+            _ => {
+                rate_limiter.throttle(chunk.len(), control).await;
+            }
+        }
     }
 
     if let Err(error) = async_file.flush().await {
