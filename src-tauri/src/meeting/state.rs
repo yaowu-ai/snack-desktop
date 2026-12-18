@@ -781,6 +781,10 @@ impl MeetingStore {
             hash_file_fingerprint(&mut hash, fp);
         }
 
+        let current_transcript_deleted = read_task_record_cached(&self.root.join(TASK_FILE))
+            .is_some_and(|task| has_deleted_transcript_export(&task));
+        hash_bytes(&mut hash, &[u8::from(current_transcript_deleted)]);
+
         let tasks_dir = self.root.join(TASKS_DIR_NAME);
         if let Ok(entries) = fs::read_dir(&tasks_dir) {
             let mut task_fps = Vec::new();
@@ -792,17 +796,21 @@ impl MeetingStore {
                 if !name_str.ends_with(".json") {
                     continue;
                 }
+                let path = entry.path();
                 let fp = entry
                     .metadata()
                     .ok()
                     .and_then(|meta| task_file_fingerprint(&meta));
-                task_fps.push((name_str.to_owned(), fp));
+                let transcript_deleted = read_task_record_cached(&path)
+                    .is_some_and(|task| has_deleted_transcript_export(&task));
+                task_fps.push((name_str.to_owned(), fp, transcript_deleted));
             }
             task_fps.sort_by(|left, right| left.0.cmp(&right.0));
             hash_u64(&mut hash, task_fps.len() as u64);
-            for (name, fp) in task_fps {
+            for (name, fp, transcript_deleted) in task_fps {
                 hash_bytes(&mut hash, name.as_bytes());
                 hash_file_fingerprint(&mut hash, fp);
+                hash_bytes(&mut hash, &[u8::from(transcript_deleted)]);
             }
         } else {
             hash_u64(&mut hash, 0);
@@ -2447,6 +2455,24 @@ mod tests {
         store.save_task_record(&task).unwrap();
         let fp_after_update = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
         assert_ne!(fp_after_update, fp_after_create);
+
+        let transcript_file = root.join("transcript.txt");
+        fs::write(&transcript_file, "hello transcript").unwrap();
+        task.state = TaskState::TranscriptReady;
+        task.transcript_path = Some(transcript_file.to_string_lossy().into_owned());
+        store.save_task(&task).unwrap();
+        let fp_with_transcript = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_eq!(
+            fp_with_transcript,
+            store.snapshot_fingerprint(Some("acct-a"), u64::MAX)
+        );
+
+        fs::remove_file(&transcript_file).unwrap();
+        let fp_after_external_delete = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_ne!(
+            fp_after_external_delete, fp_with_transcript,
+            "external deletion of transcript file must invalidate snapshot fingerprint"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

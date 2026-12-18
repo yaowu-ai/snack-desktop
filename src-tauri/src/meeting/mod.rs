@@ -242,15 +242,15 @@ fn compute_snapshot_version(store: &MeetingStore, disk_free_bytes: Option<u64>) 
     store.snapshot_fingerprint(account_key.as_deref(), disk_free_bucket(disk_free_bytes))
 }
 
-fn build_snapshot_with_version(
+fn build_snapshot_for_disk(
     store: &MeetingStore,
     disk_free_bytes: Option<u64>,
-    snapshot_version: u64,
 ) -> MeetingSnapshot {
     let resource = store.load_resource();
     let mut tasks = store.load_task_records();
     let history_revision =
         store.decorate_record_history(&mut tasks, shortcut_policy::account_key().as_deref());
+    let snapshot_version = compute_snapshot_version(store, disk_free_bytes);
     // Permissions are NOT probed here: the ScreenCaptureKit probe can trigger
     // the system permission prompt, and snapshots are emitted frequently
     // (and polled). Explicit checks only (meeting_check_permissions /
@@ -276,12 +276,10 @@ fn build_snapshot_with_version(
 
 pub(crate) fn build_snapshot(store: &MeetingStore) -> MeetingSnapshot {
     let disk_free_bytes = install::free_disk_bytes(store).ok();
-    let snapshot_version = compute_snapshot_version(store, disk_free_bytes);
-    build_snapshot_with_version(store, disk_free_bytes, snapshot_version)
+    build_snapshot_for_disk(store, disk_free_bytes)
 }
 
-fn resolve_snapshot_if_changed(
-    app: &AppHandle,
+fn resolve_snapshot_for_store(
     store: &MeetingStore,
     known_version: Option<u64>,
 ) -> Option<MeetingSnapshot> {
@@ -290,7 +288,15 @@ fn resolve_snapshot_if_changed(
     if known_version == Some(snapshot_version) {
         return None;
     }
-    let snapshot = build_snapshot_with_version(store, disk_free_bytes, snapshot_version);
+    Some(build_snapshot_for_disk(store, disk_free_bytes))
+}
+
+fn resolve_snapshot_if_changed(
+    app: &AppHandle,
+    store: &MeetingStore,
+    known_version: Option<u64>,
+) -> Option<MeetingSnapshot> {
+    let snapshot = resolve_snapshot_for_store(store, known_version)?;
     allow_recording_audio(app, &snapshot);
     Some(snapshot)
 }
@@ -3696,5 +3702,56 @@ mod tests {
 
         assert!(normalize_recording_projects(invalid_id).is_err());
         assert!(normalize_recording_projects(missing_name).is_err());
+    }
+
+    #[test]
+    fn known_version_polling_cleans_up_record_after_external_transcript_deletion() {
+        let root = std::env::temp_dir().join(format!(
+            "snack-meeting-poll-delete-{}",
+            super::unix_millis()
+        ));
+        let state_root = root.join("state");
+        let recordings_root = root.join("recordings");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&recordings_root).unwrap();
+        let store = super::MeetingStore::for_test(state_root, recordings_root.clone());
+
+        let transcript_file = recordings_root.join("meeting-transcript.txt");
+        fs::write(&transcript_file, "meeting transcript body").unwrap();
+
+        let mut task = MeetingTask::new("poll-del-rec".to_string(), "zh".to_string());
+        task.state = TaskState::TranscriptReady;
+        task.transcript_path = Some(transcript_file.to_string_lossy().into_owned());
+        store.save_task(&task).unwrap();
+
+        // Initial poll returns the task and its snapshot version.
+        let initial = super::resolve_snapshot_for_store(&store, None).expect("initial snapshot");
+        assert_eq!(initial.tasks.len(), 1);
+        assert_eq!(initial.tasks[0].recording_id, "poll-del-rec");
+
+        // Subsequent poll with known_version short-circuits when unchanged.
+        assert!(
+            super::resolve_snapshot_for_store(&store, Some(initial.snapshot_version)).is_none()
+        );
+
+        // User deletes the exported transcript file in Finder/Explorer.
+        fs::remove_file(&transcript_file).unwrap();
+
+        // Next poll with the same known_version must detect the deletion,
+        // clean up the stale record, and return a fresh snapshot version.
+        let after_delete =
+            super::resolve_snapshot_for_store(&store, Some(initial.snapshot_version))
+                .expect("poll must refresh after external transcript deletion");
+        assert!(after_delete.tasks.is_empty());
+        assert!(after_delete.task.is_none());
+        assert_ne!(after_delete.snapshot_version, initial.snapshot_version);
+
+        // Following poll with the updated version settles cleanly with None.
+        assert!(
+            super::resolve_snapshot_for_store(&store, Some(after_delete.snapshot_version))
+                .is_none()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
