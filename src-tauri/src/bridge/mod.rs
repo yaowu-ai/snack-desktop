@@ -16,6 +16,12 @@ pub(crate) fn initialize(app: &AppHandle) {
     app.manage(BridgeUpdateCoordinator::new());
 }
 
+pub(crate) fn notify_update_queue(app: &AppHandle) {
+    if let Some(coordinator) = app.try_state::<BridgeUpdateCoordinator>() {
+        coordinator.notify();
+    }
+}
+
 #[tauri::command]
 pub(crate) fn bridge_info(app: AppHandle, window: WebviewWindow) -> Result<BridgeInfo, String> {
     require_allowed_main_webview(&window)?;
@@ -86,6 +92,11 @@ async fn dispatch_call(
 async fn start_required_update(app: &AppHandle) -> BridgeCallResponse {
     match updater::start_update(app).await {
         StartUpdateResult::Updating(version) => BridgeCallResponse::Updating { version },
+        StartUpdateResult::Queued { version, message } => BridgeCallResponse::Queued {
+            code: "UPDATE_QUEUED",
+            message,
+            version,
+        },
         StartUpdateResult::Unsupported => BridgeCallResponse::Unsupported {
             code: "NO_SUPPORTED_UPDATE",
             message: crate::i18n::t(app, "desktop.noUpdate"),
@@ -269,6 +280,34 @@ mod tests {
                 BridgeProbeStatus::Supported
             );
         }
+    }
+
+    #[test]
+    fn presence_get_idle_seconds_requires_contract_fourteen() {
+        let request = probe("presence.getIdleSeconds", 14, 1);
+        let old = resolve_probe_for_revision(&request, 13);
+        assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+        assert_eq!(old.current_contract_revision, 13);
+        assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+        assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+        assert_eq!(
+            resolve_probe(&probe("presence.getIdleSeconds", 14, 2)).status,
+            BridgeProbeStatus::Unsupported
+        );
+    }
+
+    #[test]
+    fn updater_prefetch_requires_contract_fifteen() {
+        let request = probe("updater.prefetch", 15, 1);
+        let old = resolve_probe_for_revision(&request, 14);
+        assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+        assert_eq!(old.current_contract_revision, 14);
+        assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+        assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+        assert_eq!(
+            resolve_probe(&probe("updater.prefetch", 15, 2)).status,
+            BridgeProbeStatus::Unsupported
+        );
     }
 
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {

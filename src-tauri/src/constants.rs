@@ -20,7 +20,7 @@ pub(crate) const HELP_MENU_CLEAR_CACHE_ID: &str = "help-clear-cache";
 pub(crate) const TRAY_DEFAULT_ICON: tauri::image::Image<'_> = include_image!("./icons/white.png");
 #[cfg(windows)]
 pub(crate) const TRAY_DEFAULT_ICON: tauri::image::Image<'_> = include_image!("./icons/32x32.png");
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 pub(crate) const TRAY_ATTENTION_ICON: tauri::image::Image<'_> =
     include_image!("./icons/tray-attention.png");
 #[cfg(any(target_os = "macos", windows))]

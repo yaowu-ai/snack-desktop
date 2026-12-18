@@ -212,7 +212,7 @@ fn locate_managed_python(app: &AppHandle) -> Result<ManagedPython, RuntimeFailur
         .path()
         .resource_dir()
         .map_err(|error| RuntimeFailure::package(format!("resolve resource directory: {error}")))?;
-    let root = resource_dir.join("python-runtime");
+    let root = resolve_python_runtime_root(&resource_dir);
     validate_runtime_manifest(&root)?;
     let executable = bundled_python(&root);
     let info = inspect_python(&executable)?;
@@ -221,6 +221,15 @@ fn locate_managed_python(app: &AppHandle) -> Result<ManagedPython, RuntimeFailur
         executable,
         version: format!("{}.{}.{}", info.major, info.minor, info.patch),
     })
+}
+
+fn resolve_python_runtime_root(resource_dir: &Path) -> PathBuf {
+    let base = resource_dir.join("python-runtime");
+    let arch_dir = base.join(expected_target_triple());
+    if arch_dir.join("runtime-manifest.json").is_file() {
+        return arch_dir;
+    }
+    base
 }
 
 fn validate_runtime_manifest(root: &Path) -> Result<(), RuntimeFailure> {
@@ -308,7 +317,10 @@ fn environment_is_current(runtime_dir: &Path, expected: &RuntimeState) -> bool {
     if &saved != expected {
         return false;
     }
-    inspect_python(&venv_python(runtime_dir)).is_ok() && dependencies_import(runtime_dir)
+    inspect_python(&venv_python(runtime_dir))
+        .and_then(|info| validate_python_info(&info))
+        .is_ok()
+        && dependencies_import(runtime_dir)
 }
 
 fn dependencies_import(runtime_dir: &Path) -> bool {
@@ -685,6 +697,16 @@ pub(crate) fn venv_python(runtime_dir: &Path) -> PathBuf {
     }
 }
 
+fn expected_target_triple() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(target_os = "macos") {
+        "x86_64-apple-darwin"
+    } else {
+        "x86_64-pc-windows-msvc"
+    }
+}
+
 fn expected_target_family() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
@@ -820,5 +842,33 @@ mod tests {
         } else {
             assert!(path.ends_with("venv/bin/python"));
         }
+    }
+
+    #[test]
+    fn prefers_per_arch_python_runtime_root_when_universal_layout_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("python-runtime");
+        assert_eq!(resolve_python_runtime_root(dir.path()), base);
+
+        let arch_dir = base.join(expected_target_triple());
+        fs::create_dir_all(&arch_dir).unwrap();
+        fs::write(arch_dir.join("runtime-manifest.json"), "{}").unwrap();
+        assert_eq!(resolve_python_runtime_root(dir.path()), arch_dir);
+    }
+
+    #[test]
+    fn rejects_mismatched_python_arch_in_info_validation() {
+        let wrong_machine = if expected_arch() == "arm64" {
+            "x86_64"
+        } else {
+            "arm64"
+        };
+        let info = PythonInfo {
+            major: PYTHON_VERSION.0,
+            minor: PYTHON_VERSION.1,
+            patch: PYTHON_VERSION.2,
+            machine: wrong_machine.to_string(),
+        };
+        assert!(validate_python_info(&info).is_err());
     }
 }

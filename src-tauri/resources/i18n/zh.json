@@ -14,6 +14,7 @@
     "delete": "删除",
     "search": "搜索",
     "unavailable": "暂时无法显示，请稍后重试",
+    "unsupportedMessageType": "不支持的消息类型",
     "language": "语言",
     "followSystem": "跟随系统",
     "languageChangeFailed": "语言切换失败，请重试",

@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 5;
+pub(crate) const SCHEMA_VERSION: i32 = 6;
 
 pub(crate) const MESSAGE_TABLE_COLUMNS: &[&str] = &[
     "conv_id",
@@ -137,6 +137,13 @@ fn migrate_to_v5(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+fn migrate_to_v6(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    if !column_exists(tx, "conv_meta", "gaps_json")? {
+        tx.execute_batch("ALTER TABLE conv_meta ADD COLUMN gaps_json TEXT;")?;
+    }
+    Ok(())
+}
+
 pub(crate) const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         to_version: 1,
@@ -162,6 +169,11 @@ pub(crate) const MIGRATIONS: &[MigrationStep] = &[
         to_version: 5,
         name: "v5_conv_meta_local_op_id",
         apply: migrate_to_v5,
+    },
+    MigrationStep {
+        to_version: 6,
+        name: "v6_conv_meta_gaps_json",
+        apply: migrate_to_v6,
     },
 ];
 

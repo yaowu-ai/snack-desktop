@@ -4180,6 +4180,7 @@ dependencies = [
  "futures-util",
  "hex",
  "keyring",
+ "minisign-verify",
  "notify-rust",
  "objc2",
  "objc2-app-kit",

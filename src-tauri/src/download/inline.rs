@@ -23,6 +23,14 @@ pub(crate) fn clear_window(label: &str) {
     }
 }
 
+pub(super) fn has_active_transfers() -> bool {
+    let Ok(mut pending) = PENDING.lock() else {
+        return false;
+    };
+    pending.retain(|_, v| v.updated.elapsed() < Duration::from_secs(300));
+    !pending.is_empty()
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Chunk {
@@ -50,6 +58,8 @@ pub(super) async fn receive(
             .lock()
             .map_err(|_| "inline queue unavailable")?
             .remove(&key);
+        crate::task_queue::set_inline_download_active(&app, has_active_transfers());
+        crate::bridge::notify_update_queue(&app);
         return Ok(DownloadSnackFileResult {
             download_id: id,
             path: String::new(),
@@ -66,7 +76,10 @@ pub(super) async fn receive(
         .unwrap_or_default();
     if written == total {
         emit_generated_image_completed(&window, &id, &filename, &result_path, total);
+        crate::task_queue::set_inline_download_active(&app, has_active_transfers());
+        crate::bridge::notify_update_queue(&app);
     } else {
+        crate::task_queue::set_inline_download_active(&app, true);
         emit_download_progress(
             &window,
             DownloadProgressPayload {
@@ -166,6 +179,7 @@ mod tests {
             .unwrap()
             .1
             .is_none());
+        assert!(has_active_transfers());
         assert!(!dir.path().join("demo.bin").exists());
         let last = Chunk {
             offset: CHUNK as u64,
@@ -173,6 +187,7 @@ mod tests {
             data_base64: BASE64_STANDARD.encode(b"done"),
         };
         let (_, path) = append(dir.path(), key, "demo.bin", last).unwrap();
+        assert!(!has_active_transfers());
         assert_eq!(&std::fs::read(path.unwrap()).unwrap()[CHUNK..], b"done");
     }
 }

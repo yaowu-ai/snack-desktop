@@ -32,7 +32,42 @@ impl Drop for Job {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+struct ConvertGuard<'a> {
+    slot: &'a Mutex<Option<Job>>,
+    id: String,
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+impl Drop for ConvertGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.slot.lock() {
+            if guard.as_ref().is_some_and(|job| job.id == self.id) {
+                *guard = None;
+            }
+        }
+    }
+}
 static JOB: OnceLock<Mutex<Option<Job>>> = OnceLock::new();
+
+pub(crate) fn has_active_job() -> bool {
+    let Some(slot) = JOB.get() else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if guard
+        .as_ref()
+        .is_some_and(|job| job.phase != 1 && job.touched.elapsed() > Duration::from_secs(600))
+    {
+        *guard = None;
+    }
+    guard.is_some()
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -75,9 +110,15 @@ pub(crate) async fn handle(
         url.origin().ascii_serialization(),
         crate::download::read_auth_token_cookie(&window, url)?,
     );
-    tauri::async_runtime::spawn_blocking(move || operate(root, owner, req))
+    let result = tauri::async_runtime::spawn_blocking(move || operate(root, owner, req))
         .await
-        .map_err(|_| "VIDEO_WORKER".to_string())?
+        .map_err(|_| "VIDEO_WORKER".to_string());
+    let active = has_active_job();
+    crate::task_queue::set_chat_video_active(&app, active);
+    if !active {
+        crate::bridge::notify_update_queue(&app);
+    }
+    result?
 }
 fn operate(root: PathBuf, owner: (String, String), req: Request) -> Result<Value, String> {
     let slot = JOB.get_or_init(|| Mutex::new(None));
@@ -147,6 +188,12 @@ fn operate(root: PathBuf, owner: (String, String), req: Request) -> Result<Value
             let dir = j.dir.clone();
             let cancel = j.cancel.clone();
             let max_bytes = j.max_bytes;
+            let mut cleanup = ConvertGuard {
+                slot,
+                id: j.id.clone(),
+                cancel: cancel.clone(),
+                armed: true,
+            };
             drop(guard);
             convert(&root, dir.path(), &cancel, max_bytes)?;
             let size = fs::metadata(dir.path().join("out.mp4"))
@@ -155,11 +202,14 @@ fn operate(root: PathBuf, owner: (String, String), req: Request) -> Result<Value
             if size == 0 || size > max_bytes {
                 return Err("VIDEO_LIMIT".into());
             }
-            let mut g = slot.lock().map_err(|_| "VIDEO_JOB")?;
-            g.as_mut()
-                .filter(|j| Some(&j.id) == req.id.as_ref())
-                .ok_or("VIDEO_JOB")?
-                .phase = 2;
+            {
+                let mut g = slot.lock().map_err(|_| "VIDEO_JOB")?;
+                g.as_mut()
+                    .filter(|j| Some(&j.id) == req.id.as_ref())
+                    .ok_or("VIDEO_JOB")?
+                    .phase = 2;
+                cleanup.armed = false;
+            }
             Ok(json!(size))
         }
         "read" if j.phase == 2 => {
@@ -329,8 +379,11 @@ fn run(mut cmd: Command, cancel: &AtomicBool, max_bytes: u64) -> Result<(), Stri
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn each_conversion_takes_the_limit_from_its_begin_request() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
         let owner = ("origin".to_string(), "session".to_string());
         for max_bytes in [2, 8] {
             let call = |payload| {
@@ -341,11 +394,41 @@ mod tests {
                 )
             };
             let id = call(json!({"op":"begin", "maxVideoBytes":max_bytes})).unwrap();
+            assert!(has_active_job());
             let slot = JOB.get().unwrap().lock().unwrap();
             assert_eq!(slot.as_ref().unwrap().max_bytes, max_bytes);
             drop(slot);
             call(json!({"op":"release", "id":id})).unwrap();
+            assert!(!has_active_job());
         }
+    }
+
+    #[test]
+    fn failed_convert_clears_active_job_and_allows_retry() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let owner = ("origin".to_string(), "session".to_string());
+        let missing_root = tempfile::tempdir().unwrap();
+        let call = |payload| {
+            operate(
+                missing_root.path().to_path_buf(),
+                owner.clone(),
+                serde_json::from_value(payload).unwrap(),
+            )
+        };
+
+        let id = call(json!({"op":"begin", "maxVideoBytes":1024})).unwrap();
+        assert!(has_active_job());
+
+        let err = call(json!({"op":"convert", "id":id})).unwrap_err();
+        assert_eq!(err, "VIDEO_RUNTIME");
+        assert!(
+            !has_active_job(),
+            "failed conversion must clear JOB so updates are not blocked"
+        );
+
+        let next_id = call(json!({"op":"begin", "maxVideoBytes":1024})).unwrap();
+        call(json!({"op":"release", "id":next_id})).unwrap();
+        assert!(!has_active_job());
     }
 
     #[test]

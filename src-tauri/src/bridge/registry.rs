@@ -30,6 +30,22 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "updater.prefetch",
+            introduced_contract_revision: 15,
+            api_versions: &[1],
+        },
+        handler: updater_prefetch_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "presence.getIdleSeconds",
+            introduced_contract_revision: 14,
+            api_versions: &[1],
+        },
+        handler: presence_get_idle_seconds_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "msgdb.getPage",
             introduced_contract_revision: 10,
             api_versions: &[1],
@@ -799,6 +815,38 @@ fn validate_empty_payload(payload: &serde_json::Value) -> Result<(), BridgeHandl
     })
 }
 
+fn updater_prefetch_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: super::updater::PrefetchUpdateRequest = parse_payload(payload)?;
+        let response = super::updater::start_prefetch(&context.app, request);
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
+fn presence_get_idle_seconds_handler(
+    _context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        validate_empty_payload(&payload)?;
+        let snapshot =
+            crate::system_idle::current_idle_snapshot().map_err(|message| BridgeHandlerError {
+                code: "SYSTEM_IDLE_UNAVAILABLE",
+                message,
+            })?;
+        serde_json::to_value(snapshot).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
 fn notification_permission_handler(
     context: BridgeContext,
     payload: serde_json::Value,
@@ -983,7 +1031,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 45);
+        assert_eq!(descriptors().len(), 47);
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
@@ -1034,6 +1082,12 @@ mod tests {
         let release = find("msgdb.media.releasePending").expect("msgdb.media.releasePending");
         assert_eq!(release.descriptor.introduced_contract_revision, 13);
         assert_eq!(release.descriptor.api_versions, &[1]);
+        let presence_idle = find("presence.getIdleSeconds").expect("presence.getIdleSeconds");
+        assert_eq!(presence_idle.descriptor.introduced_contract_revision, 14);
+        assert_eq!(presence_idle.descriptor.api_versions, &[1]);
+        let updater_prefetch = find("updater.prefetch").expect("updater.prefetch");
+        assert_eq!(updater_prefetch.descriptor.introduced_contract_revision, 15);
+        assert_eq!(updater_prefetch.descriptor.api_versions, &[1]);
         assert!(find("media.preview").is_some());
         assert!(find("video.prepare").is_some());
         assert!(find("browser.open").is_some());
@@ -1067,6 +1121,8 @@ mod tests {
         assert!(supports(&request("recording.shortcut.reconcile", 1)));
         assert!(!supports(&request("recording.shortcut.reconcile", 2)));
         assert!(!supports(&request("notifications.permission", 2)));
+        assert!(supports(&request("presence.getIdleSeconds", 1)));
+        assert!(!supports(&request("presence.getIdleSeconds", 2)));
         assert!(!supports(&request("bridge.info", 2)));
         assert!(!supports(&request("bridge.missing", 1)));
     }

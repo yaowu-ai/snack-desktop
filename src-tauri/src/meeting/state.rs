@@ -254,6 +254,7 @@ pub(crate) enum TaskState {
     AwaitingTranscription,
     TranscribingLocal,
     TranscriptionPaused,
+    TranscriptionStopped,
     NoAudioDetected,
     TranscriptReady,
     WaitingForNetwork,
@@ -715,6 +716,112 @@ impl MeetingStore {
             persist_json_atomic(&self.root.join(TASK_FILE), task)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn snapshot_fingerprint(
+        &self,
+        account_key: Option<&str>,
+        disk_free_bucket: u64,
+    ) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+        const JS_SAFE_INT_MASK: u64 = (1u64 << 53) - 1;
+
+        fn hash_bytes(state: &mut u64, bytes: &[u8]) {
+            for &byte in bytes {
+                *state ^= u64::from(byte);
+                *state = state.wrapping_mul(FNV_PRIME);
+            }
+        }
+
+        fn hash_u64(state: &mut u64, value: u64) {
+            hash_bytes(state, &value.to_le_bytes());
+        }
+
+        fn hash_file_fingerprint(state: &mut u64, fp: Option<TaskFileFingerprint>) {
+            match fp {
+                Some(fp) => {
+                    hash_bytes(state, &[1]);
+                    let dur = fp
+                        .modified
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default();
+                    hash_u64(state, dur.as_secs());
+                    hash_u64(state, u64::from(dur.subsec_nanos()));
+                    hash_u64(state, fp.len);
+                    #[cfg(unix)]
+                    hash_u64(state, fp.ino);
+                }
+                None => hash_bytes(state, &[0]),
+            }
+        }
+
+        let mut hash = FNV_OFFSET;
+        hash_u64(&mut hash, disk_free_bucket);
+        match account_key {
+            Some(key) => {
+                hash_bytes(&mut hash, &[1]);
+                hash_bytes(&mut hash, key.as_bytes());
+            }
+            None => hash_bytes(&mut hash, &[0]),
+        }
+
+        for name in [
+            RESOURCE_FILE,
+            TASK_FILE,
+            SETTINGS_FILE,
+            "record-history.json",
+            "shortcut-policy.json",
+        ] {
+            let path = self.root.join(name);
+            let fp = fs::metadata(&path)
+                .ok()
+                .and_then(|meta| task_file_fingerprint(&meta));
+            hash_bytes(&mut hash, name.as_bytes());
+            hash_file_fingerprint(&mut hash, fp);
+        }
+
+        let current_transcript_deleted = read_task_record_cached(&self.root.join(TASK_FILE))
+            .is_some_and(|task| has_deleted_transcript_export(&task));
+        hash_bytes(&mut hash, &[u8::from(current_transcript_deleted)]);
+
+        let tasks_dir = self.root.join(TASKS_DIR_NAME);
+        if let Ok(entries) = fs::read_dir(&tasks_dir) {
+            let mut task_fps = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.ends_with(".json") {
+                    continue;
+                }
+                let path = entry.path();
+                let fp = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| task_file_fingerprint(&meta));
+                let transcript_deleted = read_task_record_cached(&path)
+                    .is_some_and(|task| has_deleted_transcript_export(&task));
+                task_fps.push((name_str.to_owned(), fp, transcript_deleted));
+            }
+            task_fps.sort_by(|left, right| left.0.cmp(&right.0));
+            hash_u64(&mut hash, task_fps.len() as u64);
+            for (name, fp, transcript_deleted) in task_fps {
+                hash_bytes(&mut hash, name.as_bytes());
+                hash_file_fingerprint(&mut hash, fp);
+                hash_bytes(&mut hash, &[u8::from(transcript_deleted)]);
+            }
+        } else {
+            hash_u64(&mut hash, 0);
+        }
+
+        let masked = hash & JS_SAFE_INT_MASK;
+        if masked == 0 {
+            1
+        } else {
+            masked
+        }
     }
 
     pub(crate) fn load_task_record(&self, recording_id: &str) -> Option<MeetingTask> {
@@ -1345,6 +1452,14 @@ mod tests {
         assert!(TaskState::TranscriptionFailed.is_terminal_error());
         assert!(!TaskState::TranscribingLocal.is_terminal_error());
         assert!(TaskState::TranscriptionPaused.is_active());
+        // A stopped transcription is a settled state: it must never keep the
+        // desktop update (or a site switch) blocked.
+        assert!(!TaskState::TranscriptionStopped.is_active());
+        assert!(!TaskState::TranscriptionStopped.blocks_site_switch());
+        assert_eq!(
+            serde_json::to_value(TaskState::TranscriptionStopped).unwrap(),
+            "transcription_stopped"
+        );
         assert!(!TaskState::NoAudioDetected.is_terminal_error());
         assert!(!TaskState::NoAudioDetected.is_active());
         assert!(!TaskState::Idle.blocks_recording());
@@ -2302,6 +2417,62 @@ mod tests {
             .unwrap()
             .as_ref()
             .is_some_and(|map| map.contains_key(&record_path)));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_fingerprint_is_stable_when_unchanged_and_changes_on_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "snack-meeting-fp-{}",
+            super::unix_millis()
+        ));
+        let state_root = root.join("state");
+        let recordings_root = root.join("recordings");
+        fs::create_dir_all(state_root.join(super::TASKS_DIR_NAME)).unwrap();
+        let store = MeetingStore {
+            root: state_root.clone(),
+            default_recordings_root: recordings_root,
+        };
+
+        let fp_initial = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert!(fp_initial > 0 && fp_initial < (1u64 << 53));
+        assert_eq!(fp_initial, store.snapshot_fingerprint(Some("acct-a"), u64::MAX));
+        assert_ne!(fp_initial, store.snapshot_fingerprint(Some("acct-b"), u64::MAX));
+        assert_ne!(fp_initial, store.snapshot_fingerprint(Some("acct-a"), 128));
+
+        let mut task = MeetingTask::new("fp-rec".to_string(), "zh".to_string());
+        task.display_name = Some("标题1".to_string());
+        store.save_task_record(&task).unwrap();
+        let fp_after_create = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_ne!(fp_after_create, fp_initial);
+        assert_eq!(
+            fp_after_create,
+            store.snapshot_fingerprint(Some("acct-a"), u64::MAX)
+        );
+
+        task.display_name = Some("标题2-更长".to_string());
+        store.save_task_record(&task).unwrap();
+        let fp_after_update = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_ne!(fp_after_update, fp_after_create);
+
+        let transcript_file = root.join("transcript.txt");
+        fs::write(&transcript_file, "hello transcript").unwrap();
+        task.state = TaskState::TranscriptReady;
+        task.transcript_path = Some(transcript_file.to_string_lossy().into_owned());
+        store.save_task(&task).unwrap();
+        let fp_with_transcript = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_eq!(
+            fp_with_transcript,
+            store.snapshot_fingerprint(Some("acct-a"), u64::MAX)
+        );
+
+        fs::remove_file(&transcript_file).unwrap();
+        let fp_after_external_delete = store.snapshot_fingerprint(Some("acct-a"), u64::MAX);
+        assert_ne!(
+            fp_after_external_delete, fp_with_transcript,
+            "external deletion of transcript file must invalidate snapshot fingerprint"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
