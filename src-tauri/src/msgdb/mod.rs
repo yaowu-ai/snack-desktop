@@ -556,6 +556,8 @@ pub(crate) async fn handle_bridge_call(
             let req: ClearRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
             let is_drop = req.clear_scope.drop_db.unwrap_or(false);
+            let clear_kind = req.clear_scope.kind.clone();
+            let clear_conv = req.clear_scope.conv_id.clone();
             let res = manager
                 .execute(
                     &scope_key,
@@ -569,6 +571,17 @@ pub(crate) async fn handle_bridge_call(
                     cache.remove_scope_cache(&scope_key);
                 }
             }
+            crate::logging::write_app_log(
+                app,
+                "info",
+                "msgdb",
+                "Cleared local message store",
+                Some(&serde_json::json!({
+                    "dropDb": is_drop,
+                    "kind": clear_kind,
+                    "convId": clear_conv,
+                })),
+            );
             Ok(res)
         }
         "msgdb.stats" => {
@@ -609,7 +622,7 @@ pub(crate) async fn handle_bridge_call(
             cache.set_active_scope(&scope_key);
             let (resolved_url, cookie_token) =
                 media::resolve_remote_download_auth(window, &req.remote_url)?;
-            let res = cache
+            let res = match cache
                 .resolve_media(
                     &manager,
                     &scope_key,
@@ -619,7 +632,24 @@ pub(crate) async fn handle_bridge_call(
                     req.mime_type.as_deref(),
                     cookie_token,
                 )
-                .await?;
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    crate::logging::write_app_log(
+                        app,
+                        "warn",
+                        "msgdb.media",
+                        "Failed to resolve local media cache",
+                        Some(&serde_json::json!({
+                            "kind": req.kind,
+                            "hashPrefix": req.hash.chars().take(8).collect::<String>(),
+                            "errorCode": err.code,
+                        })),
+                    );
+                    return Err(err);
+                }
+            };
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
@@ -639,6 +669,19 @@ pub(crate) async fn handle_bridge_call(
             let res = cache
                 .clear(&manager, &scope_key, req.kinds, req.older_than_ms, req.all)
                 .await?;
+            if res.deleted_count > 0 {
+                crate::logging::write_app_log(
+                    app,
+                    "info",
+                    "msgdb.media",
+                    "Cleared local media cache",
+                    Some(&serde_json::json!({
+                        "deletedCount": res.deleted_count,
+                        "freedBytes": res.freed_bytes,
+                        "all": req.all,
+                    })),
+                );
+            }
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
@@ -1942,31 +1985,49 @@ mod tests {
                 .unwrap();
         }
 
-        // 用 v5 打开并验证平滑升级、localOpId 读写与清消息重置
+        // 用当前最新 schema 打开并验证平滑升级、localOpId / gaps 读写与清消息重置
         let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
-        assert!(recovered.is_none(), "v4 -> v5 should migrate cleanly");
+        assert!(recovered.is_none(), "v4 -> latest should migrate cleanly");
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, schema::SCHEMA_VERSION);
 
         let before = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(before.local_max_seq, 20);
         assert_eq!(before.local_op_id, None);
+        assert_eq!(before.gaps, None);
 
         set_meta(
             &mut conn,
             "conv_v4",
             ConvMetaPatch {
                 local_op_id: Some(Some("999999999999".to_string())),
+                gaps: Some(Some(vec![
+                    store::SeqGap {
+                        from_seq: 10,
+                        to_seq: 15,
+                    },
+                    store::SeqGap {
+                        from_seq: 16,
+                        to_seq: 19,
+                    },
+                ])),
                 ..Default::default()
             },
         )
         .unwrap();
         let updated = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(updated.local_op_id.as_deref(), Some("999999999999"));
+        assert_eq!(
+            updated.gaps,
+            Some(vec![store::SeqGap {
+                from_seq: 10,
+                to_seq: 19,
+            }])
+        );
 
-        // 仅清理消息缓存时重置 local_op_id，但保留草稿
+        // 仅清理消息缓存时重置 local_op_id 与 gaps，但保留草稿
         store::clear(
             &mut conn,
             &ClearScope {
@@ -1979,6 +2040,7 @@ mod tests {
         let after_clear = store::get_meta(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(after_clear.local_max_seq, 0);
         assert_eq!(after_clear.local_op_id, None);
+        assert_eq!(after_clear.gaps, None);
         let draft = store::get_draft(&conn, "conv_v4").unwrap().unwrap();
         assert_eq!(draft.plain_text, "keep-draft");
     }
@@ -2136,18 +2198,18 @@ mod tests {
 
     #[test]
     fn media_2gb_total_quota_and_85_percent_hysteresis_eviction() {
-        // 1. 校验 4 类多媒体配额总和严格等于 2 GB (2048 MB)
-        let total_quota = media::QUOTA_THUMB_BYTES
-            + media::QUOTA_COVER_BYTES
-            + media::QUOTA_IMAGE_BYTES
-            + media::QUOTA_VIDEO_BYTES;
-        assert_eq!(total_quota, 2 * 1024 * 1024 * 1024);
+        // 1. 校验共享多媒体与文件池总额严格等于 2 GB (2048 MB) 且 85% 滞回
+        assert_eq!(media::QUOTA_TOTAL_MEDIA_BYTES, 2 * 1024 * 1024 * 1024);
         assert_eq!(
-            store::default_media_target_bytes(media::QUOTA_VIDEO_BYTES),
-            (media::QUOTA_VIDEO_BYTES * 85) / 100
+            media::default_quota_for_kind("file"),
+            media::QUOTA_TOTAL_MEDIA_BYTES
+        );
+        assert_eq!(
+            store::default_media_target_bytes(media::QUOTA_TOTAL_MEDIA_BYTES),
+            (media::QUOTA_TOTAL_MEDIA_BYTES * 85) / 100
         );
 
-        // 2. 校验多媒体滞回淘汰：超出高水位后一次降至 85% 低水位，避免临界点频繁淘汰
+        // 2. 校验多媒体共享池滞回淘汰：超出高水位后一次降至低水位，且优先淘汰 file/video/image 软保护 thumb/cover
         let dir = TempDir::new().unwrap();
         let keys = MockKeyProvider::default();
         let scope_key = "e".repeat(32);
@@ -2156,34 +2218,66 @@ mod tests {
 
         let quota = 100u64;
         let target = 80u64;
-        for i in 1..=5u64 {
+        // 写入一个很老的 thumb（应受到软保护）以及 4 个 video/file，总计 100 == quota
+        let old_thumb = store::MediaEntry {
+            hash: format!("{:064x}", 1),
+            kind: "thumb".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            size: 20,
+            path: "/tmp/t1.jpg".to_string(),
+            last_access: 10,
+            ref_count: 1,
+        };
+        assert!(store::media_upsert_and_evict(&mut conn, &old_thumb, quota, Some(target))
+            .unwrap()
+            .is_empty());
+
+        for i in 2..=5u64 {
+            let is_file = i == 2;
             let entry = store::MediaEntry {
                 hash: format!("{:064x}", i),
-                kind: "video".to_string(),
-                mime_type: "video/mp4".to_string(),
+                kind: if is_file { "file" } else { "video" }.to_string(),
+                mime_type: if is_file {
+                    "application/pdf"
+                } else {
+                    "video/mp4"
+                }
+                .to_string(),
                 size: 20,
-                path: format!("/tmp/v{i}.mp4"),
+                path: if is_file {
+                    "/tmp/f2.pdf".to_string()
+                } else {
+                    format!("/tmp/v{i}.mp4")
+                },
                 last_access: (i * 100) as i64,
                 ref_count: 1,
             };
-            let evicted = store::media_upsert_and_evict(&mut conn, &entry, quota, Some(target)).unwrap();
+            let evicted =
+                store::media_upsert_and_evict(&mut conn, &entry, quota, Some(target)).unwrap();
             assert!(evicted.is_empty());
         }
-        // 此时 5 * 20 = 100 == quota，写入第 6 个（总计 120 > 100）应一次清理至 <= 80（删除最老的 2 个，保留 4 个 = 80）
+        // 写入第 6 个 file（总计 120 > 100）应一次清理至 <= 80：优先淘汰最老的 file/video（f2、v3），保留更老但受软保护的 thumb（t1）
         let sixth = store::MediaEntry {
             hash: format!("{:064x}", 6),
-            kind: "video".to_string(),
-            mime_type: "video/mp4".to_string(),
+            kind: "file".to_string(),
+            mime_type: "application/pdf".to_string(),
             size: 20,
-            path: "/tmp/v6.mp4".to_string(),
+            path: "/tmp/f6.pdf".to_string(),
             last_access: 600,
             ref_count: 1,
         };
-        let evicted = store::media_upsert_and_evict(&mut conn, &sixth, quota, Some(target)).unwrap();
-        assert_eq!(evicted, vec!["/tmp/v1.mp4".to_string(), "/tmp/v2.mp4".to_string()]);
+        let evicted =
+            store::media_upsert_and_evict(&mut conn, &sixth, quota, Some(target)).unwrap();
+        assert_eq!(
+            evicted,
+            vec!["/tmp/f2.pdf".to_string(), "/tmp/v3.mp4".to_string()]
+        );
         let mstats = store::media_stats(&conn).unwrap();
-        assert_eq!(mstats.video.count, 4);
-        assert_eq!(mstats.video.bytes, 80);
+        assert_eq!(mstats.thumb.count, 1);
+        assert_eq!(mstats.file.count, 1);
+        assert_eq!(mstats.file.bytes, 20);
+        assert_eq!(mstats.video.count, 2);
+        assert_eq!(mstats.total_bytes, 80);
 
         // 验证 get_capabilities 声明了 byte_eviction 能力位
         let caps = store::get_capabilities(&conn).unwrap();

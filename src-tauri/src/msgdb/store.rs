@@ -105,6 +105,13 @@ fn default_message_state() -> String {
     "completed".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SeqGap {
+    pub(crate) from_seq: i64,
+    pub(crate) to_seq: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConvMeta {
@@ -123,6 +130,8 @@ pub(crate) struct ConvMeta {
     pub(crate) legacy_min_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) local_op_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gaps: Option<Vec<SeqGap>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -141,6 +150,8 @@ pub(crate) struct ConvMetaPatch {
     pub(crate) legacy_min_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(crate) local_op_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) gaps: Option<Option<Vec<SeqGap>>>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -330,6 +341,8 @@ pub(crate) struct MediaStats {
     pub(crate) image: MediaKindStats,
     pub(crate) cover: MediaKindStats,
     pub(crate) video: MediaKindStats,
+    #[serde(default)]
+    pub(crate) file: MediaKindStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1500,15 +1513,56 @@ fn recompute_conv_bounds_in_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(StoreError::from_sqlite)?;
-    tx.execute(
-        "UPDATE conv_meta SET local_min_seq = ?2, local_max_seq = ?3 WHERE conv_id = ?1",
-        params![conv_id, min_seq.unwrap_or(0), max_seq.unwrap_or(0)],
-    )
-    .map_err(StoreError::from_sqlite)?;
+    if min_seq.is_none() {
+        tx.execute(
+            "UPDATE conv_meta SET local_min_seq = 0, local_max_seq = 0, gaps_json = NULL WHERE conv_id = ?1",
+            params![conv_id],
+        )
+        .map_err(StoreError::from_sqlite)?;
+    } else {
+        tx.execute(
+            "UPDATE conv_meta SET local_min_seq = ?2, local_max_seq = ?3 WHERE conv_id = ?1",
+            params![conv_id, min_seq.unwrap_or(0), max_seq.unwrap_or(0)],
+        )
+        .map_err(StoreError::from_sqlite)?;
+    }
     Ok(())
 }
 
+fn normalize_seq_gaps(raw: Vec<SeqGap>) -> Option<Vec<SeqGap>> {
+    let mut valid: Vec<SeqGap> = raw
+        .into_iter()
+        .filter(|g| g.from_seq >= 1 && g.to_seq >= g.from_seq)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by_key(|g| (g.from_seq, g.to_seq));
+    let mut merged: Vec<SeqGap> = Vec::with_capacity(valid.len());
+    for gap in valid {
+        if let Some(last) = merged.last_mut() {
+            if gap.from_seq <= last.to_seq.saturating_add(1) {
+                last.to_seq = last.to_seq.max(gap.to_seq);
+                continue;
+            }
+        }
+        merged.push(gap);
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+fn parse_gaps_json(raw: Option<String>) -> Option<Vec<SeqGap>> {
+    let text = raw?;
+    let parsed: Vec<SeqGap> = serde_json::from_str(&text).ok()?;
+    normalize_seq_gaps(parsed)
+}
+
 fn row_to_conv_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConvMeta> {
+    let gaps_raw: Option<String> = row.get(10)?;
     Ok(ConvMeta {
         conv_id: row.get(0)?,
         kind: row.get(1)?,
@@ -1520,13 +1574,14 @@ fn row_to_conv_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConvMeta> {
         last_read_seq: row.get(7)?,
         legacy_min_id: row.get(8)?,
         local_op_id: row.get(9)?,
+        gaps: parse_gaps_json(gaps_raw),
     })
 }
 
 pub(crate) fn get_meta(conn: &Connection, conv_id: &str) -> Result<Option<ConvMeta>, StoreError> {
     conn.query_row(
         "SELECT conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-                last_access, last_read_seq, legacy_min_id, local_op_id
+                last_access, last_read_seq, legacy_min_id, local_op_id, gaps_json
          FROM conv_meta
          WHERE conv_id = ?1",
         params![conv_id],
@@ -1555,7 +1610,7 @@ fn upsert_meta_in_tx(
     let current = tx
         .query_row(
             "SELECT conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-                    last_access, last_read_seq, legacy_min_id, local_op_id
+                    last_access, last_read_seq, legacy_min_id, local_op_id, gaps_json
              FROM conv_meta
              WHERE conv_id = ?1",
             params![conv_id],
@@ -1610,12 +1665,23 @@ fn upsert_meta_in_tx(
         Some(_) => None,
         None => current.as_ref().and_then(|c| c.local_op_id.clone()),
     };
+    let gaps = match patch.gaps {
+        Some(Some(list)) => normalize_seq_gaps(list),
+        Some(None) => None,
+        None => current.as_ref().and_then(|c| c.gaps.clone()),
+    };
+    let gaps_json = match gaps {
+        Some(ref list) if !list.is_empty() => {
+            Some(serde_json::to_string(list).map_err(|e| StoreError::new("SERIALIZATION_FAILED", e.to_string()))?)
+        }
+        _ => None,
+    };
 
     tx.execute(
         "INSERT OR REPLACE INTO conv_meta (
             conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older,
-            last_access, last_read_seq, legacy_min_id, local_op_id
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            last_access, last_read_seq, legacy_min_id, local_op_id, gaps_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             conv_id,
             kind,
@@ -1627,6 +1693,7 @@ fn upsert_meta_in_tx(
             last_read_seq,
             legacy_min_id,
             local_op_id,
+            gaps_json,
         ],
     )
     .map_err(StoreError::from_sqlite)?;
@@ -2007,7 +2074,7 @@ fn evict_by_bytes(
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2228,7 +2295,7 @@ fn evict_by_count(conn: &mut Connection, policy: &EvictionPolicy) -> Result<(), 
         total = total.saturating_sub(count);
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2246,7 +2313,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2256,7 +2323,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL",
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL",
             [],
         )
         .map_err(StoreError::from_sqlite)?;
@@ -2360,7 +2427,7 @@ pub(crate) fn purge_expired_conversations(
             .map_err(StoreError::from_sqlite)?;
         tx.execute(
             "UPDATE conv_meta
-             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL
+             SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
              WHERE conv_id = ?1",
             params![conv_id],
         )
@@ -2415,8 +2482,10 @@ pub(crate) fn media_touch(
     Ok(())
 }
 
-/// 写入或更新媒体缓存记录，并在超出该 kind 配额时执行高低水位滞回 LRU 淘汰
-/// （优先淘汰 ref_count = 0，再按 last_access 升序，清理至 target_bytes 以下）。
+/// 写入或更新媒体缓存记录，并在超出共享全局配额（默认 2 GB）时执行高低水位滞回 LRU 淘汰：
+/// 1. 优先淘汰所有类别中 ref_count <= 0 的孤儿记录（按 last_access 升序）；
+/// 2. 其次在共享池中按 last_access 升序淘汰 file / video / image；
+/// 3. 最后仅在仍高于低水位时才淘汰 thumb / cover（保护列表缩略图与封面流畅体验）。
 /// 返回需要从磁盘物理删除的文件路径列表。
 pub(crate) fn media_upsert_and_evict(
     conn: &mut Connection,
@@ -2447,11 +2516,9 @@ pub(crate) fn media_upsert_and_evict(
     .map_err(StoreError::from_sqlite)?;
 
     let mut total_bytes: u64 = tx
-        .query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM media WHERE kind = ?1",
-            params![entry.kind],
-            |row| row.get::<_, i64>(0),
-        )
+        .query_row("SELECT COALESCE(SUM(size), 0) FROM media", [], |row| {
+            row.get::<_, i64>(0)
+        })
         .map_err(StoreError::from_sqlite)?
         .max(0) as u64;
 
@@ -2461,22 +2528,28 @@ pub(crate) fn media_upsert_and_evict(
 
     let mut evicted_paths = Vec::new();
     if quota_bytes > 0 && total_bytes > quota_bytes {
-        // 优先淘汰 ref_count = 0 的孤儿记录，仍超限时按 last_access 升序淘汰最久未读记录；不淘汰刚写入的当前条目
-        let candidates: Vec<(String, u64, String)> = {
+        // 共享 2 GB 池淘汰顺序：孤儿(0) -> 大媒体与文件(1: file/video/image) -> 缩略图与封面(2: thumb/cover)；不淘汰刚写入的当前条目
+        let candidates: Vec<(String, String, u64, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT hash, size, path
+                    "SELECT hash, kind, size, path
                      FROM media
-                     WHERE kind = ?1 AND hash != ?2
-                     ORDER BY CASE WHEN ref_count <= 0 THEN 0 ELSE 1 END ASC, last_access ASC",
+                     WHERE NOT (hash = ?1 AND kind = ?2)
+                     ORDER BY
+                        CASE WHEN ref_count <= 0 THEN 0
+                             WHEN kind IN ('thumb', 'cover') THEN 2
+                             ELSE 1
+                        END ASC,
+                        last_access ASC",
                 )
                 .map_err(StoreError::from_sqlite)?;
             let iter = stmt
-                .query_map(params![entry.kind, entry.hash], |row| {
+                .query_map(params![entry.hash, entry.kind], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?.max(0) as u64,
-                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                        row.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(StoreError::from_sqlite)?;
@@ -2484,13 +2557,13 @@ pub(crate) fn media_upsert_and_evict(
                 .map_err(StoreError::from_sqlite)?
         };
 
-        for (cand_hash, cand_size, cand_path) in candidates {
+        for (cand_hash, cand_kind, cand_size, cand_path) in candidates {
             if total_bytes <= effective_target {
                 break;
             }
             tx.execute(
                 "DELETE FROM media WHERE hash = ?1 AND kind = ?2",
-                params![cand_hash, entry.kind],
+                params![cand_hash, cand_kind],
             )
             .map_err(StoreError::from_sqlite)?;
             total_bytes = total_bytes.saturating_sub(cand_size);
@@ -2526,6 +2599,7 @@ pub(crate) fn media_stats(conn: &Connection) -> Result<MediaStats, StoreError> {
             "image" => result.image = MediaKindStats { count, bytes },
             "cover" => result.cover = MediaKindStats { count, bytes },
             "video" => result.video = MediaKindStats { count, bytes },
+            "file" => result.file = MediaKindStats { count, bytes },
             _ => {}
         }
     }

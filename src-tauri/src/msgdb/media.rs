@@ -21,13 +21,12 @@ use super::MsgDbManager;
 
 pub(crate) const MEDIA_CACHE_SCHEME: &str = "snack-media-cache";
 
-pub(crate) const QUOTA_THUMB_BYTES: u64 = 128 * 1024 * 1024;
-pub(crate) const QUOTA_COVER_BYTES: u64 = 128 * 1024 * 1024;
-pub(crate) const QUOTA_IMAGE_BYTES: u64 = 640 * 1024 * 1024;
-pub(crate) const QUOTA_VIDEO_BYTES: u64 = 1152 * 1024 * 1024;
+/// 全局多媒体与已打开文件共享缓存池上限（2 GB），85% 滞回低水位。
+pub(crate) const QUOTA_TOTAL_MEDIA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DOWNLOAD_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DOWNLOAD_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DOWNLOAD_IMAGE_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -407,10 +406,10 @@ impl MediaCacheManager {
             rand::random::<u64>()
         );
         let tmp_path = dir.join(tmp_name);
-        let max_bytes = if kind == "video" {
-            MAX_DOWNLOAD_VIDEO_BYTES
-        } else {
-            MAX_DOWNLOAD_IMAGE_BYTES
+        let max_bytes = match kind {
+            "video" => MAX_DOWNLOAD_VIDEO_BYTES,
+            "file" => MAX_DOWNLOAD_FILE_BYTES,
+            _ => MAX_DOWNLOAD_IMAGE_BYTES,
         };
 
         let downloaded = match self
@@ -648,14 +647,8 @@ pub(crate) fn resolve_media_cache_root(app: &AppHandle) -> PathBuf {
     std::env::temp_dir().join("snack").join("msg-media")
 }
 
-pub(crate) fn default_quota_for_kind(kind: &str) -> u64 {
-    match kind {
-        "thumb" => QUOTA_THUMB_BYTES,
-        "cover" => QUOTA_COVER_BYTES,
-        "image" => QUOTA_IMAGE_BYTES,
-        "video" => QUOTA_VIDEO_BYTES,
-        _ => QUOTA_IMAGE_BYTES,
-    }
+pub(crate) fn default_quota_for_kind(_kind: &str) -> u64 {
+    QUOTA_TOTAL_MEDIA_BYTES
 }
 
 pub(crate) fn is_valid_scope_key(scope_key: &str) -> bool {
@@ -679,9 +672,10 @@ pub(crate) fn validate_media_kind(kind: &str) -> Result<&'static str, StoreError
         "image" => Ok("image"),
         "cover" => Ok("cover"),
         "video" => Ok("video"),
+        "file" => Ok("file"),
         _ => Err(StoreError::new(
             "INVALID_MEDIA_KIND",
-            "media kind must be thumb, image, cover, or video",
+            "media kind must be thumb, image, cover, video, or file",
         )),
     }
 }
@@ -992,6 +986,7 @@ fn parse_local_file_path(raw: &str) -> Result<PathBuf, StoreError> {
 fn default_mime_for_kind(kind: &str) -> &'static str {
     match kind {
         "video" => "video/mp4",
+        "file" => "application/octet-stream",
         _ => "image/jpeg",
     }
 }
@@ -1003,17 +998,37 @@ fn ext_for_mime(mime: &str, kind: &str) -> &'static str {
         "image/gif" => "gif",
         "image/heic" => "heic",
         "image/heif" => "heif",
+        "image/svg+xml" => "svg",
         "image/jpeg" | "image/jpg" => "jpg",
         "video/mp4" => "mp4",
         "video/quicktime" => "mov",
         "video/webm" => "webm",
-        _ => {
-            if kind == "video" {
-                "mp4"
-            } else {
-                "jpg"
-            }
-        }
+        "application/pdf" => "pdf",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "application/zip" | "application/x-zip-compressed" => "zip",
+        "application/gzip" => "gz",
+        "application/x-7z-compressed" => "7z",
+        "application/vnd.rar" | "application/x-rar-compressed" => "rar",
+        "audio/mpeg" => "mp3",
+        "audio/wav" => "wav",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/ogg" => "ogg",
+        _ => match kind {
+            "video" => "mp4",
+            "file" => "bin",
+            _ => "jpg",
+        },
     }
 }
 
@@ -1024,10 +1039,32 @@ fn mime_for_ext(ext: &str, kind: &str) -> &'static str {
         "gif" => "image/gif",
         "heic" => "image/heic",
         "heif" => "image/heif",
+        "svg" => "image/svg+xml",
         "jpg" | "jpeg" => "image/jpeg",
         "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
         _ => default_mime_for_kind(kind),
     }
 }
