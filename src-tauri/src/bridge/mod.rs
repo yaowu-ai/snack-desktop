@@ -310,6 +310,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn msgdb_search_requires_contract_sixteen() {
+        for method in ["msgdb.searchMessages", "msgdb.getSearchIndexStatus"] {
+            let request = probe(method, 16, 1);
+            let old = resolve_probe_for_revision(&request, 15);
+            assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+            assert_eq!(old.current_contract_revision, 15);
+            assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+            assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+            assert_eq!(
+                resolve_probe(&probe(method, 16, 2)).status,
+                BridgeProbeStatus::Unsupported
+            );
+        }
+    }
+
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {
         BridgeProbeRequest {
             method: method.to_string(),
