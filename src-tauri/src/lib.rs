@@ -4,6 +4,7 @@ mod bridge;
 mod chat_video;
 mod commands;
 mod constants;
+mod custom_emoji;
 mod desktop_chrome;
 mod download;
 mod file_preview;
@@ -20,6 +21,7 @@ mod windows_notification;
 mod notification_permission;
 mod platform;
 mod record_import;
+mod screenshot;
 mod site;
 mod startup_recovery;
 mod system_idle;
@@ -57,6 +59,9 @@ pub fn run() {
         })
         .register_uri_scheme_protocol(desktop_chrome::FALLBACK_SCHEME, |ctx, request| {
             desktop_chrome::handle_fallback_request(ctx.app_handle(), request)
+        })
+        .register_uri_scheme_protocol(screenshot::SCREENSHOT_OVERLAY_SCHEME, |ctx, request| {
+            screenshot::handle_protocol_request(ctx.app_handle(), ctx.webview_label(), request)
         })
         .register_asynchronous_uri_scheme_protocol(
             media_preview::MEDIA_PREVIEW_SCHEME,
@@ -108,6 +113,10 @@ pub fn run() {
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,
             media_preview::media_preview_report_dimensions,
+            media_preview::media_preview_add_custom_emoji,
+            screenshot::screenshot_get_state,
+            screenshot::screenshot_confirm,
+            screenshot::screenshot_cancel,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,
@@ -184,6 +193,7 @@ pub fn run() {
             system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
+            screenshot::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;
             logging::write_app_log(

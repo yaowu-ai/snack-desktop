@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Snack Screenshot</title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    cursor: crosshair;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+  }
+  #hint {
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.82);
+    color: #f8fafc;
+    font-size: 12px;
+    letter-spacing: 0.01em;
+    pointer-events: none;
+    z-index: 30;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+  #size-badge {
+    position: fixed;
+    display: none;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(15, 23, 42, 0.85);
+    color: #f8fafc;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    z-index: 25;
+  }
+  #toolbar {
+    position: fixed;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: rgba(24, 24, 27, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    z-index: 40;
+    cursor: default;
+  }
+  .tool-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #e2e8f0;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .tool-btn:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+  .tool-btn.active { background: rgba(254, 114, 10, 0.26); color: #ff9f5a; }
+  .tool-btn.confirm { background: #fe720a; color: #ffffff; padding: 0 10px; font-weight: 500; }
+  .tool-btn.confirm:hover { background: #ea6506; }
+  .tool-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .tool-btn svg {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .divider {
+    width: 1px;
+    height: 18px;
+    margin: 0 3px;
+    background: rgba(255, 255, 255, 0.16);
+  }
+  .color-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    padding: 0;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.1s ease;
+  }
+  .color-dot.active { border-color: #ffffff; transform: scale(1.12); }
+  .width-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .width-btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .width-btn.active { background: rgba(254, 114, 10, 0.26); }
+  .width-dot {
+    border-radius: 999px;
+    background: #f8fafc;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="canvas"></canvas>
+  <div id="hint">拖拽框选截图区域 · Esc 取消 · Enter 确认</div>
+  <div id="size-badge"></div>
+  <div id="toolbar" role="toolbar" aria-label="截图工具栏">
+    <button type="button" class="tool-btn" data-tool="rect" title="矩形">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1.5"/></svg>
+    </button>
+    <button type="button" class="tool-btn" data-tool="arrow" title="箭头">
+      <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="19" y2="5"/><polyline points="10 5 19 5 19 14"/></svg>
+    </button>
+    <button type="button" class="tool-btn" data-tool="brush" title="画笔">
+      <svg viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+    </button>
+    <button type="button" class="tool-btn" data-tool="mosaic" title="马赛克">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><rect x="15" y="15" width="6" height="6"/></svg>
+    </button>
+    <div class="divider"></div>
+    <button type="button" class="color-dot active" data-color="#ef4444" style="background:#ef4444" title="红色"></button>
+    <button type="button" class="color-dot" data-color="#f97316" style="background:#f97316" title="橙色"></button>
+    <button type="button" class="color-dot" data-color="#eab308" style="background:#eab308" title="黄色"></button>
+    <button type="button" class="color-dot" data-color="#22c55e" style="background:#22c55e" title="绿色"></button>
+    <button type="button" class="color-dot" data-color="#3b82f6" style="background:#3b82f6" title="蓝色"></button>
+    <button type="button" class="color-dot" data-color="#ffffff" style="background:#ffffff" title="白色"></button>
+    <div class="divider"></div>
+    <button type="button" class="width-btn" data-width="2" title="细"><span class="width-dot" style="width:4px;height:4px"></span></button>
+    <button type="button" class="width-btn active" data-width="4" title="中"><span class="width-dot" style="width:7px;height:7px"></span></button>
+    <button type="button" class="width-btn" data-width="8" title="粗"><span class="width-dot" style="width:11px;height:11px"></span></button>
+    <div class="divider"></div>
+    <button type="button" class="tool-btn" id="btn-undo" title="撤销 (Ctrl/Cmd+Z)" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+    </button>
+    <button type="button" class="tool-btn" id="btn-cancel" title="取消 (Esc)">
+      <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+    <button type="button" class="tool-btn confirm" id="btn-confirm" title="确认 (Enter)">完成</button>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+  const hint = document.getElementById('hint');
+  const sizeBadge = document.getElementById('size-badge');
+  const toolbar = document.getElementById('toolbar');
+  const btnUndo = document.getElementById('btn-undo');
+  const btnCancel = document.getElementById('btn-cancel');
+  const btnConfirm = document.getElementById('btn-confirm');
+
+  const HANDLE_SIZE = 8;
+  const MIN_SEL = 4;
+
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = window.devicePixelRatio || 1;
+  let sourceImage = null;
+  let sourceOffscreen = null;
+  let sourceCtx = null;
+
+  // Selection rectangle in CSS coordinates
+  let sel = null;
+  // Interaction mode: null | 'select' | 'move' | 'resize' | 'draw'
+  let mode = null;
+  let resizeHandle = null;
+  let dragStart = null;
+  let dragOrigSel = null;
+
+  // Annotation state
+  let activeTool = null; // null | 'rect' | 'arrow' | 'brush' | 'mosaic'
+  let activeColor = '#ef4444';
+  let activeWidth = 4;
+  let annotations = [];
+  let draftAnnotation = null;
+  let submitting = false;
+
+  function invoke(cmd, args) {
+    return window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke
+      ? window.__TAURI_INTERNALS__.invoke(cmd, args || {})
+      : Promise.resolve();
+  }
+
+  function resizeCanvas() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(viewW * dpr));
+    canvas.height = Math.max(1, Math.round(viewH * dpr));
+    render();
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function normalizeRect(x1, y1, x2, y2) {
+    const left = clamp(Math.min(x1, x2), 0, viewW);
+    const top = clamp(Math.min(y1, y2), 0, viewH);
+    const right = clamp(Math.max(x1, x2), 0, viewW);
+    const bottom = clamp(Math.max(y1, y2), 0, viewH);
+    return { x: left, y: top, w: right - left, h: bottom - top };
+  }
+
+  function getHandles(r) {
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
+    return [
+      { id: 'nw', x: r.x, y: r.y, cursor: 'nwse-resize' },
+      { id: 'n', x: cx, y: r.y, cursor: 'ns-resize' },
+      { id: 'ne', x: r.x + r.w, y: r.y, cursor: 'nesw-resize' },
+      { id: 'e', x: r.x + r.w, y: cy, cursor: 'ew-resize' },
+      { id: 'se', x: r.x + r.w, y: r.y + r.h, cursor: 'nwse-resize' },
+      { id: 's', x: cx, y: r.y + r.h, cursor: 'ns-resize' },
+      { id: 'sw', x: r.x, y: r.y + r.h, cursor: 'nesw-resize' },
+      { id: 'w', x: r.x, y: cy, cursor: 'ew-resize' },
+    ];
+  }
+
+  function hitHandle(px, py) {
+    if (!sel) return null;
+    for (const h of getHandles(sel)) {
+      if (Math.abs(px - h.x) <= HANDLE_SIZE && Math.abs(py - h.y) <= HANDLE_SIZE) {
+        return h;
+      }
+    }
+    return null;
+  }
+
+  function pointInRect(px, py, r) {
+    return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+  }
+
+  function drawAnnotation(targetCtx, item, scaleX, scaleY, offsetX, offsetY, srcImgCtx) {
+    const sx = (x) => (x - offsetX) * scaleX;
+    const sy = (y) => (y - offsetY) * scaleY;
+    const avgScale = (scaleX + scaleY) * 0.5;
+    targetCtx.save();
+    if (item.tool === 'rect') {
+      targetCtx.strokeStyle = item.color;
+      targetCtx.lineWidth = item.width * avgScale;
+      targetCtx.lineJoin = 'miter';
+      const x = Math.min(item.x1, item.x2);
+      const y = Math.min(item.y1, item.y2);
+      const w = Math.abs(item.x2 - item.x1);
+      const h = Math.abs(item.y2 - item.y1);
+      targetCtx.strokeRect(sx(x), sy(y), w * scaleX, h * scaleY);
+    } else if (item.tool === 'arrow') {
+      const x1 = sx(item.x1), y1 = sy(item.y1);
+      const x2 = sx(item.x2), y2 = sy(item.y2);
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      const headLen = Math.max(12, item.width * 3.5) * avgScale;
+      const lineEndX = x2 - Math.cos(angle) * headLen * 0.65;
+      const lineEndY = y2 - Math.sin(angle) * headLen * 0.65;
+      targetCtx.strokeStyle = item.color;
+      targetCtx.fillStyle = item.color;
+      targetCtx.lineWidth = item.width * avgScale;
+      targetCtx.lineCap = 'round';
+      targetCtx.beginPath();
+      targetCtx.moveTo(x1, y1);
+      targetCtx.lineTo(lineEndX, lineEndY);
+      targetCtx.stroke();
+      targetCtx.beginPath();
+      targetCtx.moveTo(x2, y2);
+      targetCtx.lineTo(x2 - headLen * Math.cos(angle - Math.PI / 6), y2 - headLen * Math.sin(angle - Math.PI / 6));
+      targetCtx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6));
+      targetCtx.closePath();
+      targetCtx.fill();
+    } else if (item.tool === 'brush') {
+      if (item.points.length < 2) { targetCtx.restore(); return; }
+      targetCtx.strokeStyle = item.color;
+      targetCtx.lineWidth = item.width * avgScale;
+      targetCtx.lineCap = 'round';
+      targetCtx.lineJoin = 'round';
+      targetCtx.beginPath();
+      targetCtx.moveTo(sx(item.points[0].x), sy(item.points[0].y));
+      for (let i = 1; i < item.points.length; i++) {
+        targetCtx.lineTo(sx(item.points[i].x), sy(item.points[i].y));
+      }
+      targetCtx.stroke();
+    } else if (item.tool === 'mosaic' && srcImgCtx && sourceOffscreen) {
+      const blockCss = Math.max(8, item.width * 2.5);
+      const radiusCss = Math.max(10, item.width * 2.5);
+      const visited = new Set();
+      const imgScaleX = sourceOffscreen.width / Math.max(1, viewW);
+      const imgScaleY = sourceOffscreen.height / Math.max(1, viewH);
+      for (const pt of item.points) {
+        const minGX = Math.floor((pt.x - radiusCss) / blockCss);
+        const maxGX = Math.floor((pt.x + radiusCss) / blockCss);
+        const minGY = Math.floor((pt.y - radiusCss) / blockCss);
+        const maxGY = Math.floor((pt.y + radiusCss) / blockCss);
+        for (let gx = minGX; gx <= maxGX; gx++) {
+          for (let gy = minGY; gy <= maxGY; gy++) {
+            const key = gx + ',' + gy;
+            if (visited.has(key)) continue;
+            visited.add(key);
+            const cellX = gx * blockCss;
+            const cellY = gy * blockCss;
+            const cx = cellX + blockCss * 0.5;
+            const cy = cellY + blockCss * 0.5;
+            if ((cx - pt.x) ** 2 + (cy - pt.y) ** 2 > radiusCss ** 2) continue;
+            const sampleX = clamp(Math.floor(cx * imgScaleX), 0, sourceOffscreen.width - 1);
+            const sampleY = clamp(Math.floor(cy * imgScaleY), 0, sourceOffscreen.height - 1);
+            const pixel = srcImgCtx.getImageData(sampleX, sampleY, 1, 1).data;
+            targetCtx.fillStyle = `rgb(${pixel[0]},${pixel[1]},${pixel[2]})`;
+            targetCtx.fillRect(
+              Math.floor(sx(cellX)),
+              Math.floor(sy(cellY)),
+              Math.ceil(blockCss * scaleX) + 1,
+              Math.ceil(blockCss * scaleY) + 1,
+            );
+          }
+        }
+      }
+    }
+    targetCtx.restore();
+  }
+
+  function updateToolbarAndBadge() {
+    btnUndo.disabled = annotations.length === 0;
+    if (!sel || sel.w < MIN_SEL || sel.h < MIN_SEL) {
+      sizeBadge.style.display = 'none';
+      toolbar.style.display = 'none';
+      hint.style.display = 'block';
+      return;
+    }
+    hint.style.display = 'none';
+    const imgScaleX = sourceImage ? sourceImage.naturalWidth / Math.max(1, viewW) : dpr;
+    const imgScaleY = sourceImage ? sourceImage.naturalHeight / Math.max(1, viewH) : dpr;
+    const pxW = Math.max(1, Math.round(sel.w * imgScaleX));
+    const pxH = Math.max(1, Math.round(sel.h * imgScaleY));
+    sizeBadge.textContent = `${pxW} × ${pxH}`;
+    sizeBadge.style.display = 'block';
+    const badgeTop = sel.y >= 28 ? sel.y - 26 : sel.y + 6;
+    sizeBadge.style.left = `${Math.max(6, Math.min(viewW - 96, sel.x))}px`;
+    sizeBadge.style.top = `${Math.max(6, badgeTop)}px`;
+
+    if (mode === 'select') {
+      toolbar.style.display = 'none';
+      return;
+    }
+    toolbar.style.display = 'flex';
+    const tbRect = toolbar.getBoundingClientRect();
+    const tbW = tbRect.width || 440;
+    const tbH = tbRect.height || 40;
+    let left = sel.x + sel.w - tbW;
+    if (left < 8) left = Math.max(8, sel.x);
+    if (left + tbW > viewW - 8) left = Math.max(8, viewW - tbW - 8);
+    let top = sel.y + sel.h + 10;
+    if (top + tbH > viewH - 8) {
+      top = sel.y - tbH - 10;
+    }
+    if (top < 8) top = Math.max(8, sel.y + sel.h - tbH - 10);
+    toolbar.style.left = `${Math.round(left)}px`;
+    toolbar.style.top = `${Math.round(top)}px`;
+  }
+
+  function render() {
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+
+    if (sourceImage) {
+      ctx.drawImage(sourceImage, 0, 0, viewW, viewH);
+    }
+
+    // Dim mask
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.fillRect(0, 0, viewW, viewH);
+
+    if (sel && sel.w >= MIN_SEL && sel.h >= MIN_SEL) {
+      // Reveal clear screenshot inside selection
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sel.x, sel.y, sel.w, sel.h);
+      ctx.clip();
+      if (sourceImage) {
+        ctx.drawImage(sourceImage, 0, 0, viewW, viewH);
+      }
+      for (const item of annotations) {
+        drawAnnotation(ctx, item, 1, 1, 0, 0, sourceCtx);
+      }
+      if (draftAnnotation) {
+        drawAnnotation(ctx, draftAnnotation, 1, 1, 0, 0, sourceCtx);
+      }
+      ctx.restore();
+
+      // Selection border
+      ctx.strokeStyle = '#fe720a';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(sel.x + 0.5, sel.y + 0.5, Math.max(0, sel.w - 1), Math.max(0, sel.h - 1));
+
+      // 8 resize handles
+      for (const h of getHandles(sel)) {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#fe720a';
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(h.x - HANDLE_SIZE / 2, h.y - HANDLE_SIZE / 2, HANDLE_SIZE, HANDLE_SIZE);
+        ctx.strokeRect(h.x - HANDLE_SIZE / 2, h.y - HANDLE_SIZE / 2, HANDLE_SIZE, HANDLE_SIZE);
+      }
+    }
+    ctx.restore();
+    updateToolbarAndBadge();
+  }
+
+  function setActiveTool(tool) {
+    activeTool = activeTool === tool ? null : tool;
+    document.querySelectorAll('[data-tool]').forEach((el) => {
+      el.classList.toggle('active', el.getAttribute('data-tool') === activeTool);
+    });
+    updateCursor(0, 0);
+  }
+
+  function updateCursor(px, py) {
+    if (!sel) {
+      document.body.style.cursor = 'crosshair';
+      return;
+    }
+    const handle = hitHandle(px, py);
+    if (handle) {
+      document.body.style.cursor = handle.cursor;
+      return;
+    }
+    if (pointInRect(px, py, sel)) {
+      document.body.style.cursor = activeTool ? 'crosshair' : 'move';
+      return;
+    }
+    document.body.style.cursor = 'crosshair';
+  }
+
+  function undo() {
+    if (annotations.length === 0) return;
+    annotations.pop();
+    render();
+  }
+
+  async function cancelCapture() {
+    if (submitting) return;
+    submitting = true;
+    await invoke('screenshot_cancel').catch(() => {});
+  }
+
+  async function confirmCapture() {
+    if (submitting || !sourceImage || !sel || sel.w < MIN_SEL || sel.h < MIN_SEL) return;
+    submitting = true;
+    try {
+      const scaleX = sourceImage.naturalWidth / Math.max(1, viewW);
+      const scaleY = sourceImage.naturalHeight / Math.max(1, viewH);
+      const cropX = Math.max(0, Math.round(sel.x * scaleX));
+      const cropY = Math.max(0, Math.round(sel.y * scaleY));
+      const cropW = Math.max(1, Math.min(sourceImage.naturalWidth - cropX, Math.round(sel.w * scaleX)));
+      const cropH = Math.max(1, Math.min(sourceImage.naturalHeight - cropY, Math.round(sel.h * scaleY)));
+
+      const out = document.createElement('canvas');
+      out.width = cropW;
+      out.height = cropH;
+      const outCtx = out.getContext('2d');
+      outCtx.drawImage(sourceImage, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+      for (const item of annotations) {
+        drawAnnotation(outCtx, item, scaleX, scaleY, sel.x, sel.y, sourceCtx);
+      }
+      const dataUrl = out.toDataURL('image/png');
+      const pngBase64 = dataUrl.replace(/^data:image\/png;base64,/, '');
+      await invoke('screenshot_confirm', { pngBase64, width: cropW, height: cropH });
+    } catch {
+      submitting = false;
+    }
+  }
+
+  // Toolbar bindings
+  document.querySelectorAll('[data-tool]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setActiveTool(btn.getAttribute('data-tool'));
+    });
+  });
+  document.querySelectorAll('[data-color]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      activeColor = btn.getAttribute('data-color');
+      document.querySelectorAll('[data-color]').forEach((el) => {
+        el.classList.toggle('active', el === btn);
+      });
+    });
+  });
+  document.querySelectorAll('[data-width]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      activeWidth = Number(btn.getAttribute('data-width')) || 4;
+      document.querySelectorAll('[data-width]').forEach((el) => {
+        el.classList.toggle('active', el === btn);
+      });
+    });
+  });
+  btnUndo.addEventListener('click', (e) => { e.stopPropagation(); undo(); });
+  btnCancel.addEventListener('click', (e) => { e.stopPropagation(); void cancelCapture(); });
+  btnConfirm.addEventListener('click', (e) => { e.stopPropagation(); void confirmCapture(); });
+  toolbar.addEventListener('mousedown', (e) => e.stopPropagation());
+
+  // Pointer interactions
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 2) {
+      e.preventDefault();
+      if (!sel) void cancelCapture();
+      return;
+    }
+    if (e.button !== 0 || submitting) return;
+    const px = e.clientX;
+    const py = e.clientY;
+
+    if (sel) {
+      const handle = hitHandle(px, py);
+      if (handle) {
+        mode = 'resize';
+        resizeHandle = handle.id;
+        dragStart = { x: px, y: py };
+        dragOrigSel = { ...sel };
+        return;
+      }
+      if (pointInRect(px, py, sel)) {
+        if (activeTool) {
+          mode = 'draw';
+          if (activeTool === 'brush' || activeTool === 'mosaic') {
+            draftAnnotation = { tool: activeTool, color: activeColor, width: activeWidth, points: [{ x: px, y: py }] };
+          } else {
+            draftAnnotation = { tool: activeTool, color: activeColor, width: activeWidth, x1: px, y1: py, x2: px, y2: py };
+          }
+          render();
+          return;
+        }
+        mode = 'move';
+        dragStart = { x: px, y: py };
+        dragOrigSel = { ...sel };
+        return;
+      }
+    }
+
+    // Start new selection
+    annotations = [];
+    draftAnnotation = null;
+    mode = 'select';
+    dragStart = { x: px, y: py };
+    sel = { x: px, y: py, w: 0, h: 0 };
+    render();
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    const px = clamp(e.clientX, 0, viewW);
+    const py = clamp(e.clientY, 0, viewH);
+    if (!mode) {
+      updateCursor(px, py);
+      return;
+    }
+    if (mode === 'select' && dragStart) {
+      sel = normalizeRect(dragStart.x, dragStart.y, px, py);
+      render();
+    } else if (mode === 'move' && dragStart && dragOrigSel) {
+      const dx = px - dragStart.x;
+      const dy = py - dragStart.y;
+      sel = {
+        x: clamp(dragOrigSel.x + dx, 0, viewW - dragOrigSel.w),
+        y: clamp(dragOrigSel.y + dy, 0, viewH - dragOrigSel.h),
+        w: dragOrigSel.w,
+        h: dragOrigSel.h,
+      };
+      render();
+    } else if (mode === 'resize' && dragOrigSel && resizeHandle) {
+      let left = dragOrigSel.x;
+      let top = dragOrigSel.y;
+      let right = dragOrigSel.x + dragOrigSel.w;
+      let bottom = dragOrigSel.y + dragOrigSel.h;
+      if (resizeHandle.includes('w')) left = px;
+      if (resizeHandle.includes('e')) right = px;
+      if (resizeHandle.includes('n')) top = py;
+      if (resizeHandle.includes('s')) bottom = py;
+      sel = normalizeRect(left, top, right, bottom);
+      render();
+    } else if (mode === 'draw' && draftAnnotation && sel) {
+      const cx = clamp(px, sel.x, sel.x + sel.w);
+      const cy = clamp(py, sel.y, sel.y + sel.h);
+      if (draftAnnotation.tool === 'brush' || draftAnnotation.tool === 'mosaic') {
+        draftAnnotation.points.push({ x: cx, y: cy });
+      } else {
+        draftAnnotation.x2 = cx;
+        draftAnnotation.y2 = cy;
+      }
+      render();
+    }
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!mode) return;
+    if (mode === 'select' && sel && (sel.w < MIN_SEL || sel.h < MIN_SEL)) {
+      sel = null;
+    }
+    if (mode === 'draw' && draftAnnotation) {
+      const valid =
+        draftAnnotation.tool === 'brush' || draftAnnotation.tool === 'mosaic'
+          ? draftAnnotation.points.length >= 2
+          : Math.abs(draftAnnotation.x2 - draftAnnotation.x1) >= 2 || Math.abs(draftAnnotation.y2 - draftAnnotation.y1) >= 2;
+      if (valid) annotations.push(draftAnnotation);
+      draftAnnotation = null;
+    }
+    mode = null;
+    resizeHandle = null;
+    dragStart = null;
+    dragOrigSel = null;
+    render();
+  });
+
+  canvas.addEventListener('dblclick', (e) => {
+    if (sel && pointInRect(e.clientX, e.clientY, sel) && !activeTool) {
+      void confirmCapture();
+    }
+  });
+
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void cancelCapture();
+      return;
+    }
+    if (e.key === 'Enter' && sel && sel.w >= MIN_SEL && sel.h >= MIN_SEL) {
+      e.preventDefault();
+      void confirmCapture();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      undo();
+    }
+  });
+
+  window.addEventListener('resize', resizeCanvas);
+
+  async function init() {
+    resizeCanvas();
+    const state = await invoke('screenshot_get_state');
+    if (!state || !state.imageUrl) {
+      await cancelCapture();
+      return;
+    }
+    if (state.labels) {
+      if (state.labels.hint) hint.textContent = state.labels.hint;
+      if (state.labels.confirm) btnConfirm.textContent = state.labels.confirm;
+      if (state.labels.undo) btnUndo.title = state.labels.undo;
+      if (state.labels.cancel) btnCancel.title = state.labels.cancel;
+    }
+    const img = new Image();
+    img.onload = () => {
+      sourceImage = img;
+      sourceOffscreen = document.createElement('canvas');
+      sourceOffscreen.width = img.naturalWidth;
+      sourceOffscreen.height = img.naturalHeight;
+      sourceCtx = sourceOffscreen.getContext('2d', { willReadFrequently: true });
+      sourceCtx.drawImage(img, 0, 0);
+      render();
+    };
+    img.onerror = () => {
+      void cancelCapture();
+    };
+    img.src = state.imageUrl;
+  }
+
+  void init();
+})();
+</script>
+</body>
+</html>

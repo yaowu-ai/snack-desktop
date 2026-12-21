@@ -452,6 +452,22 @@ const METHODS: &[BridgeMethodRegistration] = &[
         },
         handler: recording_overlay_sync_handler,
     },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "screenshot.capture",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: screenshot_capture_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "emoji.prepareCustom",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: emoji_prepare_custom_handler,
+    },
 ];
 
 fn msgdb_dispatch(
@@ -1153,13 +1169,60 @@ fn desktop_navigation_back_handler(ctx: BridgeContext, _payload: serde_json::Val
     })
 }
 
+fn screenshot_capture_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        validate_empty_payload(&payload)?;
+        let response = crate::screenshot::capture(context.app, context.window)
+            .await
+            .map_err(|(code, message)| BridgeHandlerError { code, message })?;
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
+fn emoji_prepare_custom_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: crate::custom_emoji::PrepareCustomEmojiRequest = parse_payload(payload)?;
+        let response = crate::custom_emoji::prepare_for_bridge(context.app, context.window, request)
+            .await
+            .map_err(|message| BridgeHandlerError {
+                code: "CUSTOM_EMOJI_PREPARE_FAILED",
+                message,
+            })?;
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 49);
+        assert_eq!(descriptors().len(), 55);
+        for v17_method in [
+            "desktop.site.list",
+            "desktop.site.switch",
+            "desktop.cache.clear",
+            "desktop.navigation.back",
+            "screenshot.capture",
+            "emoji.prepareCustom",
+        ] {
+            let reg = find(v17_method).expect(v17_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 17);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
         for v16_method in ["msgdb.searchMessages", "msgdb.getSearchIndexStatus"] {
             let reg = find(v16_method).expect(v16_method);
             assert_eq!(reg.descriptor.introduced_contract_revision, 16);

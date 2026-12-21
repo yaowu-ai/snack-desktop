@@ -54,6 +54,7 @@ tauri-plugin-process = "2.3.1"
 tauri-plugin-single-instance = { version = "2.4.3", features = ["deep-link"] }
 tauri-plugin-updater = "2.10.1"
 tokio = { version = "1", features = ["fs", "io-util", "time", "sync"] }
+xcap = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -63,7 +64,7 @@ libc = "0.2"
 objc2-app-kit = { version = "0.3.2", features = ["NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", features = ["NSString"] }
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString"] }
 screencapturekit = { version = "=1.5.4", features = ["macos_13_0"] }
 tar = "0.4"
 

@@ -11,7 +11,8 @@
           "media_preview_download",
           "media_preview_open_external",
           "media_preview_close",
-          "media_preview_report_dimensions"
+          "media_preview_report_dimensions",
+          "media_preview_add_custom_emoji"
         ],
         "deny": []
       }
