@@ -30,6 +30,38 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "desktop.site.list",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_site_list_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.site.switch",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_site_switch_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.cache.clear",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_cache_clear_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.navigation.back",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_navigation_back_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "updater.prefetch",
             introduced_contract_revision: 15,
             api_versions: &[1],
@@ -1053,6 +1085,72 @@ fn diagnostics_error(message: String) -> BridgeHandlerError {
         code: "DIAGNOSTICS_UNAVAILABLE",
         message,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSiteSwitchPayload {
+    site_key: crate::site::SiteKey,
+}
+
+fn desktop_site_list_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            Ok(crate::app_menu::list_site_options(&ctx.app))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = ctx;
+            Ok(serde_json::json!({ "sites": [], "currentKey": "yaowu", "canSwitch": false }))
+        }
+    })
+}
+
+fn desktop_site_switch_handler(ctx: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let parsed: DesktopSiteSwitchPayload =
+            serde_json::from_value(payload).map_err(|error| BridgeHandlerError {
+                code: "INVALID_PAYLOAD",
+                message: format!("invalid desktop.site.switch payload: {error}"),
+            })?;
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let app = ctx.app.clone();
+            let site = parsed.site_key;
+            std::thread::spawn(move || {
+                crate::app_menu::trigger_site_selection(&app, site);
+            });
+            Ok(serde_json::json!({ "switched": true }))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (ctx, parsed);
+            Ok(serde_json::json!({ "switched": false }))
+        }
+    })
+}
+
+fn desktop_cache_clear_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let app = ctx.app.clone();
+            std::thread::spawn(move || {
+                crate::app_menu::trigger_clear_cache(&app);
+            });
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = ctx;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn desktop_navigation_back_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        crate::navigation::navigate_back(&ctx.window);
+        Ok(serde_json::json!({ "ok": true }))
+    })
 }
 
 #[cfg(test)]

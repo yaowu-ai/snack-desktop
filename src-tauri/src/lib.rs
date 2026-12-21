@@ -4,6 +4,7 @@ mod bridge;
 mod chat_video;
 mod commands;
 mod constants;
+mod desktop_chrome;
 mod download;
 mod file_preview;
 mod i18n;
@@ -54,6 +55,9 @@ pub fn run() {
         .register_uri_scheme_protocol(meeting::overlay::OVERLAY_SCHEME, |ctx, request| {
             meeting::overlay::handle_overlay_request(ctx.app_handle(), ctx.webview_label(), request)
         })
+        .register_uri_scheme_protocol(desktop_chrome::FALLBACK_SCHEME, |ctx, request| {
+            desktop_chrome::handle_fallback_request(ctx.app_handle(), request)
+        })
         .register_asynchronous_uri_scheme_protocol(
             media_preview::MEDIA_PREVIEW_SCHEME,
             |ctx, request, responder| {
@@ -95,6 +99,7 @@ pub fn run() {
             bridge::bridge_info,
             bridge::bridge_probe,
             bridge::bridge_update,
+            desktop_chrome::open_desktop_quick_menu,
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
@@ -224,10 +229,11 @@ pub fn run() {
             let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
             let page_load_recovery = startup_recovery.clone();
 
-            let window = WebviewWindowBuilder::from_config(app, &window_config)?
+            let mut window_builder = WebviewWindowBuilder::from_config(app, &window_config)?
                 .visible(false)
                 .user_agent(&user_agent)
                 .initialization_script(web_runtime_recovery::initialization_script())
+                .initialization_script(desktop_chrome::initialization_script())
                 .initialization_script(
                     "Object.defineProperty(window, 'snackImageWindowV1', { value: true });",
                 )
@@ -259,8 +265,20 @@ pub fn run() {
                         );
                         record_import::handle_page_load(&page_load_app_handle, &window);
                     }
-                })
-                .build()?;
+                });
+
+            #[cfg(target_os = "macos")]
+            {
+                window_builder = window_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+            #[cfg(windows)]
+            {
+                window_builder = window_builder.decorations(false);
+            }
+
+            let window = window_builder.build()?;
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;
