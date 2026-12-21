@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
@@ -20,9 +21,20 @@ const REQUIREMENTS: &str = include_str!("requirements.lock.txt");
 const STATE_FILE: &str = ".runtime-state.json";
 const LEGACY_READY_FILE: &str = ".requirements-installed";
 const PIP_LOG_FILE: &str = "pip-install.log";
+const PIP_DEBUG_LOG_FILE: &str = "pip-debug.log";
 const DEPENDENCY_CHECK_LOG_FILE: &str = "dependency-check.log";
 const PYTORCH_CPU_INDEX: &str = "https://download.pytorch.org/whl/cpu";
-const PIP_ATTEMPTS: u8 = 2;
+const PYPI_OFFICIAL_INDEX: &str = "https://pypi.org/simple";
+const PYPI_ALIYUN_INDEX: &str = "https://mirrors.aliyun.com/pypi/simple";
+const PYPI_TENCENT_INDEX: &str = "https://mirrors.cloud.tencent.com/pypi/simple";
+const PYPI_INDEX_CANDIDATES: &[&str] = &[
+    PYPI_ALIYUN_INDEX,
+    PYPI_TENCENT_INDEX,
+    PYPI_OFFICIAL_INDEX,
+];
+const INDEX_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PIP_REQUEST_TIMEOUT_SECS: &str = "20";
+const PIP_REQUEST_RETRIES: &str = "2";
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STALE_VENV_CLEANUP_ATTEMPTS: u8 = 12;
 const STALE_VENV_CLEANUP_INTERVAL: Duration = Duration::from_millis(500);
@@ -31,6 +43,7 @@ const PIP_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const DEPENDENCY_CHECK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_DIAGNOSTIC_LINES: usize = 120;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+const MAX_PIP_DEBUG_LINES: usize = 30;
 const PYTHON_INFO_SCRIPT: &str = concat!(
     "import json,platform,sys;",
     "print(json.dumps({'major':sys.version_info.major,'minor':sys.version_info.minor,",
@@ -52,6 +65,14 @@ const COMPATIBILITY_PATTERNS: &[&str] = &[
 ];
 const NETWORK_PATTERNS: &[&str] = &[
     "timed out",
+    "connecttimeouterror",
+    "readtimeouterror",
+    "newconnectionerror",
+    "max retries exceeded",
+    "connection error",
+    "connectionreseterror",
+    "remotedisconnected",
+    "protocolerror",
     "temporary failure in name resolution",
     "connection",
     "network is unreachable",
@@ -59,6 +80,24 @@ const NETWORK_PATTERNS: &[&str] = &[
     "certificate verify",
     "sslerror",
     "proxyerror",
+];
+const PIP_DEBUG_NETWORK_MARKERS: &[&str] = &[
+    "connection error",
+    "connecttimeouterror",
+    "readtimeouterror",
+    "newconnectionerror",
+    "max retries exceeded",
+    "timed out",
+    "sslerror",
+    "proxyerror",
+    "connectionreseterror",
+    "remotedisconnected",
+    "protocolerror",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "network is unreachable",
+    "certificate verify",
+    "retrying (",
 ];
 
 pub(crate) struct RuntimeSetup<'a> {
@@ -195,11 +234,11 @@ fn ensure_ready_inner(params: &RuntimeSetup<'_>) -> Result<PathBuf, RuntimeFailu
     fs::remove_file(params.runtime_dir.join(LEGACY_READY_FILE)).ok();
     let managed = locate_managed_python(params.app)?;
     let expected = expected_state(&managed);
-    if !environment_is_current(params.runtime_dir, &expected) {
+    if !environment_is_current(params.app, params.runtime_dir, &expected, &managed) {
         (params.on_stage)(RuntimeSetupStage::CreatingEnvironment);
         rebuild_environment(params.runtime_dir, &managed)?;
         (params.on_stage)(RuntimeSetupStage::InstallingDependencies);
-        install_dependencies(params.runtime_dir)?;
+        install_dependencies(params.app, params.runtime_dir)?;
         verify_dependencies(params.runtime_dir)?;
         write_state(params.runtime_dir, &expected)?;
     }
@@ -306,7 +345,12 @@ fn expected_state(managed: &ManagedPython) -> RuntimeState {
     }
 }
 
-fn environment_is_current(runtime_dir: &Path, expected: &RuntimeState) -> bool {
+fn environment_is_current(
+    app: &AppHandle,
+    runtime_dir: &Path,
+    expected: &RuntimeState,
+    managed: &ManagedPython,
+) -> bool {
     let state_path = runtime_dir.join(STATE_FILE);
     let Ok(bytes) = fs::read(state_path) else {
         return false;
@@ -317,10 +361,88 @@ fn environment_is_current(runtime_dir: &Path, expected: &RuntimeState) -> bool {
     if &saved != expected {
         return false;
     }
+    if venv_is_healthy(runtime_dir) {
+        return true;
+    }
+    // Upgrading from a single-arch bundle to the universal bundle (or moving the
+    // app bundle) changes the bundled Python path referenced by `pyvenv.cfg`.
+    // Repair `pyvenv.cfg` in place when the runtime identity and lock match so
+    // existing installs do not have to re-download all dependencies.
+    if repair_venv_base_python(runtime_dir, managed) && venv_is_healthy(runtime_dir) {
+        crate::logging::write_app_log(
+            app,
+            "info",
+            "meeting-model",
+            "repaired local Python venv path after app layout change",
+            Some(&serde_json::json!({
+                "runtimeId": RUNTIME_ID,
+                "managedPython": managed.executable.display().to_string(),
+            })),
+        );
+        return true;
+    }
+    false
+}
+
+fn venv_is_healthy(runtime_dir: &Path) -> bool {
     inspect_python(&venv_python(runtime_dir))
         .and_then(|info| validate_python_info(&info))
         .is_ok()
         && dependencies_import(runtime_dir)
+}
+
+fn repair_venv_base_python(runtime_dir: &Path, managed: &ManagedPython) -> bool {
+    if !venv_python(runtime_dir).is_file() {
+        return false;
+    }
+    let cfg_path = runtime_dir.join("venv").join("pyvenv.cfg");
+    let Ok(content) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Some(updated) = rewrite_pyvenv_cfg(&content, &managed.executable) else {
+        return false;
+    };
+    let temporary = runtime_dir
+        .join("venv")
+        .join(format!("pyvenv.cfg.{}.tmp", std::process::id()));
+    if fs::write(&temporary, updated.as_bytes()).is_err() {
+        return false;
+    }
+    if fs::rename(&temporary, &cfg_path).is_err() {
+        // Windows `rename` fails when the destination exists; remove and retry.
+        fs::remove_file(&cfg_path).ok();
+        if fs::rename(&temporary, &cfg_path).is_err() {
+            fs::remove_file(&temporary).ok();
+            return false;
+        }
+    }
+    true
+}
+
+fn rewrite_pyvenv_cfg(content: &str, managed_executable: &Path) -> Option<String> {
+    let home = managed_executable.parent()?.to_string_lossy();
+    let executable = managed_executable.to_string_lossy();
+    let mut changed = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        let trimmed_line = line.trim_end_matches('\r');
+        if let Some((key, _)) = trimmed_line.split_once('=') {
+            let rewritten = match key.trim() {
+                "home" => Some(format!("home = {home}")),
+                "executable" => Some(format!("executable = {executable}")),
+                _ => None,
+            };
+            if let Some(replacement) = rewritten {
+                if trimmed_line != replacement {
+                    changed = true;
+                }
+                lines.push(replacement);
+                continue;
+            }
+        }
+        lines.push(trimmed_line.to_string());
+    }
+    changed.then(|| format!("{}\n", lines.join("\n")))
 }
 
 fn dependencies_import(runtime_dir: &Path) -> bool {
@@ -371,27 +493,147 @@ fn rebuild_environment(runtime_dir: &Path, managed: &ManagedPython) -> Result<()
     Err(failure_from_outcome(outcome, 1))
 }
 
-fn install_dependencies(runtime_dir: &Path) -> Result<(), RuntimeFailure> {
-    for attempt in 1..=PIP_ATTEMPTS {
-        let outcome = run_pip(runtime_dir)?;
+fn install_dependencies(app: &AppHandle, runtime_dir: &Path) -> Result<(), RuntimeFailure> {
+    let indexes = resolve_pip_indexes();
+    let mut last_failure = None;
+    for (offset, index_url) in indexes.iter().enumerate() {
+        let attempt = u8::try_from(offset + 1).unwrap_or(u8::MAX);
+        crate::logging::write_app_log(
+            app,
+            "info",
+            "meeting-model",
+            "installing local Python dependencies",
+            Some(&serde_json::json!({
+                "attempt": attempt,
+                "indexUrl": sanitize_url_token(index_url),
+            })),
+        );
+        let outcome = run_pip(runtime_dir, index_url)?;
         if outcome.success {
             return Ok(());
         }
         let failure = failure_from_outcome(outcome, attempt);
-        if attempt == PIP_ATTEMPTS || !is_retryable(failure.category) {
+        let should_fallback = should_try_next_index(failure.category) && offset + 1 < indexes.len();
+        if !should_fallback {
             return Err(failure);
         }
-        thread::sleep(Duration::from_secs(1 << attempt));
+        crate::logging::write_app_log(
+            app,
+            "warn",
+            "meeting-model",
+            "local Python dependency install failed; falling back to next PyPI index",
+            Some(&serde_json::json!({
+                "attempt": attempt,
+                "indexUrl": sanitize_url_token(index_url),
+                "category": failure.category.as_str(),
+                "exitCode": failure.exit_code,
+            })),
+        );
+        last_failure = Some(failure);
+        thread::sleep(Duration::from_secs(1));
     }
-    unreachable!("bounded pip attempts always return")
+    Err(last_failure.unwrap_or_else(|| RuntimeFailure::package("no PyPI index configured")))
 }
 
-fn run_pip(runtime_dir: &Path) -> Result<CommandOutcome, RuntimeFailure> {
-    let mut command = pip_install_command(runtime_dir);
-    run_logged_command(&mut command, &runtime_dir.join(PIP_LOG_FILE), PIP_TIMEOUT)
+fn resolve_pip_indexes() -> Vec<String> {
+    let custom = std::env::var("PIP_INDEX_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let probed = probe_pip_indexes();
+    merge_pip_indexes(custom, probed)
 }
 
-fn pip_install_command(runtime_dir: &Path) -> Command {
+fn merge_pip_indexes(custom: Option<String>, probed: Vec<&'static str>) -> Vec<String> {
+    let mut result = Vec::with_capacity(probed.len() + 1);
+    if let Some(url) = custom {
+        result.push(url);
+    }
+    for candidate in probed {
+        if !result.iter().any(|existing| existing == candidate) {
+            result.push(candidate.to_string());
+        }
+    }
+    result
+}
+
+fn probe_pip_indexes() -> Vec<&'static str> {
+    let probes = run_async(async {
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(INDEX_PROBE_TIMEOUT)
+            .connect_timeout(INDEX_PROBE_TIMEOUT)
+            .user_agent("pip/25.0")
+            .build()
+        else {
+            return PYPI_INDEX_CANDIDATES
+                .iter()
+                .map(|&index| (index, None))
+                .collect::<Vec<_>>();
+        };
+        let tasks = PYPI_INDEX_CANDIDATES.iter().map(|&index| {
+            let client = client.clone();
+            async move {
+                let probe_url = format!("{}/pip/", index.trim_end_matches('/'));
+                let started = Instant::now();
+                let latency = match client.head(&probe_url).send().await {
+                    Ok(response)
+                        if response.status().is_success() || response.status().is_redirection() =>
+                    {
+                        Some(started.elapsed())
+                    }
+                    _ => None,
+                };
+                (index, latency)
+            }
+        });
+        join_all(tasks).await
+    });
+    rank_pip_indexes(&probes)
+}
+
+fn run_async<F: std::future::Future>(future: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(future)
+    } else {
+        tauri::async_runtime::block_on(future)
+    }
+}
+
+fn rank_pip_indexes(probes: &[(&'static str, Option<Duration>)]) -> Vec<&'static str> {
+    let mut reachable = probes
+        .iter()
+        .filter_map(|&(index, latency)| latency.map(|elapsed| (index, elapsed)))
+        .collect::<Vec<_>>();
+    reachable.sort_by_key(|&(_, elapsed)| elapsed);
+    let mut ordered = reachable
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    for &(index, latency) in probes {
+        if latency.is_none() {
+            ordered.push(index);
+        }
+    }
+    ordered
+}
+
+fn run_pip(runtime_dir: &Path, index_url: &str) -> Result<CommandOutcome, RuntimeFailure> {
+    let debug_log_path = runtime_dir.join(PIP_DEBUG_LOG_FILE);
+    fs::remove_file(&debug_log_path).ok();
+    let mut command = pip_install_command(runtime_dir, index_url, &debug_log_path);
+    let mut outcome =
+        run_logged_command(&mut command, &runtime_dir.join(PIP_LOG_FILE), PIP_TIMEOUT)?;
+    if !outcome.success {
+        let debug_diagnostic = extract_pip_debug_diagnostic(&debug_log_path);
+        if !debug_diagnostic.is_empty() {
+            outcome.diagnostic = merge_diagnostics(&outcome.diagnostic, &debug_diagnostic);
+        }
+    }
+    fs::remove_file(&debug_log_path).ok();
+    Ok(outcome)
+}
+
+fn pip_install_command(runtime_dir: &Path, index_url: &str, debug_log_path: &Path) -> Command {
     let mut command = python_command(&venv_python(runtime_dir));
     command.args([
         "-I",
@@ -400,9 +642,12 @@ fn pip_install_command(runtime_dir: &Path) -> Command {
         "install",
         "--disable-pip-version-check",
         "--prefer-binary",
-        "--timeout=60",
-        "--retries=3",
+        &format!("--timeout={PIP_REQUEST_TIMEOUT_SECS}"),
+        &format!("--retries={PIP_REQUEST_RETRIES}"),
+        "--index-url",
+        index_url,
     ]);
+    command.arg("--log").arg(debug_log_path);
     if let Some(index) = pytorch_index_for(std::env::consts::OS) {
         command.args(["--extra-index-url", index]);
     }
@@ -413,6 +658,38 @@ fn pip_install_command(runtime_dir: &Path) -> Command {
     command.env("PIP_CACHE_DIR", runtime_dir.join("pip-cache"));
     command.env("PYTHONUTF8", "1");
     command
+}
+
+fn extract_pip_debug_diagnostic(path: &Path) -> String {
+    let raw = read_log_tail_bytes(path, MAX_DIAGNOSTIC_BYTES * 16);
+    if raw.is_empty() {
+        return String::new();
+    }
+    extract_pip_debug_network_lines(&String::from_utf8_lossy(&raw))
+}
+
+fn extract_pip_debug_network_lines(raw: &str) -> String {
+    let matches = raw
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            contains_any(&lower, PIP_DEBUG_NETWORK_MARKERS)
+        })
+        .map(sanitize_line)
+        .collect::<Vec<_>>();
+    let start = matches.len().saturating_sub(MAX_PIP_DEBUG_LINES);
+    matches[start..].join("\n")
+}
+
+fn merge_diagnostics(primary: &str, debug_network: &str) -> String {
+    if debug_network.is_empty() {
+        return primary.to_string();
+    }
+    if primary.is_empty() {
+        return trim_to_last_bytes(debug_network, MAX_DIAGNOSTIC_BYTES);
+    }
+    let combined = format!("{primary}\n[pip-network-debug]\n{debug_network}");
+    trim_to_last_bytes(&combined, MAX_DIAGNOSTIC_BYTES)
 }
 
 fn pytorch_index_for(target_os: &str) -> Option<&'static str> {
@@ -527,10 +804,10 @@ fn contains_any(value: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|pattern| value.contains(pattern))
 }
 
-fn is_retryable(category: FailureCategory) -> bool {
-    matches!(
+fn should_try_next_index(category: FailureCategory) -> bool {
+    !matches!(
         category,
-        FailureCategory::Network | FailureCategory::Timeout
+        FailureCategory::Disk | FailureCategory::Permission | FailureCategory::Package
     )
 }
 
@@ -605,11 +882,15 @@ fn sanitize_log_file(path: &Path) -> String {
 }
 
 fn read_log_tail(path: &Path) -> Vec<u8> {
+    read_log_tail_bytes(path, MAX_DIAGNOSTIC_BYTES * 4)
+}
+
+fn read_log_tail_bytes(path: &Path, max_bytes: usize) -> Vec<u8> {
     let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
     let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-    let start = length.saturating_sub((MAX_DIAGNOSTIC_BYTES * 4) as u64);
+    let start = length.saturating_sub(max_bytes as u64);
     if file.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
@@ -822,16 +1103,122 @@ mod tests {
     fn uses_the_official_cpu_wheel_index_on_windows() {
         assert_eq!(pytorch_index_for("windows"), Some(PYTORCH_CPU_INDEX));
         assert_eq!(pytorch_index_for("macos"), None);
-        let command = pip_install_command(Path::new("runtime"));
+        let command = pip_install_command(
+            Path::new("runtime"),
+            PYPI_ALIYUN_INDEX,
+            Path::new("runtime/pip-debug.log"),
+        );
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == PYPI_ALIYUN_INDEX));
+        assert!(args.iter().any(|arg| arg == "--log"));
         if cfg!(target_os = "windows") {
             assert!(args.iter().any(|arg| arg == PYTORCH_CPU_INDEX));
         } else {
             assert!(!args.iter().any(|arg| arg == PYTORCH_CPU_INDEX));
         }
+    }
+
+    #[test]
+    fn rewrites_pyvenv_cfg_home_and_executable_without_touching_other_fields() {
+        let original = concat!(
+            "home = /Applications/Snack.app/Contents/Resources/python-runtime/python/bin\n",
+            "include-system-site-packages = false\n",
+            "version = 3.12.13\n",
+            "executable = /Applications/Snack.app/Contents/Resources/python-runtime/python/bin/python3\n",
+            "command = /Applications/Snack.app/Contents/Resources/python-runtime/python/bin/python3 -m venv --copies /tmp/venv\n",
+        );
+        let target = Path::new(
+            "/Applications/Snack.app/Contents/Resources/python-runtime/aarch64-apple-darwin/python/bin/python3",
+        );
+        let updated = rewrite_pyvenv_cfg(original, target).expect("cfg should update");
+        assert!(updated.contains(
+            "home = /Applications/Snack.app/Contents/Resources/python-runtime/aarch64-apple-darwin/python/bin\n"
+        ));
+        assert!(updated.contains(
+            "executable = /Applications/Snack.app/Contents/Resources/python-runtime/aarch64-apple-darwin/python/bin/python3\n"
+        ));
+        assert!(updated.contains("include-system-site-packages = false\n"));
+        assert!(updated.contains("version = 3.12.13\n"));
+        assert!(rewrite_pyvenv_cfg(&updated, target).is_none());
+    }
+
+    #[test]
+    fn ranks_reachable_pypi_indexes_by_latency_and_keeps_fallbacks() {
+        let ranked = rank_pip_indexes(&[
+            (PYPI_ALIYUN_INDEX, Some(Duration::from_millis(120))),
+            (PYPI_TENCENT_INDEX, None),
+            (PYPI_OFFICIAL_INDEX, Some(Duration::from_millis(45))),
+        ]);
+        assert_eq!(
+            ranked,
+            vec![PYPI_OFFICIAL_INDEX, PYPI_ALIYUN_INDEX, PYPI_TENCENT_INDEX]
+        );
+
+        let merged = merge_pip_indexes(
+            Some("https://custom.example/simple".to_string()),
+            vec![PYPI_ALIYUN_INDEX, PYPI_OFFICIAL_INDEX],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "https://custom.example/simple",
+                PYPI_ALIYUN_INDEX,
+                PYPI_OFFICIAL_INDEX
+            ]
+        );
+    }
+
+    #[test]
+    fn classifies_pip_debug_connect_timeout_as_network_not_compatibility() {
+        let primary = concat!(
+            "ERROR: Could not find a version that satisfies the requirement scikit-learn>=1.1.0 (from versions: none)\n",
+            "ERROR: No matching distribution found for scikit-learn>=1.1.0",
+        );
+        let debug_raw = concat!(
+            "2026-12-21T16:31:09,000 Starting new HTTPS connection (1): pypi.org:443\n",
+            "2026-12-21T16:31:09,870 Could not fetch URL https://pypi.org/simple/scikit-learn/: connection error: HTTPSConnectionPool(host='pypi.org', port=443): Max retries exceeded with url: /simple/scikit-learn/ (Caused by ConnectTimeoutError(..., 'Connection to pypi.org timed out. (connect timeout=20.0)')) - skipping\n",
+        );
+        let debug_network = extract_pip_debug_network_lines(debug_raw);
+        assert!(debug_network.contains("ConnectTimeoutError"));
+        assert!(!debug_network.contains("Starting new HTTPS connection"));
+        let combined = merge_diagnostics(primary, &debug_network);
+        assert_eq!(
+            classify_failure(&combined, false),
+            FailureCategory::Network
+        );
+    }
+
+    #[test]
+    fn keeps_genuine_http_404_missing_package_as_compatibility() {
+        let primary = concat!(
+            "ERROR: Could not find a version that satisfies the requirement nonexistent==99.0 (from versions: none)\n",
+            "ERROR: No matching distribution found for nonexistent==99.0",
+        );
+        let debug_raw = concat!(
+            "2026-12-21T16:31:09,000 Starting new HTTPS connection (1): mirrors.aliyun.com:443\n",
+            "2026-12-21T16:31:09,200 Could not fetch URL https://mirrors.aliyun.com/pypi/simple/nonexistent/: 404 Client Error: Not Found for url: https://mirrors.aliyun.com/pypi/simple/nonexistent/ - skipping\n",
+        );
+        let debug_network = extract_pip_debug_network_lines(debug_raw);
+        assert!(debug_network.is_empty());
+        let combined = merge_diagnostics(primary, &debug_network);
+        assert_eq!(
+            classify_failure(&combined, false),
+            FailureCategory::Compatibility
+        );
+    }
+
+    #[test]
+    fn fallback_skips_local_disk_and_permission_failures() {
+        assert!(should_try_next_index(FailureCategory::Network));
+        assert!(should_try_next_index(FailureCategory::Timeout));
+        assert!(should_try_next_index(FailureCategory::Compatibility));
+        assert!(should_try_next_index(FailureCategory::Dependency));
+        assert!(!should_try_next_index(FailureCategory::Disk));
+        assert!(!should_try_next_index(FailureCategory::Permission));
+        assert!(!should_try_next_index(FailureCategory::Package));
     }
 
     #[test]
