@@ -2,6 +2,8 @@ mod browser;
 pub(crate) mod protocol;
 mod registry;
 mod updater;
+#[cfg(target_os = "macos")]
+mod updater_macos;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 

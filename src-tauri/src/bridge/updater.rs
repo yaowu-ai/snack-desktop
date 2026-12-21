@@ -1328,8 +1328,26 @@ async fn install_staged_or_defer(app: &AppHandle, staged: StagedUpdate) -> Insta
         Err(error) => return InstallOutcome::Failed(error),
     };
 
-    if let Err(error) = staged.update.install(&bytes) {
-        return InstallOutcome::Failed(error.to_string());
+    #[cfg(target_os = "macos")]
+    let install_result = {
+        let install_app = app.clone();
+        let install_version = version.clone();
+        tokio::task::spawn_blocking(move || {
+            super::updater_macos::install_verified_archive(&install_app, &install_version, &bytes)
+        })
+        .await
+        .map_err(|error| format!("macOS update installation task failed: {error}"))
+        .and_then(|inner| inner)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let install_result = staged
+        .update
+        .install(&bytes)
+        .map_err(|error| error.to_string());
+
+    if let Err(error) = install_result {
+        return InstallOutcome::Failed(error);
     }
     set_stage_and_emit(app, BridgeUpdateStage::Relaunching, &version, 0, None, None);
     app.restart();
