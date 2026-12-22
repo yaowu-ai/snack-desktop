@@ -600,16 +600,16 @@ fn handle_clear_cache(app: &AppHandle) {
         show_site_switch_message(app, &t(app, "desktop.clearCacheUnavailable"), &reason);
         return;
     }
-    if !confirm_clear_cache(app) {
+    let Some(mode) = confirm_clear_cache(app) else {
         return;
-    }
-    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu") {
+    };
+    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu", mode) {
         crate::logging::write_app_log(
             app,
             "warn",
             "web-cache",
             "Failed to schedule web cache reset",
-            Some(&serde_json::json!({ "reason": error })),
+            Some(&serde_json::json!({ "reason": error, "mode": mode })),
         );
         show_site_switch_message(
             app,
@@ -621,15 +621,17 @@ fn handle_clear_cache(app: &AppHandle) {
     crate::download::clear_inline_downloads("main");
     crate::navigation::close_image_previews(app);
     crate::media_preview::close_all(app);
-    if let Some(window) = app.get_webview_window("main") {
-        if let Err(error) = window.clear_all_browsing_data() {
-            crate::logging::write_app_log(
-                app,
-                "warn",
-                "web-cache",
-                "Could not clear live webview browsing data before restart",
-                Some(&serde_json::json!({ "reason": error.to_string() })),
-            );
+    if mode == crate::web_cache::ClearCacheMode::All {
+        if let Some(window) = app.get_webview_window("main") {
+            if let Err(error) = window.clear_all_browsing_data() {
+                crate::logging::write_app_log(
+                    app,
+                    "warn",
+                    "web-cache",
+                    "Could not clear live webview browsing data before restart",
+                    Some(&serde_json::json!({ "reason": error.to_string() })),
+                );
+            }
         }
     }
     app.request_restart();
@@ -644,22 +646,45 @@ fn cache_reset_block_reason(app: &AppHandle) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn confirm_clear_cache(app: &AppHandle) -> bool {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+fn confirm_clear_cache(app: &AppHandle) -> Option<crate::web_cache::ClearCacheMode> {
+    use rfd::{MessageButtons, MessageDialog, MessageLevel};
 
     let locale = i18n::snapshot(app).locale;
-    let action = t(app, "desktop.clearCacheAction");
+    let preserve_action = clear_cache_preserve_login_action(locale);
+    let all_action = clear_cache_all_action(locale);
+    let cancel_action = t(app, "desktop.cancel");
     let result = MessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title(clear_cache_confirmation_title(locale))
         .set_description(clear_cache_confirmation_description(locale))
-        .set_buttons(MessageButtons::OkCancelCustom(
-            action.clone(),
-            t(app, "desktop.cancel"),
+        .set_buttons(MessageButtons::YesNoCancelCustom(
+            preserve_action.clone(),
+            all_action.clone(),
+            cancel_action,
         ))
         .show();
-    matches!(result, MessageDialogResult::Ok)
-        || matches!(result, MessageDialogResult::Custom(ref label) if label == &action)
+    map_clear_cache_dialog_result(&result, &preserve_action, &all_action)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn map_clear_cache_dialog_result(
+    result: &rfd::MessageDialogResult,
+    preserve_action: &str,
+    all_action: &str,
+) -> Option<crate::web_cache::ClearCacheMode> {
+    use rfd::MessageDialogResult;
+
+    match result {
+        MessageDialogResult::Yes => Some(crate::web_cache::ClearCacheMode::PreserveLogin),
+        MessageDialogResult::No => Some(crate::web_cache::ClearCacheMode::All),
+        MessageDialogResult::Custom(label) if label == preserve_action => {
+            Some(crate::web_cache::ClearCacheMode::PreserveLogin)
+        }
+        MessageDialogResult::Custom(label) if label == all_action => {
+            Some(crate::web_cache::ClearCacheMode::All)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -670,6 +695,16 @@ fn clear_cache_confirmation_title(locale: Locale) -> String {
 #[cfg(any(target_os = "macos", windows))]
 fn clear_cache_confirmation_description(locale: Locale) -> String {
     i18n::text(locale, locale, "desktop.clearCacheDescription")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_preserve_login_action(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCachePreserveLoginAction")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_all_action(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCacheAllAction")
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -742,13 +777,17 @@ pub(crate) fn setup_macos_status_menu(app: &mut tauri::App) -> tauri::Result<()>
 }
 
 #[cfg(test)]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod tests {
     use super::{
-        clear_cache_confirmation_description, clear_cache_confirmation_title,
-        site_switch_confirmation_description, site_switch_confirmation_title,
+        clear_cache_all_action, clear_cache_confirmation_description,
+        clear_cache_confirmation_title, clear_cache_preserve_login_action,
+        map_clear_cache_dialog_result, site_switch_confirmation_description,
+        site_switch_confirmation_title,
     };
     use crate::site::SiteKey;
+    use crate::web_cache::ClearCacheMode;
+    use rfd::MessageDialogResult;
 
     #[test]
     fn site_switch_confirmation_uses_the_target_site_name() {
@@ -767,14 +806,46 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_confirmation_explains_restart_and_data_impact() {
+    fn clear_cache_confirmation_explains_both_modes_and_maps_results() {
+        let locale = crate::i18n::Locale::Zh;
+        assert_eq!(clear_cache_confirmation_title(locale), "选择清除缓存方式");
+        let description = clear_cache_confirmation_description(locale);
+        assert!(description.contains("清除缓存（保留登录）"));
+        assert!(description.contains("清除全部缓存"));
+        assert!(description.contains("本地会议录音与站点设置不受影响"));
+
+        let preserve = clear_cache_preserve_login_action(locale);
+        let all = clear_cache_all_action(locale);
+        assert_eq!(preserve, "清除缓存（保留登录）");
+        assert_eq!(all, "清除全部缓存");
+
         assert_eq!(
-            clear_cache_confirmation_title(crate::i18n::Locale::Zh),
-            "是否清除缓存并重启 Snack？"
+            map_clear_cache_dialog_result(&MessageDialogResult::Yes, &preserve, &all),
+            Some(ClearCacheMode::PreserveLogin)
         );
         assert_eq!(
-            clear_cache_confirmation_description(crate::i18n::Locale::Zh),
-            "清除后将重置本地网页缓存并重新启动 Snack。当前登录状态和页面未保存的内容会丢失，本地会议录音与站点设置不受影响。"
+            map_clear_cache_dialog_result(&MessageDialogResult::No, &preserve, &all),
+            Some(ClearCacheMode::All)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(
+                &MessageDialogResult::Custom(preserve.clone()),
+                &preserve,
+                &all
+            ),
+            Some(ClearCacheMode::PreserveLogin)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(
+                &MessageDialogResult::Custom(all.clone()),
+                &preserve,
+                &all
+            ),
+            Some(ClearCacheMode::All)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(&MessageDialogResult::Cancel, &preserve, &all),
+            None
         );
     }
 }
