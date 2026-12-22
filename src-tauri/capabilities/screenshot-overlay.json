@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "screenshot-overlay",
+  "description": "Capabilities for the fullscreen screenshot and annotation overlay window.",
+  "windows": ["screenshot_overlay"],
+  "permissions": ["allow-screenshot-overlay"]
+}

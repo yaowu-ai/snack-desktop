@@ -10,13 +10,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use super::key::{generate_hex_key, validate_hex_key, KeyError, KeyProvider};
+use super::ocr::is_platform_ocr_supported;
 use super::schema::{
     configure_and_migrate, configure_and_migrate_with_steps, MigrationStep, SchemaInitError,
     MESSAGE_TABLE_COLUMNS, SCHEMA_VERSION,
 };
+use super::search::{
+    self, LocalMessageSearchQuery,
+};
 
 pub(crate) const MAX_BATCH_SIZE: usize = 100;
-const MESSAGE_SELECT_COLUMNS: &str = "conv_id, id, seq, version, sender_id, is_mine, message_role, message_type, state, create_time, body_json, layout_json, cached_at";
+pub(crate) const MESSAGE_SELECT_COLUMNS: &str = "conv_id, id, seq, version, sender_id, is_mine, message_role, message_type, state, create_time, body_json, layout_json, cached_at";
 const RECALLED_MESSAGE_TEXT: &str = "消息已撤回";
 const RECALLED_QUOTE_TEXT: &str = "[引用消息已撤回]";
 const DERIVED_BODY_KEYS: &[&str] = &[
@@ -44,7 +48,7 @@ impl StoreError {
         }
     }
 
-    fn from_sqlite(err: rusqlite::Error) -> Self {
+    pub(crate) fn from_sqlite(err: rusqlite::Error) -> Self {
         if let Some(code) = err.sqlite_error_code() {
             match code {
                 ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
@@ -495,6 +499,22 @@ pub(crate) enum StoreCommand {
         items: Vec<MessageRewriteItem>,
     },
     ListDrafts,
+    SearchMessages {
+        query: LocalMessageSearchQuery,
+    },
+    GetSearchIndexStatus,
+    OcrShouldRun {
+        hash: String,
+        source_kind: String,
+    },
+    OcrSaveResult {
+        hash: String,
+        status: String,
+        ocr_text: String,
+        engine: String,
+        source_kind: String,
+        error_code: Option<String>,
+    },
 }
 
 struct WorkerEnvelope {
@@ -944,6 +964,37 @@ pub(crate) fn execute_on_connection(
             let result = list_drafts(conn)?;
             serialize_json(result)
         }
+        StoreCommand::SearchMessages { query } => {
+            let result = search::search_messages(conn, &query)?;
+            serialize_json(result)
+        }
+        StoreCommand::GetSearchIndexStatus => {
+            let result = search::get_search_index_status(conn, is_platform_ocr_supported())?;
+            serialize_json(result)
+        }
+        StoreCommand::OcrShouldRun { hash, source_kind } => {
+            let should_run = search::ocr_should_run(conn, &hash, &source_kind)?;
+            Ok(serde_json::json!(should_run))
+        }
+        StoreCommand::OcrSaveResult {
+            hash,
+            status,
+            ocr_text,
+            engine,
+            source_kind,
+            error_code,
+        } => {
+            let updated = search::save_ocr_result_and_backfill(
+                conn,
+                &hash,
+                &status,
+                &ocr_text,
+                &engine,
+                &source_kind,
+                error_code.as_deref(),
+            )?;
+            Ok(serde_json::json!({ "ok": true, "updatedMessages": updated }))
+        }
     }
 }
 
@@ -952,7 +1003,7 @@ fn serialize_json<T: Serialize>(value: T) -> Result<serde_json::Value, StoreErro
         .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1186,7 +1237,7 @@ fn scrub_quoted_recall(
     Some(next)
 }
 
-fn row_to_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+pub(crate) fn row_to_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
     let body_str: String = row.get(10)?;
     let layout_str: Option<String> = row.get(11)?;
     let body = serde_json::from_str(&body_str).unwrap_or(serde_json::Value::Object(Default::default()));
@@ -1372,6 +1423,7 @@ fn put_message_in_tx(
         ],
     )
     .map_err(StoreError::from_sqlite)?;
+    search::upsert_message_index_in_tx(tx, msg)?;
     Ok(())
 }
 
@@ -1435,6 +1487,7 @@ pub(crate) fn apply_ops(conn: &mut Connection, ops: Vec<MessageOp>) -> Result<()
                         params![conv_id, id],
                     )
                     .map_err(StoreError::from_sqlite)?;
+                    search::delete_message_index_in_tx(&tx, &conv_id, &id)?;
                 }
                 recompute_conv_bounds_in_tx(&tx, &conv_id)?;
             }
@@ -1451,6 +1504,7 @@ pub(crate) fn apply_ops(conn: &mut Connection, ops: Vec<MessageOp>) -> Result<()
                         params![conv_id, lower],
                     )
                     .map_err(StoreError::from_sqlite)?;
+                    search::delete_conv_seq_from_index_in_tx(&tx, &conv_id, lower)?;
                 } else if let Some(from_id) = from_message_id {
                     let conv_messages = list_conv_messages_in_tx(&tx, &conv_id)?;
                     for msg in conv_messages {
@@ -1466,6 +1520,7 @@ pub(crate) fn apply_ops(conn: &mut Connection, ops: Vec<MessageOp>) -> Result<()
                                 params![conv_id, msg.id],
                             )
                             .map_err(StoreError::from_sqlite)?;
+                            search::delete_message_index_in_tx(&tx, &conv_id, &msg.id)?;
                         }
                     }
                 }
@@ -1697,6 +1752,9 @@ fn upsert_meta_in_tx(
         ],
     )
     .map_err(StoreError::from_sqlite)?;
+    if let Some(ref k) = kind {
+        search::update_conv_kind_in_tx(tx, conv_id, k)?;
+    }
     Ok(())
 }
 
@@ -2072,6 +2130,7 @@ fn evict_by_bytes(
         }
         tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
             .map_err(StoreError::from_sqlite)?;
+        search::delete_conv_index_in_tx(&tx, &conv_id)?;
         tx.execute(
             "UPDATE conv_meta
              SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
@@ -2134,6 +2193,7 @@ fn evict_by_bytes(
                         params![conv_id, msg_id],
                     )
                     .map_err(StoreError::from_sqlite)?;
+                    search::delete_message_index_in_tx(&tx, &conv_id, &msg_id)?;
                     total_bytes = total_bytes.saturating_sub(msg_bytes);
                     remaining_count = remaining_count.saturating_sub(1);
                     dropped_in_batch += 1;
@@ -2230,6 +2290,7 @@ fn evict_by_count(conn: &mut Connection, policy: &EvictionPolicy) -> Result<(), 
                 params![conv_id, id],
             )
             .map_err(StoreError::from_sqlite)?;
+            search::delete_message_index_in_tx(&tx, &conv_id, id)?;
         }
         total = total.saturating_sub(ids_to_drop.len());
         conv_counts.insert(conv_id.clone(), count.saturating_sub(ids_to_drop.len()));
@@ -2292,6 +2353,7 @@ fn evict_by_count(conn: &mut Connection, policy: &EvictionPolicy) -> Result<(), 
         }
         tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
             .map_err(StoreError::from_sqlite)?;
+        search::delete_conv_index_in_tx(&tx, &conv_id)?;
         total = total.saturating_sub(count);
         tx.execute(
             "UPDATE conv_meta
@@ -2311,6 +2373,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
     if let Some(conv_id) = scope.conv_id.as_deref() {
         tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
             .map_err(StoreError::from_sqlite)?;
+        search::delete_conv_index_in_tx(&tx, conv_id)?;
         tx.execute(
             "UPDATE conv_meta
              SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
@@ -2321,6 +2384,7 @@ pub(crate) fn clear(conn: &mut Connection, scope: &ClearScope) -> Result<(), Sto
     } else if scope.all.unwrap_or(false) || scope.kind.as_deref() == Some("messages") {
         tx.execute("DELETE FROM messages", [])
             .map_err(StoreError::from_sqlite)?;
+        search::delete_all_index_in_tx(&tx)?;
         tx.execute(
             "UPDATE conv_meta
              SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL",
@@ -2425,6 +2489,7 @@ pub(crate) fn purge_expired_conversations(
         }
         tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![conv_id])
             .map_err(StoreError::from_sqlite)?;
+        search::delete_conv_index_in_tx(&tx, &conv_id)?;
         tx.execute(
             "UPDATE conv_meta
              SET local_min_seq = 0, local_max_seq = 0, has_more_older = 0, legacy_min_id = NULL, local_op_id = NULL, gaps_json = NULL
@@ -2695,6 +2760,7 @@ fn delete_released_media_rows(
     }
     tx.execute("DELETE FROM media_release_queue WHERE hash = ?1", [hash])
         .map_err(StoreError::from_sqlite)?;
+    search::cleanup_orphan_media_ocr_in_tx(tx, hash)?;
     Ok(result)
 }
 
@@ -2855,6 +2921,8 @@ pub(crate) fn get_capabilities(conn: &Connection) -> Result<StorageCapabilities,
             "migration_rewrite".to_string(),
             "draft_rescue".to_string(),
             "byte_eviction".to_string(),
+            "fts5_search".to_string(),
+            "offline_ocr".to_string(),
         ],
     })
 }

@@ -58,6 +58,7 @@ fn main() {
         build_audio_tap();
         build_file_preview();
         build_media_preview();
+        build_macos_ocr();
     }
     tauri_build::build()
 }
@@ -103,6 +104,49 @@ fn build_media_preview() {
     println!("cargo:rustc-link-lib=framework=AVFoundation");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=AppKit");
+}
+
+fn build_macos_ocr() {
+    use std::{path::PathBuf, process::Command};
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    println!("cargo:rerun-if-changed=src/msgdb/ocr_macos.m");
+    let object = out.join("ocr_macos.o");
+    assert!(Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=12.3",
+            "-Wall",
+            "-Werror",
+            "-c",
+            "src/msgdb/ocr_macos.m",
+            "-o"
+        ])
+        .arg(&object)
+        .status()
+        .expect("compile macos vision ocr bridge")
+        .success());
+    assert!(Command::new("xcrun")
+        .args(["ar", "crs"])
+        .arg(out.join("libsnack_macos_ocr.a"))
+        .arg(object)
+        .status()
+        .expect("archive macos vision ocr bridge")
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_macos_ocr");
+    println!("cargo:rustc-link-lib=framework=Vision");
+    println!("cargo:rustc-link-lib=framework=ImageIO");
+    println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 fn build_file_preview() {

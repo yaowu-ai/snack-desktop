@@ -728,6 +728,18 @@ pub(crate) fn handle_protocol_request(
     if webview_label != "main" {
         return text_response(403, "forbidden");
     }
+    let origin = request
+        .headers()
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(str::to_string);
+
+    if request.method() == tauri::http::Method::OPTIONS {
+        return preflight_response(origin.as_deref());
+    }
+
     let Some(cache) = app.try_state::<MediaCacheManager>() else {
         return text_response(503, "media cache unavailable");
     };
@@ -768,12 +780,13 @@ pub(crate) fn handle_protocol_request(
         },
         None => None,
     };
-    serve_cached_media_file(
+    serve_cached_media_file_with_origin(
         &file_path,
         &mime,
         kind == "video",
         request.method(),
         range_header,
+        origin.as_deref(),
     )
 }
 
@@ -849,6 +862,45 @@ pub(crate) fn serve_cached_media_file(
     method: &tauri::http::Method,
     range_header: Option<Result<&str, ()>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    serve_cached_media_file_with_origin(path, mime, is_video, method, range_header, None)
+}
+
+fn apply_cors_headers(
+    mut builder: tauri::http::response::Builder,
+    origin: Option<&str>,
+) -> tauri::http::response::Builder {
+    if let Some(origin_value) = origin {
+        builder = builder
+            .header("Access-Control-Allow-Origin", origin_value)
+            .header("Access-Control-Allow-Credentials", "true")
+            .header("Vary", "Origin");
+    } else {
+        builder = builder.header("Access-Control-Allow-Origin", "*");
+    }
+    builder
+        .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        .header("Access-Control-Allow-Headers", "Range, Content-Type")
+        .header(
+            "Access-Control-Expose-Headers",
+            "Content-Length, Content-Range, Content-Type, Accept-Ranges",
+        )
+}
+
+fn preflight_response(origin: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    apply_cors_headers(tauri::http::Response::builder().status(204), origin)
+        .header("Access-Control-Max-Age", "86400")
+        .body(Vec::new())
+        .unwrap_or_else(|_| text_response(500, "error"))
+}
+
+pub(crate) fn serve_cached_media_file_with_origin(
+    path: &Path,
+    mime: &str,
+    is_video: bool,
+    method: &tauri::http::Method,
+    range_header: Option<Result<&str, ()>>,
+    origin: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(_) => return text_response(404, "not found"),
@@ -859,12 +911,11 @@ pub(crate) fn serve_cached_media_file(
     let size = metadata.len();
 
     if method == tauri::http::Method::HEAD {
-        return tauri::http::Response::builder()
-            .status(200)
+        return apply_cors_headers(tauri::http::Response::builder().status(200), origin)
             .header("Content-Type", mime)
+            .header("Content-Disposition", "inline")
             .header("Content-Length", size.to_string())
             .header("Accept-Ranges", "bytes")
-            .header("Access-Control-Allow-Origin", "*")
             .header("Cache-Control", "private, max-age=31536000, immutable")
             .body(Vec::new())
             .unwrap_or_else(|_| text_response(500, "error"));
@@ -877,10 +928,8 @@ pub(crate) fn serve_cached_media_file(
         if let Some(parsed) = parse_byte_range(raw_range, size) {
             match parsed {
                 ParsedRange::Unsatisfiable => {
-                    return tauri::http::Response::builder()
-                        .status(416)
+                    return apply_cors_headers(tauri::http::Response::builder().status(416), origin)
                         .header("Content-Range", format!("bytes */{size}"))
-                        .header("Access-Control-Allow-Origin", "*")
                         .body(Vec::new())
                         .unwrap_or_else(|_| text_response(500, "error"));
                 }
@@ -898,16 +947,15 @@ pub(crate) fn serve_cached_media_file(
                     if file.read_exact(&mut buf).is_err() {
                         return text_response(500, "read error");
                     }
-                    return tauri::http::Response::builder()
-                        .status(206)
+                    return apply_cors_headers(tauri::http::Response::builder().status(206), origin)
                         .header("Content-Type", mime)
+                        .header("Content-Disposition", "inline")
                         .header("Content-Length", len.to_string())
                         .header(
                             "Content-Range",
                             format!("bytes {start}-{clamped_end}/{size}"),
                         )
                         .header("Accept-Ranges", "bytes")
-                        .header("Access-Control-Allow-Origin", "*")
                         .header("Cache-Control", "private, max-age=31536000, immutable")
                         .body(buf)
                         .unwrap_or_else(|_| text_response(500, "error"));
@@ -920,12 +968,11 @@ pub(crate) fn serve_cached_media_file(
     if file.read_to_end(&mut body).is_err() {
         return text_response(500, "read error");
     }
-    tauri::http::Response::builder()
-        .status(200)
+    apply_cors_headers(tauri::http::Response::builder().status(200), origin)
         .header("Content-Type", mime)
+        .header("Content-Disposition", "inline")
         .header("Content-Length", body.len().to_string())
         .header("Accept-Ranges", "bytes")
-        .header("Access-Control-Allow-Origin", "*")
         .header("Cache-Control", "private, max-age=31536000, immutable")
         .body(body)
         .unwrap_or_else(|_| text_response(500, "error"))

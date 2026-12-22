@@ -4,6 +4,8 @@ mod bridge;
 mod chat_video;
 mod commands;
 mod constants;
+mod custom_emoji;
+mod desktop_chrome;
 mod download;
 mod file_preview;
 mod i18n;
@@ -19,6 +21,7 @@ mod windows_notification;
 mod notification_permission;
 mod platform;
 mod record_import;
+mod screenshot;
 mod site;
 mod startup_recovery;
 mod system_idle;
@@ -53,6 +56,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
         .register_uri_scheme_protocol(meeting::overlay::OVERLAY_SCHEME, |ctx, request| {
             meeting::overlay::handle_overlay_request(ctx.app_handle(), ctx.webview_label(), request)
+        })
+        .register_uri_scheme_protocol(desktop_chrome::FALLBACK_SCHEME, |ctx, request| {
+            desktop_chrome::handle_fallback_request(ctx.app_handle(), request)
+        })
+        .register_uri_scheme_protocol(screenshot::SCREENSHOT_OVERLAY_SCHEME, |ctx, request| {
+            screenshot::handle_protocol_request(ctx.app_handle(), ctx.webview_label(), request)
         })
         .register_asynchronous_uri_scheme_protocol(
             media_preview::MEDIA_PREVIEW_SCHEME,
@@ -95,6 +104,7 @@ pub fn run() {
             bridge::bridge_info,
             bridge::bridge_probe,
             bridge::bridge_update,
+            desktop_chrome::open_desktop_quick_menu,
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
@@ -103,6 +113,10 @@ pub fn run() {
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,
             media_preview::media_preview_report_dimensions,
+            media_preview::media_preview_add_custom_emoji,
+            screenshot::screenshot_get_state,
+            screenshot::screenshot_confirm,
+            screenshot::screenshot_cancel,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,
@@ -179,6 +193,7 @@ pub fn run() {
             system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
+            screenshot::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;
             logging::write_app_log(
@@ -224,10 +239,11 @@ pub fn run() {
             let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
             let page_load_recovery = startup_recovery.clone();
 
-            let window = WebviewWindowBuilder::from_config(app, &window_config)?
+            let mut window_builder = WebviewWindowBuilder::from_config(app, &window_config)?
                 .visible(false)
                 .user_agent(&user_agent)
                 .initialization_script(web_runtime_recovery::initialization_script())
+                .initialization_script(desktop_chrome::initialization_script())
                 .initialization_script(
                     "Object.defineProperty(window, 'snackImageWindowV1', { value: true });",
                 )
@@ -259,8 +275,20 @@ pub fn run() {
                         );
                         record_import::handle_page_load(&page_load_app_handle, &window);
                     }
-                })
-                .build()?;
+                });
+
+            #[cfg(target_os = "macos")]
+            {
+                window_builder = window_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+            #[cfg(windows)]
+            {
+                window_builder = window_builder.decorations(false);
+            }
+
+            let window = window_builder.build()?;
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;

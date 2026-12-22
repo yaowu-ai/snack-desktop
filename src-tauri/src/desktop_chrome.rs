@@ -1,0 +1,276 @@
+use tauri::{
+    http::{header::CONTENT_TYPE, Request, Response, StatusCode},
+    AppHandle, WebviewWindow,
+};
+
+pub(crate) const FALLBACK_SCHEME: &str = "snack-fallback";
+
+pub(crate) fn fallback_offline_url(retry_url: &str) -> String {
+    let base = if cfg!(windows) {
+        format!("http://{FALLBACK_SCHEME}.localhost/offline")
+    } else {
+        format!("{FALLBACK_SCHEME}://offline")
+    };
+    if let Ok(mut parsed) = tauri::Url::parse(&base) {
+        parsed.query_pairs_mut().append_pair("retry", retry_url);
+        return parsed.to_string();
+    }
+    base
+}
+
+pub(crate) fn initialization_script() -> String {
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
+
+    format!(
+        r#"(function () {{
+  try {{
+    Object.defineProperty(window, '__SNACK_DESKTOP_CHROME__', {{
+      value: Object.freeze({{ mode: 'integrated', platform: '{platform}' }}),
+      configurable: true
+    }});
+  }} catch (_) {{}}
+
+  if ('{platform}' !== 'windows') return;
+
+  function invokeTauri(cmd, args) {{
+    var inv = (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)
+      || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+    if (typeof inv === 'function') {{
+      return inv(cmd, args || {{}});
+    }}
+    return Promise.resolve();
+  }}
+
+  var FALLBACK_ID = '__snack_emergency_titlebar__';
+  function removeFallbackBar() {{
+    var el = document.getElementById(FALLBACK_ID);
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }}
+
+  window.addEventListener('snack-web-titlebar-ready', removeFallbackBar);
+
+  function mountFallbackBarIfNeeded() {{
+    if (window.__SNACK_WEB_TITLEBAR_READY__) {{
+      removeFallbackBar();
+      return;
+    }}
+    if (document.getElementById(FALLBACK_ID) || !document.body) return;
+
+    var bar = document.createElement('div');
+    bar.id = FALLBACK_ID;
+    bar.setAttribute('data-tauri-drag-region', '');
+    bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:36px;z-index:2147483647;display:flex;justify-content:flex-end;align-items:stretch;background:transparent;pointer-events:auto;font-family:system-ui,-apple-system,sans-serif;';
+
+    var controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;align-items:stretch;background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border-bottom-left-radius:8px;box-shadow:0 1px 4px rgba(15,23,42,0.08);';
+
+    function makeBtn(label, title, onClick, isClose) {{
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.title = title;
+      btn.style.cssText = 'width:42px;height:36px;border:none;background:transparent;color:#334155;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;';
+      btn.onmouseenter = function () {{
+        btn.style.background = isClose ? '#ef4444' : '#e2e8f0';
+        btn.style.color = isClose ? '#ffffff' : '#0f172a';
+      }};
+      btn.onmouseleave = function () {{
+        btn.style.background = 'transparent';
+        btn.style.color = '#334155';
+      }};
+      btn.onclick = onClick;
+      return btn;
+    }}
+
+    controls.appendChild(makeBtn('☰', '快捷菜单（切换站点 / 清除缓存 / 后退）', function (e) {{
+      var rect = e.currentTarget.getBoundingClientRect();
+      invokeTauri('open_desktop_quick_menu', {{ x: Math.round(rect.left), y: Math.round(rect.bottom + 2) }});
+    }}, false));
+    controls.appendChild(makeBtn('—', '最小化', function () {{
+      invokeTauri('plugin:window|minimize', {{ label: 'main' }});
+    }}, false));
+    controls.appendChild(makeBtn('□', '最大化/还原', function () {{
+      invokeTauri('plugin:window|toggle_maximize', {{ label: 'main' }});
+    }}, false));
+    controls.appendChild(makeBtn('×', '关闭', function () {{
+      invokeTauri('plugin:window|close', {{ label: 'main' }});
+    }}, true));
+
+    bar.appendChild(controls);
+    document.body.appendChild(bar);
+  }}
+
+  function scheduleCheck() {{
+    setTimeout(mountFallbackBarIfNeeded, 1500);
+  }}
+
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', scheduleCheck, {{ once: true }});
+  }} else {{
+    scheduleCheck();
+  }}
+}})();"#
+    )
+}
+
+pub(crate) fn handle_fallback_request(
+    _app: &AppHandle,
+    _request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    let html = FALLBACK_HTML.as_bytes().to_vec();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(html)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
+#[tauri::command]
+pub(crate) fn open_desktop_quick_menu(
+    app: AppHandle,
+    window: WebviewWindow,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        crate::app_menu::popup_quick_menu(&app, &window, x, y)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (&app, &window, x, y);
+        Ok(())
+    }
+}
+
+const FALLBACK_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Snack</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      overflow: hidden;
+      user-select: none;
+    }
+    .topbar {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-left: 16px;
+      background: #ffffff;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .brand { font-size: 13px; font-weight: 600; color: #334155; }
+    .controls { display: flex; height: 100%; }
+    .ctrl-btn {
+      width: 44px; height: 100%;
+      border: none; background: transparent;
+      color: #475569; font-size: 14px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .ctrl-btn:hover { background: #e2e8f0; color: #0f172a; }
+    .ctrl-btn.close:hover { background: #ef4444; color: #ffffff; }
+    .main {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      text-align: center;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 32px 28px;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+    }
+    h1 { font-size: 18px; font-weight: 600; margin-bottom: 10px; }
+    p { font-size: 13px; color: #64748b; line-height: 1.6; margin-bottom: 24px; }
+    .actions { display: flex; flex-direction: column; gap: 10px; }
+    .btn {
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid #e2e8f0;
+      background: #ffffff;
+      color: #334155;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn:hover { background: #f1f5f9; }
+    .btn.primary {
+      background: #fe720a;
+      border-color: #fe720a;
+      color: #ffffff;
+    }
+    .btn.primary:hover { background: #e86300; }
+  </style>
+</head>
+<body>
+  <div class="topbar" data-tauri-drag-region>
+    <span class="brand" data-tauri-drag-region>Snack</span>
+    <div class="controls">
+      <button class="ctrl-btn" id="btn-menu" title="快捷菜单（切换站点 / 清除缓存 / 后退）">☰</button>
+      <button class="ctrl-btn" id="btn-min" title="最小化">—</button>
+      <button class="ctrl-btn" id="btn-max" title="最大化/还原">□</button>
+      <button class="ctrl-btn close" id="btn-close" title="关闭">×</button>
+    </div>
+  </div>
+  <div class="main">
+    <div class="card">
+      <h1>页面加载失败</h1>
+      <p>当前无法连接到 Snack 服务，请检查网络或尝试切换站点、清除缓存。</p>
+      <div class="actions">
+        <button class="btn primary" id="action-retry">重新加载</button>
+        <button class="btn" id="action-menu">切换站点 / 清除缓存 / 后退</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    window.__SNACK_WEB_TITLEBAR_READY__ = true;
+    function invokeTauri(cmd, args) {
+      var inv = (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)
+        || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
+      return typeof inv === 'function' ? inv(cmd, args || {}) : Promise.resolve();
+    }
+    function openMenuFromEl(el) {
+      var rect = el.getBoundingClientRect();
+      invokeTauri('open_desktop_quick_menu', { x: Math.round(rect.left), y: Math.round(rect.bottom + 2) });
+    }
+    document.getElementById('btn-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
+    document.getElementById('action-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
+    document.getElementById('btn-min').onclick = function () { invokeTauri('plugin:window|minimize', { label: 'main' }); };
+    document.getElementById('btn-max').onclick = function () { invokeTauri('plugin:window|toggle_maximize', { label: 'main' }); };
+    document.getElementById('btn-close').onclick = function () { invokeTauri('plugin:window|close', { label: 'main' }); };
+    document.getElementById('action-retry').onclick = function () {
+      var params = new URLSearchParams(location.search);
+      var retry = params.get('retry');
+      if (retry && /^https?:\/\//.test(retry)) {
+        location.href = retry;
+      } else {
+        history.back();
+      }
+    };
+  </script>
+</body>
+</html>"#;

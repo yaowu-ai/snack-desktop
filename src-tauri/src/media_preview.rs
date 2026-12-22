@@ -58,6 +58,8 @@ pub(crate) struct MediaPreviewRequest {
     items: Vec<MediaPreviewItem>,
     #[serde(default)]
     initial_index: usize,
+    #[serde(default)]
+    can_add_custom_emoji: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -101,6 +103,7 @@ impl MediaPreviewItem {
             height: self.height,
             items,
             initial_index,
+            can_add_custom_emoji: false,
         }
     }
 }
@@ -124,6 +127,10 @@ pub(crate) struct MediaPreviewLabels {
     load_failed: &'static str,
     previous: &'static str,
     next: &'static str,
+    add_custom_emoji: &'static str,
+    add_custom_emoji_success: &'static str,
+    add_custom_emoji_duplicated: &'static str,
+    add_custom_emoji_failed: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +174,7 @@ pub(crate) struct MediaPreviewState {
     next_version: Mutex<u64>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     programmatic_move: Arc<AtomicBool>,
+    can_add_custom_emoji: AtomicBool,
 }
 
 impl Default for MediaPreviewState {
@@ -180,6 +188,7 @@ impl Default for MediaPreviewState {
             next_request_id: AtomicU64::new(1),
             next_version: Mutex::new(0),
             programmatic_move: Arc::new(AtomicBool::new(false)),
+            can_add_custom_emoji: AtomicBool::new(false),
         }
     }
 }
@@ -192,6 +201,7 @@ pub(crate) struct MediaPreviewWindowState {
     media_url: Option<String>,
     error_message: Option<String>,
     is_video: bool,
+    can_add_custom_emoji: bool,
     gallery_index: usize,
     gallery_length: usize,
     labels: MediaPreviewLabels,
@@ -237,6 +247,10 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             load_failed: "加载失败",
             previous: "上一项",
             next: "下一项",
+            add_custom_emoji: "添加到表情",
+            add_custom_emoji_success: "已添加到自定义表情",
+            add_custom_emoji_duplicated: "该表情已存在",
+            add_custom_emoji_failed: "添加表情失败，请重试",
         },
         Locale::En => MediaPreviewLabels {
             open_external: "Open with System App",
@@ -248,6 +262,10 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             load_failed: "Failed to load",
             previous: "Previous",
             next: "Next",
+            add_custom_emoji: "Add to emojis",
+            add_custom_emoji_success: "Added to custom emojis",
+            add_custom_emoji_duplicated: "Already in custom emojis",
+            add_custom_emoji_failed: "Failed to add emoji",
         },
     }
 }
@@ -344,6 +362,11 @@ pub(crate) async fn preview(
     window: WebviewWindow,
     request: MediaPreviewRequest,
 ) -> Result<MediaPreviewResult, String> {
+    if let Some(state) = app.try_state::<MediaPreviewState>() {
+        state
+            .can_add_custom_emoji
+            .store(request.can_add_custom_emoji, Ordering::SeqCst);
+    }
     let prefetch_items = if request.items.len() > 1 && request.items.len() <= 200 {
         let mut items = request.items.clone();
         for item in &mut items {
@@ -1528,6 +1551,9 @@ pub(crate) fn media_preview_get_state(
             (index, length)
         })
         .unwrap_or((0, 0));
+    let can_add_custom_emoji = app
+        .try_state::<MediaPreviewState>()
+        .is_some_and(|state| state.can_add_custom_emoji.load(Ordering::SeqCst));
     let item = app
         .try_state::<MediaPreviewState>()
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
@@ -1539,6 +1565,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: None,
                 is_video: item.is_video,
+                can_add_custom_emoji: can_add_custom_emoji && !item.is_video,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1549,6 +1576,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: Some(media_url_for_version(item.version)),
                 error_message: None,
                 is_video: item.is_video,
+                can_add_custom_emoji: can_add_custom_emoji && !item.is_video,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1559,6 +1587,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: Some(message),
                 is_video: item.is_video,
+                can_add_custom_emoji: false,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1570,6 +1599,7 @@ pub(crate) fn media_preview_get_state(
             media_url: None,
             error_message: None,
             is_video: false,
+            can_add_custom_emoji: false,
             gallery_index: 0,
             gallery_length: 0,
             labels,
@@ -1743,6 +1773,38 @@ pub(crate) fn media_preview_open_external(
         item.path.clone()
     };
     crate::platform::open_path(&path)
+}
+
+#[tauri::command]
+pub(crate) async fn media_preview_add_custom_emoji(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<crate::custom_emoji::UploadCustomEmojiResult, String> {
+    if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
+        return Err("unauthorized".into());
+    }
+    let (item, allowed) = {
+        let state = app.state::<MediaPreviewState>();
+        let allowed = state.can_add_custom_emoji.load(Ordering::SeqCst);
+        let item = state
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (item, allowed)
+    };
+    if !allowed {
+        return Err("forbidden".into());
+    }
+    let item = item.ok_or("no active media")?;
+    if item.is_video || item.status != MediaLoadStatus::Ready {
+        return Err("image not ready".into());
+    }
+    let source = app
+        .get_webview_window(&item.source_label)
+        .ok_or("source unavailable")?;
+    crate::custom_emoji::add_custom_emoji_from_local_path(&app, &source, item.path, item.filename)
+        .await
 }
 
 #[tauri::command]
@@ -2086,6 +2148,7 @@ mod progressive_preview_tests {
             height: None,
             items: Vec::new(),
             initial_index: 0,
+            can_add_custom_emoji: false,
         }
     }
 

@@ -1,6 +1,10 @@
 pub(crate) mod key;
 pub(crate) mod media;
+pub(crate) mod ocr;
+#[cfg(target_os = "windows")]
+pub(crate) mod ocr_windows;
 pub(crate) mod schema;
+pub(crate) mod search;
 pub(crate) mod store;
 
 use std::collections::HashMap;
@@ -42,6 +46,7 @@ pub(crate) fn initialize(app: &AppHandle) {
         media::resolve_media_cache_root(app),
         Arc::new(media::HttpMediaDownloader),
     ));
+    app.manage(ocr::OcrWorker::spawn(app.clone()));
 }
 
 fn resolve_msgdb_dir(app: &AppHandle) -> PathBuf {
@@ -372,6 +377,13 @@ struct RewriteMessagesRequest {
     items: Vec<MessageRewriteItem>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMessagesRequest {
+    scope: ScopeIdentity,
+    query: search::LocalMessageSearchQuery,
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(payload: serde_json::Value) -> Result<T, StoreError> {
     serde_json::from_value(payload)
         .map_err(|err| StoreError::new("INVALID_PAYLOAD", err.to_string()))
@@ -634,7 +646,19 @@ pub(crate) async fn handle_bridge_call(
                 )
                 .await
             {
-                Ok(res) => res,
+                Ok(res) => {
+                    if let Some(ocr_worker) = app.try_state::<ocr::OcrWorker>() {
+                        ocr_worker.enqueue(
+                            &scope_key,
+                            &req.hash,
+                            &req.kind,
+                            &res.local_path,
+                            &res.mime_type,
+                            res.size,
+                        );
+                    }
+                    res
+                }
                 Err(err) => {
                     crate::logging::write_app_log(
                         app,
@@ -705,6 +729,16 @@ pub(crate) async fn handle_bridge_call(
                     req.mime_type.as_deref(),
                 )
                 .await?;
+            if let Some(ocr_worker) = app.try_state::<ocr::OcrWorker>() {
+                ocr_worker.enqueue(
+                    &scope_key,
+                    &req.hash,
+                    &req.kind,
+                    &res.local_path,
+                    &res.mime_type,
+                    res.size,
+                );
+            }
             serde_json::to_value(res)
                 .map_err(|err| StoreError::new("SERIALIZATION_FAILED", err.to_string()))
         }
@@ -761,6 +795,23 @@ pub(crate) async fn handle_bridge_call(
             let req: ScopeOnlyRequest = parse(payload)?;
             let scope_key = resolve_window_scope(window, &req.scope)?;
             manager.execute(&scope_key, StoreCommand::ListDrafts).await
+        }
+        "msgdb.searchMessages" => {
+            let req: SearchMessagesRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(
+                    &scope_key,
+                    StoreCommand::SearchMessages { query: req.query },
+                )
+                .await
+        }
+        "msgdb.getSearchIndexStatus" => {
+            let req: ScopeOnlyRequest = parse(payload)?;
+            let scope_key = resolve_window_scope(window, &req.scope)?;
+            manager
+                .execute(&scope_key, StoreCommand::GetSearchIndexStatus)
+                .await
         }
         _ => Err(StoreError::new(
             "METHOD_OR_API_UNSUPPORTED",
@@ -2279,8 +2330,292 @@ mod tests {
         assert_eq!(mstats.video.count, 2);
         assert_eq!(mstats.total_bytes, 80);
 
-        // 验证 get_capabilities 声明了 byte_eviction 能力位
+        // 验证 get_capabilities 声明了 byte_eviction / fts5_search / offline_ocr 能力位
         let caps = store::get_capabilities(&conn).unwrap();
         assert!(caps.features.contains(&"byte_eviction".to_string()));
+        assert!(caps.features.contains(&"fts5_search".to_string()));
+        assert!(caps.features.contains(&"offline_ocr".to_string()));
+    }
+
+    #[test]
+    fn schema_v6_to_v7_migration_backfills_fts5_and_supports_cjk_filters_and_ocr() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "f".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let hex_key = "22".repeat(32);
+        keys.set_raw(&scope_key, &hex_key);
+
+        // 1. 构造 v6 数据库并写入一条历史存量消息
+        {
+            let mut v6_conn = Connection::open(&db_path).unwrap();
+            schema::configure_and_migrate_with_steps(
+                &mut v6_conn,
+                &hex_key,
+                &schema::MIGRATIONS[..6],
+                6,
+            )
+            .unwrap();
+            v6_conn
+                .execute(
+                    "INSERT INTO conv_meta (conv_id, kind, team_id, local_min_seq, local_max_seq, has_more_older, last_access)
+                     VALUES ('team_1', 'team_chat', 't1', 1, 1, 0, 1000)",
+                    [],
+                )
+                .unwrap();
+            v6_conn
+                .execute(
+                    "INSERT INTO messages (conv_id, id, seq, version, sender_id, is_mine, message_role, message_type, state, create_time, body_json, cached_at)
+                     VALUES ('team_1', 'm_legacy', 1, 1, 'u_alice', 0, 'user', 'text', 'completed', '2026-06-01T10:00:00Z',
+                             '{\"content\":\"存量合同报价方案 Q3\",\"sender\":{\"id\":\"u_alice\",\"name\":\"张三\"}}', 1000)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 2. 平滑升级至 v7，首次搜索自动回建存量消息的 FTS5 索引
+        let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovered.is_none());
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 7);
+
+        let legacy_hit = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("合同".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy_hit.hits.len(), 1);
+        assert_eq!(legacy_hit.hits[0].message_id, "m_legacy");
+        assert_eq!(legacy_hit.hits[0].team_id.as_deref(), Some("t1"));
+        assert!(legacy_hit.hits[0].match_sources.contains(&"content"));
+
+        // 3. 写入图片、文件、链接与 AI 回复消息，验证多维筛选 + 按会话分组 + 游标分页
+        let img_hash = "a".repeat(64);
+        let m_img = StoredMessage {
+            conv_id: "team_1".to_string(),
+            id: "m_img".to_string(),
+            seq: 2,
+            version: 1,
+            sender_id: "u_bob".to_string(),
+            is_mine: true,
+            message_role: "user".to_string(),
+            message_type: "image".to_string(),
+            state: "completed".to_string(),
+            create_time: "2026-06-05T12:00:00Z".to_string(),
+            body: serde_json::json!({
+                "content": "",
+                "sender": { "id": "u_bob", "name": "李四" },
+                "attachments": [{
+                    "name": "报销截图.png",
+                    "mimeType": "image/png",
+                    "blake3": img_hash,
+                }],
+            }),
+            layout: None,
+            cached_at: 2000,
+            metadata: None,
+            schema_version: None,
+        };
+        let m_link_file = StoredMessage {
+            conv_id: "ai_1".to_string(),
+            id: "m_ai".to_string(),
+            seq: 1,
+            version: 1,
+            sender_id: "assistant".to_string(),
+            is_mine: false,
+            message_role: "assistant".to_string(),
+            message_type: "text".to_string(),
+            state: "completed".to_string(),
+            create_time: "2026-06-10T08:30:00Z".to_string(),
+            body: serde_json::json!({
+                "content": "请查看部署文档 https://docs.snack.dev/release-notes",
+                "attachments": [{
+                    "name": "architecture-v2.pdf",
+                    "mimeType": "application/pdf",
+                }],
+            }),
+            layout: None,
+            cached_at: 3000,
+            metadata: None,
+            schema_version: None,
+        };
+
+        set_meta(
+            &mut conn,
+            "ai_1",
+            ConvMetaPatch {
+                kind: Some("single".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_messages(&mut conn, "team_1", vec![m_img]).unwrap();
+        upsert_messages(&mut conn, "ai_1", vec![m_link_file]).unwrap();
+
+        // 附件文件名 + ASCII 前缀匹配
+        let pdf_res = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("arch".to_string()),
+                categories: Some(vec!["file".to_string()]),
+                sender_role: Some("assistant".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pdf_res.hits.len(), 1);
+        assert_eq!(pdf_res.hits[0].message_id, "m_ai");
+        assert!(pdf_res.hits[0].match_sources.contains(&"attachment"));
+
+        // 4. 图片 OCR 按 BLAKE3 写入并增量回填 FTS5 ocr_tokens，验证 thumb -> image 升级且不降级
+        assert!(search::ocr_should_run(&mut conn, &img_hash, "thumb").unwrap());
+        let updated_thumb = search::save_ocr_result_and_backfill(
+            &mut conn,
+            &img_hash,
+            "done",
+            "增值税电子发票 金额 1280 元",
+            "apple_vision",
+            "thumb",
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated_thumb, 1);
+
+        // thumb 完成后，原图 image 允许升级重跑
+        assert!(search::ocr_should_run(&mut conn, &img_hash, "image").unwrap());
+        let updated_orig = search::save_ocr_result_and_backfill(
+            &mut conn,
+            &img_hash,
+            "done",
+            "增值税专用发票 报销单号 INV2026",
+            "apple_vision",
+            "image",
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated_orig, 1);
+        // 原图完成后不再重跑，且 thumb 结果不能覆盖原图
+        assert!(!search::ocr_should_run(&mut conn, &img_hash, "image").unwrap());
+        assert!(!search::ocr_should_run(&mut conn, &img_hash, "thumb").unwrap());
+        assert_eq!(
+            search::save_ocr_result_and_backfill(
+                &mut conn,
+                &img_hash,
+                "done",
+                "旧缩略图文本",
+                "apple_vision",
+                "thumb",
+                None,
+            )
+            .unwrap(),
+            0
+        );
+
+        // 搜索图内文字：includeOcr = true 命中，includeOcr = false 不命中
+        let ocr_hit = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("发票 INV2026".to_string()),
+                include_ocr: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ocr_hit.hits.len(), 1);
+        assert_eq!(ocr_hit.hits[0].message_id, "m_img");
+        assert!(ocr_hit.hits[0].match_sources.contains(&"ocr"));
+        assert_eq!(
+            ocr_hit.hits[0].matched_ocr_attachment_hash.as_deref(),
+            Some(img_hash.as_str())
+        );
+
+        let no_ocr_hit = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("发票".to_string()),
+                include_ocr: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(no_ocr_hit.hits.is_empty());
+
+        // 5. 状态查询验证
+        let status = search::get_search_index_status(&conn, true).unwrap();
+        assert_eq!(status.indexed_count, 3);
+        assert_eq!(status.total_count, 3);
+        assert_eq!(status.ocr_done_count, 1);
+        assert_eq!(status.engine, "sqlite_fts5");
+
+        // 6. 撤回消息立即从 FTS5 + meta + message_media_ref 清除，严禁再被搜到
+        apply_ops(
+            &mut conn,
+            vec![MessageOp::Recall {
+                conv_id: "team_1".to_string(),
+                message_id: "m_img".to_string(),
+                version: 2,
+                recalled_at: None,
+            }],
+        )
+        .unwrap();
+        let after_recall = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("发票".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(after_recall.hits.is_empty());
+
+        // 撤回并释放媒体后，孤儿 media_ocr 一并清理
+        let released = store::media_release_pending(&mut conn).unwrap();
+        let _ = released;
+        let remaining_ocr: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM media_ocr WHERE hash = ?1",
+                [&img_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_ocr, 0);
+
+        // 7. clear 后索引完全清空
+        store::clear(
+            &mut conn,
+            &ClearScope {
+                all: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_clear = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery::default(),
+        )
+        .unwrap();
+        assert!(after_clear.hits.is_empty());
+        assert_eq!(after_clear.total, 0);
+    }
+
+    #[test]
+    fn ocr_enqueue_filter_skips_svg_gif_non_image_and_oversized() {
+        assert!(ocr::should_enqueue_for_ocr("image", "image/png", 1024));
+        assert!(ocr::should_enqueue_for_ocr("thumb", "image/jpeg", 2048));
+        assert!(!ocr::should_enqueue_for_ocr("video", "video/mp4", 1024));
+        assert!(!ocr::should_enqueue_for_ocr("file", "application/pdf", 1024));
+        assert!(!ocr::should_enqueue_for_ocr("image", "image/svg+xml", 1024));
+        assert!(!ocr::should_enqueue_for_ocr("image", "image/gif", 1024));
+        assert!(!ocr::should_enqueue_for_ocr("image", "image/png", 0));
+        assert!(!ocr::should_enqueue_for_ocr(
+            "image",
+            "image/png",
+            25 * 1024 * 1024
+        ));
     }
 }

@@ -9,7 +9,8 @@
           "bridge_call",
           "bridge_info",
           "bridge_probe",
-          "bridge_update"
+          "bridge_update",
+          "open_desktop_quick_menu"
         ],
         "deny": []
       }

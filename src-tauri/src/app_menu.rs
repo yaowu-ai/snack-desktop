@@ -15,9 +15,11 @@ struct LocalizedMenuState(std::sync::Mutex<Option<Locale>>);
 use crate::attention::DesktopAttentionState;
 #[cfg(windows)]
 use crate::constants::TRAY_ATTENTION_ICON;
+#[cfg(target_os = "macos")]
+use crate::constants::NAVIGATION_MENU_ID;
 #[cfg(any(target_os = "macos", windows))]
 use crate::constants::{
-    ABOUT_ICON, HELP_MENU_CLEAR_CACHE_ID, NAVIGATION_MENU_BACK_ID, NAVIGATION_MENU_ID,
+    ABOUT_ICON, HELP_MENU_CLEAR_CACHE_ID, NAVIGATION_MENU_BACK_ID,
     TRAY_DEFAULT_ICON, TRAY_ID, TRAY_MENU_MEETING_ID, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID,
 };
 #[cfg(any(target_os = "macos", windows))]
@@ -35,16 +37,13 @@ fn navigation_back_accelerator() -> &'static str {
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn setup_navigation_menu(app: &mut tauri::App) -> tauri::Result<()> {
     app.manage(LocalizedMenuState(std::sync::Mutex::new(None)));
-    install_application_menu(app.handle()).map(|_| ())
+    #[cfg(target_os = "macos")]
+    install_application_menu(app.handle()).map(|_| ())?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", windows))]
 fn install_application_menu(app: &AppHandle) -> tauri::Result<bool> {
-    use tauri::menu::{MenuItem, Submenu};
-
-    // Web locale synchronization can repeat on focus or navigation. Tauri's
-    // set_menu removes the old menu first, temporarily changing the Windows
-    // client height. Only replace native menus when their language changes.
     let locale = i18n::snapshot(app).locale;
     let state = app.state::<LocalizedMenuState>();
     let mut installed_locale = state.0.lock().unwrap_or_else(|error| error.into_inner());
@@ -52,49 +51,122 @@ fn install_application_menu(app: &AppHandle) -> tauri::Result<bool> {
         return Ok(false);
     }
 
+    // On Windows, the main window is borderless (decorations: false) with an integrated
+    // quick-menu button next to the minimize button, so we do NOT attach a native menu bar.
+    #[cfg(target_os = "macos")]
+    {
+        let menu = default_app_menu(app)?;
+        crate::logging::write_app_log(
+            app,
+            "info",
+            "app-menu",
+            "Installing simplified macOS application menu",
+            Some(&serde_json::json!({ "previousLocale": *installed_locale, "locale": locale })),
+        );
+        app.set_menu(menu)?;
+    }
+
+    *installed_locale = Some(locale);
+    Ok(true)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn popup_quick_menu(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<(), String> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let selected_site = current_effective_site(app);
+    let site_menu = build_site_menu(app, Some(selected_site)).map_err(|e| e.to_string())?;
+    let clear_cache = MenuItem::with_id(
+        app,
+        HELP_MENU_CLEAR_CACHE_ID,
+        t(app, "desktop.clearCache"),
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let back = MenuItem::with_id(
         app,
         NAVIGATION_MENU_BACK_ID,
         t(app, "desktop.back"),
         true,
         Some(navigation_back_accelerator()),
-    )?;
-    let navigation = Submenu::with_id_and_items(
-        app,
-        NAVIGATION_MENU_ID,
-        t(app, "desktop.navigation"),
-        true,
-        &[&back],
-    )?;
-    let menu = default_app_menu(app)?;
-    let selected_site = app
-        .config()
-        .app
-        .windows
-        .first()
-        .map(|config| crate::site::selected_site(app, &config.url))
-        .unwrap_or_default();
-    let site_menu = build_site_menu(app, Some(selected_site))?;
-    menu.insert(&site_menu, site_menu_position())?;
-    menu.append(&navigation)?;
-    crate::logging::write_app_log(
-        app,
-        "info",
-        "app-menu",
-        "Installing localized application menu",
-        Some(&serde_json::json!({ "previousLocale": *installed_locale, "locale": locale })),
-    );
-    // On Windows, an app-wide menu is inherited by borderless recording windows
-    // and is also attached to existing windows when the locale changes.
-    #[cfg(windows)]
-    app.get_webview_window("main")
-        .ok_or(tauri::Error::WindowNotFound)?
-        .set_menu(menu)?;
-    #[cfg(target_os = "macos")]
-    app.set_menu(menu)?;
-    *installed_locale = Some(locale);
+    )
+    .map_err(|e| e.to_string())?;
+    let sep = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
 
-    Ok(true)
+    let menu = Menu::with_items(app, &[&site_menu, &sep, &clear_cache, &back])
+        .map_err(|e| e.to_string())?;
+
+    if let (Some(px), Some(py)) = (x, y) {
+        window
+            .popup_menu_at(&menu, tauri::LogicalPosition::new(px, py))
+            .map_err(|e| e.to_string())
+    } else {
+        window.popup_menu(&menu).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn list_site_options(app: &AppHandle) -> serde_json::Value {
+    let locale = i18n::snapshot(app).locale;
+    let current = current_effective_site(app);
+    let can_switch = site_switch_block_reason(app).is_none();
+    let sites: Vec<serde_json::Value> = crate::site::SiteKey::ALL
+        .into_iter()
+        .map(|site| {
+            let key = match site {
+                crate::site::SiteKey::Yaowu => "yaowu",
+                crate::site::SiteKey::Jifuwu => "jifuwu",
+                crate::site::SiteKey::Mechlink => "mechlink",
+            };
+            serde_json::json!({
+                "key": key,
+                "label": site_display_name(locale, site),
+                "url": site.homepage_url().as_str(),
+                "current": site == current,
+            })
+        })
+        .collect();
+    let current_key = match current {
+        crate::site::SiteKey::Yaowu => "yaowu",
+        crate::site::SiteKey::Jifuwu => "jifuwu",
+        crate::site::SiteKey::Mechlink => "mechlink",
+    };
+    serde_json::json!({
+        "sites": sites,
+        "currentKey": current_key,
+        "canSwitch": can_switch,
+    })
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn trigger_site_selection(app: &AppHandle, site: crate::site::SiteKey) {
+    handle_site_selection(app, site);
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn trigger_clear_cache(app: &AppHandle) {
+    handle_clear_cache(app);
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn current_effective_site(app: &AppHandle) -> crate::site::SiteKey {
+    app.get_webview_window("main")
+        .and_then(|window| window.url().ok())
+        .and_then(|url| crate::site::SiteKey::from_url(&url))
+        .unwrap_or_else(|| {
+            app.config()
+                .app
+                .windows
+                .first()
+                .map(|config| crate::site::selected_site(app, &config.url))
+                .unwrap_or_default()
+        })
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -131,84 +203,32 @@ fn build_site_menu(
     )
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn site_menu_position() -> usize {
-    1
-}
-
-#[cfg(any(target_os = "macos", windows))]
-fn about_metadata(app: &AppHandle) -> tauri::menu::AboutMetadata<'static> {
-    let package_info = app.package_info();
-    let config = app.config();
-
-    tauri::menu::AboutMetadata {
-        name: Some(package_info.name.clone()),
-        version: Some(package_info.version.to_string()),
-        copyright: config.bundle.copyright.clone(),
-        authors: config
-            .bundle
-            .publisher
-            .clone()
-            .map(|publisher| vec![publisher]),
-        icon: Some(ABOUT_ICON),
-        ..Default::default()
-    }
-}
-
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
-    #[cfg(target_os = "macos")]
     let package_name = app.package_info().name.clone();
-
-    let window_menu = Submenu::with_id_and_items(
-        app,
-        "Window",
-        t(app, "desktop.window"),
-        true,
-        &[
-            &PredefinedMenuItem::minimize(app, Some(&t(app, "desktop.minimize")))?,
-            &PredefinedMenuItem::maximize(app, Some(&t(app, "desktop.maximize")))?,
-            #[cfg(target_os = "macos")]
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, Some(&t(app, "desktop.closeWindow")))?,
-        ],
-    )?;
-
-    let clear_cache = tauri::menu::MenuItem::with_id(
+    let selected_site = current_effective_site(app);
+    let site_menu = build_site_menu(app, Some(selected_site))?;
+    let clear_cache = MenuItem::with_id(
         app,
         HELP_MENU_CLEAR_CACHE_ID,
         t(app, "desktop.clearCache"),
         true,
         None::<&str>,
     )?;
-    #[cfg(not(target_os = "macos"))]
-    let help_separator = PredefinedMenuItem::separator(app)?;
-    #[cfg(not(target_os = "macos"))]
-    let help_about = PredefinedMenuItem::about(
+    let back = MenuItem::with_id(
         app,
-        Some(&t(app, "desktop.about")),
-        Some(about_metadata(app)),
-    )?;
-    let help_menu = Submenu::with_id_and_items(
-        app,
-        "Help",
-        t(app, "desktop.help"),
+        NAVIGATION_MENU_BACK_ID,
+        t(app, "desktop.back"),
         true,
-        &[
-            &clear_cache,
-            #[cfg(not(target_os = "macos"))]
-            &help_separator,
-            #[cfg(not(target_os = "macos"))]
-            &help_about,
-        ],
+        Some(navigation_back_accelerator()),
     )?;
 
+    // Simplified macOS menu bar: App + Edit (required for Cmd+C/V/X/A) + consolidated actions
     Menu::with_items(
         app,
         &[
-            #[cfg(target_os = "macos")]
             &Submenu::with_items(
                 app,
                 package_name,
@@ -220,21 +240,9 @@ fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::W
                         Some(about_metadata(app)),
                     )?,
                     &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::services(app, Some(&t(app, "desktop.services")))?,
-                    &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::hide(app, Some(&t(app, "desktop.hide")))?,
                     &PredefinedMenuItem::hide_others(app, Some(&t(app, "desktop.hideOthers")))?,
                     &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::quit(app, Some(&t(app, "desktop.quit")))?,
-                ],
-            )?,
-            #[cfg(windows)]
-            &Submenu::with_items(
-                app,
-                t(app, "desktop.file"),
-                true,
-                &[
-                    &PredefinedMenuItem::close_window(app, Some(&t(app, "desktop.closeWindow")))?,
                     &PredefinedMenuItem::quit(app, Some(&t(app, "desktop.quit")))?,
                 ],
             )?,
@@ -252,18 +260,18 @@ fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::W
                     &PredefinedMenuItem::select_all(app, Some(&t(app, "desktop.selectAll")))?,
                 ],
             )?,
-            #[cfg(target_os = "macos")]
-            &Submenu::with_items(
+            &Submenu::with_id_and_items(
                 app,
-                t(app, "desktop.view"),
+                NAVIGATION_MENU_ID,
+                t(app, "desktop.navigation"),
                 true,
-                &[&PredefinedMenuItem::fullscreen(
-                    app,
-                    Some(&t(app, "desktop.fullscreen")),
-                )?],
+                &[
+                    &site_menu,
+                    &PredefinedMenuItem::separator(app)?,
+                    &clear_cache,
+                    &back,
+                ],
             )?,
-            &window_menu,
-            &help_menu,
         ],
     )
 }
@@ -518,27 +526,60 @@ pub(crate) fn sync_site_after_load(
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn about_metadata(app: &AppHandle) -> tauri::menu::AboutMetadata<'static> {
+    let package_info = app.package_info();
+    let config = app.config();
+
+    tauri::menu::AboutMetadata {
+        name: Some(package_info.name.clone()),
+        version: Some(package_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config
+            .bundle
+            .publisher
+            .clone()
+            .map(|publisher| vec![publisher]),
+        icon: Some(ABOUT_ICON),
+        ..Default::default()
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn restore_site_menu_selection(app: &AppHandle, selected: Option<crate::site::SiteKey>) {
-    #[cfg(windows)]
-    let menu = app.get_webview_window("main").and_then(|main| main.menu());
     #[cfg(target_os = "macos")]
-    let menu = app.menu();
-    let Some(menu) = menu else {
-        return;
-    };
-    let Some(site_menu) = menu
-        .get(crate::site::SITE_MENU_ID)
-        .and_then(|item| item.as_submenu().cloned())
-    else {
-        return;
-    };
-    for site in crate::site::SiteKey::ALL {
-        let Some(item) = site_menu.get(site.menu_id()) else {
-            continue;
+    {
+        let Some(menu) = app.menu() else {
+            return;
         };
-        if let Some(item) = item.as_check_menuitem() {
-            let is_selected = selected == Some(site);
-            let _ = item.set_checked(is_selected);
+        let site_menu = menu
+            .get(crate::site::SITE_MENU_ID)
+            .and_then(|item| item.as_submenu().cloned())
+            .or_else(|| {
+                menu.get(NAVIGATION_MENU_ID)
+                    .and_then(|item| item.as_submenu().cloned())
+                    .and_then(|nav| nav.get(crate::site::SITE_MENU_ID))
+                    .and_then(|item| item.as_submenu().cloned())
+            });
+        let Some(site_menu) = site_menu else {
+            return;
+        };
+        for site in crate::site::SiteKey::ALL {
+            let Some(item) = site_menu.get(site.menu_id()) else {
+                continue;
+            };
+            if let Some(item) = item.as_check_menuitem() {
+                let is_selected = selected == Some(site);
+                let _ = item.set_checked(is_selected);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = selected;
+        if let Some(tray) = app.tray_by_id(TRAY_ID) {
+            if let Ok(menu) = build_status_menu(app) {
+                let _ = tray.set_menu(Some(menu));
+            }
         }
     }
 }
@@ -559,16 +600,16 @@ fn handle_clear_cache(app: &AppHandle) {
         show_site_switch_message(app, &t(app, "desktop.clearCacheUnavailable"), &reason);
         return;
     }
-    if !confirm_clear_cache(app) {
+    let Some(mode) = confirm_clear_cache(app) else {
         return;
-    }
-    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu") {
+    };
+    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu", mode) {
         crate::logging::write_app_log(
             app,
             "warn",
             "web-cache",
             "Failed to schedule web cache reset",
-            Some(&serde_json::json!({ "reason": error })),
+            Some(&serde_json::json!({ "reason": error, "mode": mode })),
         );
         show_site_switch_message(
             app,
@@ -580,15 +621,17 @@ fn handle_clear_cache(app: &AppHandle) {
     crate::download::clear_inline_downloads("main");
     crate::navigation::close_image_previews(app);
     crate::media_preview::close_all(app);
-    if let Some(window) = app.get_webview_window("main") {
-        if let Err(error) = window.clear_all_browsing_data() {
-            crate::logging::write_app_log(
-                app,
-                "warn",
-                "web-cache",
-                "Could not clear live webview browsing data before restart",
-                Some(&serde_json::json!({ "reason": error.to_string() })),
-            );
+    if mode == crate::web_cache::ClearCacheMode::All {
+        if let Some(window) = app.get_webview_window("main") {
+            if let Err(error) = window.clear_all_browsing_data() {
+                crate::logging::write_app_log(
+                    app,
+                    "warn",
+                    "web-cache",
+                    "Could not clear live webview browsing data before restart",
+                    Some(&serde_json::json!({ "reason": error.to_string() })),
+                );
+            }
         }
     }
     app.request_restart();
@@ -603,22 +646,45 @@ fn cache_reset_block_reason(app: &AppHandle) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn confirm_clear_cache(app: &AppHandle) -> bool {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+fn confirm_clear_cache(app: &AppHandle) -> Option<crate::web_cache::ClearCacheMode> {
+    use rfd::{MessageButtons, MessageDialog, MessageLevel};
 
     let locale = i18n::snapshot(app).locale;
-    let action = t(app, "desktop.clearCacheAction");
+    let preserve_action = clear_cache_preserve_login_action(locale);
+    let all_action = clear_cache_all_action(locale);
+    let cancel_action = t(app, "desktop.cancel");
     let result = MessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title(clear_cache_confirmation_title(locale))
         .set_description(clear_cache_confirmation_description(locale))
-        .set_buttons(MessageButtons::OkCancelCustom(
-            action.clone(),
-            t(app, "desktop.cancel"),
+        .set_buttons(MessageButtons::YesNoCancelCustom(
+            preserve_action.clone(),
+            all_action.clone(),
+            cancel_action,
         ))
         .show();
-    matches!(result, MessageDialogResult::Ok)
-        || matches!(result, MessageDialogResult::Custom(ref label) if label == &action)
+    map_clear_cache_dialog_result(&result, &preserve_action, &all_action)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn map_clear_cache_dialog_result(
+    result: &rfd::MessageDialogResult,
+    preserve_action: &str,
+    all_action: &str,
+) -> Option<crate::web_cache::ClearCacheMode> {
+    use rfd::MessageDialogResult;
+
+    match result {
+        MessageDialogResult::Yes => Some(crate::web_cache::ClearCacheMode::PreserveLogin),
+        MessageDialogResult::No => Some(crate::web_cache::ClearCacheMode::All),
+        MessageDialogResult::Custom(label) if label == preserve_action => {
+            Some(crate::web_cache::ClearCacheMode::PreserveLogin)
+        }
+        MessageDialogResult::Custom(label) if label == all_action => {
+            Some(crate::web_cache::ClearCacheMode::All)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -629,6 +695,16 @@ fn clear_cache_confirmation_title(locale: Locale) -> String {
 #[cfg(any(target_os = "macos", windows))]
 fn clear_cache_confirmation_description(locale: Locale) -> String {
     i18n::text(locale, locale, "desktop.clearCacheDescription")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_preserve_login_action(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCachePreserveLoginAction")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn clear_cache_all_action(locale: Locale) -> String {
+    i18n::text(locale, locale, "desktop.clearCacheAllAction")
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -701,13 +777,17 @@ pub(crate) fn setup_macos_status_menu(app: &mut tauri::App) -> tauri::Result<()>
 }
 
 #[cfg(test)]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod tests {
     use super::{
-        clear_cache_confirmation_description, clear_cache_confirmation_title,
-        site_switch_confirmation_description, site_switch_confirmation_title,
+        clear_cache_all_action, clear_cache_confirmation_description,
+        clear_cache_confirmation_title, clear_cache_preserve_login_action,
+        map_clear_cache_dialog_result, site_switch_confirmation_description,
+        site_switch_confirmation_title,
     };
     use crate::site::SiteKey;
+    use crate::web_cache::ClearCacheMode;
+    use rfd::MessageDialogResult;
 
     #[test]
     fn site_switch_confirmation_uses_the_target_site_name() {
@@ -726,14 +806,46 @@ mod tests {
     }
 
     #[test]
-    fn clear_cache_confirmation_explains_restart_and_data_impact() {
+    fn clear_cache_confirmation_explains_both_modes_and_maps_results() {
+        let locale = crate::i18n::Locale::Zh;
+        assert_eq!(clear_cache_confirmation_title(locale), "选择清除缓存方式");
+        let description = clear_cache_confirmation_description(locale);
+        assert!(description.contains("清除缓存（保留登录）"));
+        assert!(description.contains("清除全部缓存"));
+        assert!(description.contains("本地会议录音与站点设置不受影响"));
+
+        let preserve = clear_cache_preserve_login_action(locale);
+        let all = clear_cache_all_action(locale);
+        assert_eq!(preserve, "清除缓存（保留登录）");
+        assert_eq!(all, "清除全部缓存");
+
         assert_eq!(
-            clear_cache_confirmation_title(crate::i18n::Locale::Zh),
-            "是否清除缓存并重启 Snack？"
+            map_clear_cache_dialog_result(&MessageDialogResult::Yes, &preserve, &all),
+            Some(ClearCacheMode::PreserveLogin)
         );
         assert_eq!(
-            clear_cache_confirmation_description(crate::i18n::Locale::Zh),
-            "清除后将重置本地网页缓存并重新启动 Snack。当前登录状态和页面未保存的内容会丢失，本地会议录音与站点设置不受影响。"
+            map_clear_cache_dialog_result(&MessageDialogResult::No, &preserve, &all),
+            Some(ClearCacheMode::All)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(
+                &MessageDialogResult::Custom(preserve.clone()),
+                &preserve,
+                &all
+            ),
+            Some(ClearCacheMode::PreserveLogin)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(
+                &MessageDialogResult::Custom(all.clone()),
+                &preserve,
+                &all
+            ),
+            Some(ClearCacheMode::All)
+        );
+        assert_eq!(
+            map_clear_cache_dialog_result(&MessageDialogResult::Cancel, &preserve, &all),
+            None
         );
     }
 }
@@ -767,6 +879,41 @@ fn build_status_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::
         true,
         None::<&str>,
     )?;
+    #[cfg(windows)]
+    let menu = {
+        let selected_site = current_effective_site(app);
+        let site_menu = build_site_menu(app, Some(selected_site))?;
+        let clear_cache = MenuItem::with_id(
+            app,
+            HELP_MENU_CLEAR_CACHE_ID,
+            t(app, "desktop.clearCache"),
+            true,
+            None::<&str>,
+        )?;
+        let back = MenuItem::with_id(
+            app,
+            NAVIGATION_MENU_BACK_ID,
+            t(app, "desktop.back"),
+            true,
+            None::<&str>,
+        )?;
+        Menu::with_items(
+            app,
+            &[
+                &show,
+                &meeting,
+                &PredefinedMenuItem::separator(app)?,
+                &site_menu,
+                &clear_cache,
+                &back,
+                &PredefinedMenuItem::separator(app)?,
+                &about,
+                &PredefinedMenuItem::separator(app)?,
+                &quit,
+            ],
+        )?
+    };
+    #[cfg(not(windows))]
     let menu = Menu::with_items(
         app,
         &[
