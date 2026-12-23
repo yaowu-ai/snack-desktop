@@ -728,7 +728,7 @@ fn decode_data_image_url(raw: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn load_source_image_bytes(
+pub(crate) async fn load_source_image_bytes(
     app: &AppHandle,
     window: &WebviewWindow,
     request: &PrepareCustomEmojiRequest,
