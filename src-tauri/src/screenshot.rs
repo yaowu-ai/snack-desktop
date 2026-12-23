@@ -6,7 +6,7 @@
 //! main webview through the revisioned Tauri bridge.
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -275,7 +275,7 @@ fn validate_and_decode_confirmed_png(png_base64: &str) -> Result<Vec<u8>, String
 }
 
 #[cfg(target_os = "macos")]
-fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
     use objc2_foundation::NSData;
 
@@ -291,8 +291,69 @@ fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+fn encode_png_as_cf_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let rgba = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let p = rgba.get_pixel(x, y).0;
+            // Composite alpha over white for legacy Win32 apps reading CF_DIB;
+            // modern apps still receive full alpha via the "PNG" format.
+            let a = u16::from(p[3]);
+            let inv = 255 - a;
+            let r = ((u16::from(p[0]) * a + 255 * inv) / 255) as u8;
+            let g = ((u16::from(p[1]) * a + 255 * inv) / 255) as u8;
+            let b = ((u16::from(p[2]) * a + 255 * inv) / 255) as u8;
+            dib.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    Some(dib)
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn set_windows_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::System::{DataExchange, Memory};
+
+    let hmem = Memory::GlobalAlloc(Memory::GMEM_MOVEABLE, bytes.len());
+    if hmem.is_null() {
+        return Err("GlobalAlloc failed for clipboard data".to_string());
+    }
+    let ptr = Memory::GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        let _ = Memory::GlobalFree(hmem);
+        return Err("GlobalLock failed for clipboard data".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    Memory::GlobalUnlock(hmem);
+    if DataExchange::SetClipboardData(format, hmem as _).is_null() {
+        let _ = Memory::GlobalFree(hmem);
+        return Err("SetClipboardData failed".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange;
+
+    const CF_DIB: u32 = 8;
+    let dib_bytes = encode_png_as_cf_dib(png_bytes);
 
     unsafe {
         if DataExchange::OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -305,20 +366,9 @@ fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
             if png_format == 0 {
                 return Err("Failed to register PNG clipboard format".to_string());
             }
-            let hmem = Memory::GlobalAlloc(Memory::GMEM_MOVEABLE, png_bytes.len());
-            if hmem.is_null() {
-                return Err("GlobalAlloc failed for clipboard PNG".to_string());
-            }
-            let ptr = Memory::GlobalLock(hmem) as *mut u8;
-            if ptr.is_null() {
-                let _ = Memory::GlobalFree(hmem);
-                return Err("GlobalLock failed for clipboard PNG".to_string());
-            }
-            std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), ptr, png_bytes.len());
-            Memory::GlobalUnlock(hmem);
-            if DataExchange::SetClipboardData(png_format, hmem as _).is_null() {
-                let _ = Memory::GlobalFree(hmem);
-                return Err("SetClipboardData failed for PNG".to_string());
+            set_windows_clipboard_bytes(png_format, png_bytes)?;
+            if let Some(dib) = dib_bytes.as_deref() {
+                let _ = set_windows_clipboard_bytes(CF_DIB, dib);
             }
             Ok(())
         })();
@@ -328,8 +378,54 @@ fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn write_png_to_clipboard(_png_bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_png_to_clipboard(_png_bytes: &[u8]) -> Result<(), String> {
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CopyImageClipboardRequest {
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    #[serde(default)]
+    pub(crate) blake3: Option<String>,
+}
+
+fn ensure_png_bytes(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if raw_bytes.len() >= PNG_MAGIC.len() && &raw_bytes[..PNG_MAGIC.len()] == PNG_MAGIC {
+        return Ok(raw_bytes.to_vec());
+    }
+    let decoded = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("Failed to decode image for clipboard: {e}"))?;
+    let mut out = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode clipboard PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Bridge entry point: download/resolve an image attachment and write it to the system clipboard.
+pub(crate) async fn copy_image_to_clipboard(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: CopyImageClipboardRequest,
+) -> Result<(), String> {
+    let raw_bytes = crate::custom_emoji::load_source_image_bytes(
+        &app,
+        &window,
+        &crate::custom_emoji::PrepareCustomEmojiRequest {
+            url: request.url,
+            filename: None,
+            blake3: request.blake3,
+        },
+    )
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let png_bytes = ensure_png_bytes(&raw_bytes)?;
+        write_png_to_clipboard(&png_bytes)
+    })
+    .await
+    .map_err(|_| "Clipboard worker panicked".to_string())?
 }
 
 /// Bridge entry point: capture screen and wait for user annotation confirm/cancel.
