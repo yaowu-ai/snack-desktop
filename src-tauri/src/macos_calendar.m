@@ -41,6 +41,43 @@ static char *result(NSString *status, NSArray *items) {
     return strndup(json.bytes, json.length);
 }
 
+// EventKit participants may have a display name, an address only, or neither.
+// Keep the agenda local and omit addresses without a display name.
+static NSArray *participantNames(EKEvent *event) {
+    NSMutableArray *names = [NSMutableArray array];
+    for (EKParticipant *person in event.attendees) {
+        if (person.name.length) [names addObject:person.name];
+        if (names.count >= 100) break;
+    }
+    return names;
+}
+
+static NSString *repeatFrequency(EKEvent *event) {
+    EKRecurrenceRule *rule = event.recurrenceRules.firstObject;
+    if (!rule) return event.hasRecurrenceRules ? @"recurring" : nil;
+    if (rule.interval != 1 || event.recurrenceRules.count != 1) return @"recurring";
+    switch (rule.frequency) {
+        case EKRecurrenceFrequencyDaily: return @"daily";
+        case EKRecurrenceFrequencyWeekly: return @"weekly";
+        case EKRecurrenceFrequencyMonthly: return @"monthly";
+        case EKRecurrenceFrequencyYearly: return @"yearly";
+        default: return @"recurring";
+    }
+}
+
+static NSDictionary *agendaItem(EKEvent *event) {
+    NSString *notes = event.notes ?: @"";
+    if (notes.length > 1000) {
+        NSRange range = [notes rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 1000)];
+        notes = [notes substringWithRange:range];
+    }
+    return @{@"id":event.eventIdentifier, @"title":event.title ?: @"", @"location":event.location ?: @"",
+             @"start":@(llround(event.startDate.timeIntervalSince1970 * 1000)),
+             @"end":@(llround(event.endDate.timeIntervalSince1970 * 1000)), @"allDay":@(event.allDay),
+             @"description":notes, @"organizer":event.organizer.name ?: @"", @"attendees":participantNames(event),
+             @"attendeeCount":@(event.attendees.count), @"recurrence":repeatFrequency(event) ?: (id)[NSNull null]};
+}
+
 char *snack_calendar_events(int64_t start, int64_t end, int32_t prompt) {
     @autoreleasepool {
         EKEventStore *store = [EKEventStore new];
@@ -51,9 +88,7 @@ char *snack_calendar_events(int64_t start, int64_t end, int32_t prompt) {
         NSMutableArray *items = [NSMutableArray array];
         for (EKEvent *event in [store eventsMatchingPredicate:query]) {
             if (event.status == EKEventStatusCanceled || !event.eventIdentifier || !event.startDate || !event.endDate) continue;
-            [items addObject:@{@"id":event.eventIdentifier, @"title":event.title ?: @"", @"location":event.location ?: @"",
-                               @"start":@(llround(event.startDate.timeIntervalSince1970 * 1000)),
-                               @"end":@(llround(event.endDate.timeIntervalSince1970 * 1000)), @"allDay":@(event.allDay)}];
+            [items addObject:agendaItem(event)];
             if (items.count >= 1000) break;
         }
         return result(@"connected", items);
