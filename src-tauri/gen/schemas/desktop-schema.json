@@ -387,6 +387,12 @@
           "markdownDescription": "Allow the passive recording notice to read its current presentation state."
         },
         {
+          "description": "Allow the screenshot annotation overlay window to read state, confirm, or cancel capture.",
+          "type": "string",
+          "const": "allow-screenshot-overlay",
+          "markdownDescription": "Allow the screenshot annotation overlay window to read state, confirm, or cancel capture."
+        },
+        {
           "description": "Allow the remote Snack web app to update desktop unread attention state.",
           "type": "string",
           "const": "allow-set-desktop-attention",

@@ -48,8 +48,36 @@ pub(crate) async fn bridge_call(
     require_allowed_main_webview(&window)?;
     match resolve_probe(&probe_from_call(&request)).status {
         BridgeProbeStatus::Supported => dispatch_call(app, window, request).await,
-        BridgeProbeStatus::UpdateRequired => Ok(start_required_update(&app).await),
-        BridgeProbeStatus::Unsupported => Ok(unsupported_response(&app, &request)),
+        BridgeProbeStatus::UpdateRequired => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge",
+                "Bridge call requires newer contract revision",
+                Some(&serde_json::json!({
+                    "method": request.method,
+                    "requiredContractRevision": request.required_contract_revision,
+                    "currentContractRevision": BRIDGE_CONTRACT_REVISION,
+                    "apiVersion": request.api_version,
+                })),
+            );
+            Ok(start_required_update(&app).await)
+        }
+        BridgeProbeStatus::Unsupported => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge",
+                "Bridge call method or api version unsupported",
+                Some(&serde_json::json!({
+                    "method": request.method,
+                    "requiredContractRevision": request.required_contract_revision,
+                    "currentContractRevision": BRIDGE_CONTRACT_REVISION,
+                    "apiVersion": request.api_version,
+                })),
+            );
+            Ok(unsupported_response(&app, &request))
+        }
     }
 }
 
@@ -79,14 +107,29 @@ async fn dispatch_call(
     request: BridgeCallRequest,
 ) -> Result<BridgeCallResponse, String> {
     let unsupported = unsupported_response(&app, &request);
+    let method = request.method.trim().to_string();
+    let app_for_log = app.clone();
     let context = BridgeContext { app, window };
-    let result = registry::dispatch(context, request.method.trim(), request.payload).await;
+    let result = registry::dispatch(context, &method, request.payload).await;
     Ok(match result {
         Some(Ok(data)) => BridgeCallResponse::Ok { data },
-        Some(Err(error)) => BridgeCallResponse::Unsupported {
-            code: error.code,
-            message: error.message,
-        },
+        Some(Err(error)) => {
+            crate::logging::write_app_log(
+                &app_for_log,
+                "error",
+                "bridge",
+                "Bridge method handler failed",
+                Some(&serde_json::json!({
+                    "method": method,
+                    "code": error.code,
+                    "error": error.message,
+                })),
+            );
+            BridgeCallResponse::Unsupported {
+                code: error.code,
+                message: error.message,
+            }
+        }
         None => unsupported,
     })
 }
