@@ -119,6 +119,18 @@ impl StartupRecovery {
             }
 
             if attempt > 1 {
+                let current_url = self
+                    .committed_url
+                    .lock()
+                    .expect("startup navigation lock")
+                    .clone();
+                let retry_target = recovery_url(&self.entry_url, current_url)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| self.entry_url.to_string());
+                if let Ok(fallback) = Url::parse(&crate::desktop_chrome::fallback_offline_url(&retry_target)) {
+                    let _ = window.navigate(fallback);
+                    return;
+                }
                 let retry = i18n::t(app, "common.retry");
                 let response = AsyncMessageDialog::new()
                     .set_title("Snack")

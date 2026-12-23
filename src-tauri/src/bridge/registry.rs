@@ -30,6 +30,38 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "desktop.site.list",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_site_list_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.site.switch",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_site_switch_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.cache.clear",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_cache_clear_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.navigation.back",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: desktop_navigation_back_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "updater.prefetch",
             introduced_contract_revision: 15,
             api_versions: &[1],
@@ -286,6 +318,22 @@ const METHODS: &[BridgeMethodRegistration] = &[
     },
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "msgdb.searchMessages",
+            introduced_contract_revision: 16,
+            api_versions: &[1],
+        },
+        handler: msgdb_search_messages_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "msgdb.getSearchIndexStatus",
+            introduced_contract_revision: 16,
+            api_versions: &[1],
+        },
+        handler: msgdb_get_search_index_status_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "media.preview",
             introduced_contract_revision: 9,
             api_versions: &[1],
@@ -403,6 +451,22 @@ const METHODS: &[BridgeMethodRegistration] = &[
             api_versions: &[1, 2, 3, 4],
         },
         handler: recording_overlay_sync_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "screenshot.capture",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: screenshot_capture_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "emoji.prepareCustom",
+            introduced_contract_revision: 17,
+            api_versions: &[1],
+        },
+        handler: emoji_prepare_custom_handler,
     },
 ];
 
@@ -611,6 +675,20 @@ fn msgdb_list_drafts_handler(
     payload: serde_json::Value,
 ) -> BridgeHandlerFuture {
     msgdb_dispatch(context, "msgdb.listDrafts", payload)
+}
+
+fn msgdb_search_messages_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.searchMessages", payload)
+}
+
+fn msgdb_get_search_index_status_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    msgdb_dispatch(context, "msgdb.getSearchIndexStatus", payload)
 }
 
 fn video_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
@@ -1025,13 +1103,131 @@ fn diagnostics_error(message: String) -> BridgeHandlerError {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopSiteSwitchPayload {
+    site_key: crate::site::SiteKey,
+}
+
+fn desktop_site_list_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            Ok(crate::app_menu::list_site_options(&ctx.app))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = ctx;
+            Ok(serde_json::json!({ "sites": [], "currentKey": "yaowu", "canSwitch": false }))
+        }
+    })
+}
+
+fn desktop_site_switch_handler(ctx: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let parsed: DesktopSiteSwitchPayload =
+            serde_json::from_value(payload).map_err(|error| BridgeHandlerError {
+                code: "INVALID_PAYLOAD",
+                message: format!("invalid desktop.site.switch payload: {error}"),
+            })?;
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let app = ctx.app.clone();
+            let site = parsed.site_key;
+            std::thread::spawn(move || {
+                crate::app_menu::trigger_site_selection(&app, site);
+            });
+            Ok(serde_json::json!({ "switched": true }))
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = (ctx, parsed);
+            Ok(serde_json::json!({ "switched": false }))
+        }
+    })
+}
+
+fn desktop_cache_clear_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let app = ctx.app.clone();
+            std::thread::spawn(move || {
+                crate::app_menu::trigger_clear_cache(&app);
+            });
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = ctx;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn desktop_navigation_back_handler(ctx: BridgeContext, _payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        crate::navigation::navigate_back(&ctx.window);
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn screenshot_capture_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        validate_empty_payload(&payload)?;
+        let response = crate::screenshot::capture(context.app, context.window)
+            .await
+            .map_err(|(code, message)| BridgeHandlerError { code, message })?;
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
+fn emoji_prepare_custom_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: crate::custom_emoji::PrepareCustomEmojiRequest = parse_payload(payload)?;
+        let response = crate::custom_emoji::prepare_for_bridge(context.app, context.window, request)
+            .await
+            .map_err(|message| BridgeHandlerError {
+                code: "CUSTOM_EMOJI_PREPARE_FAILED",
+                message,
+            })?;
+        serde_json::to_value(response).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 47);
+        assert_eq!(descriptors().len(), 55);
+        for v17_method in [
+            "desktop.site.list",
+            "desktop.site.switch",
+            "desktop.cache.clear",
+            "desktop.navigation.back",
+            "screenshot.capture",
+            "emoji.prepareCustom",
+        ] {
+            let reg = find(v17_method).expect(v17_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 17);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
+        for v16_method in ["msgdb.searchMessages", "msgdb.getSearchIndexStatus"] {
+            let reg = find(v16_method).expect(v16_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 16);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
         for msgdb_method in [
             "msgdb.getPage",
             "msgdb.upsertMessages",
