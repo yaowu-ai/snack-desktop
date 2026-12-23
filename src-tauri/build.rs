@@ -55,6 +55,7 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_macos_notification();
+        build_macos_calendar();
         build_audio_tap();
         build_file_preview();
         build_media_preview();
@@ -278,4 +279,28 @@ fn build_macos_notification() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=snack_macos_notification");
     println!("cargo:rustc-link-lib=framework=UserNotifications");
+}
+
+fn build_macos_calendar() {
+    use std::{path::PathBuf, process::Command};
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let object = out.join("macos_calendar.o");
+    println!("cargo:rerun-if-changed=src/macos_calendar.m");
+    assert!(Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-arch", arch,
+            "-mmacosx-version-min=10.15", "-Wall", "-Werror", "-c",
+            "src/macos_calendar.m", "-o"])
+        .arg(&object).status().expect("compile macOS calendar bridge").success());
+    assert!(Command::new("xcrun").args(["ar", "crs"])
+        .arg(out.join("libsnack_macos_calendar.a")).arg(&object)
+        .status().expect("archive macOS calendar bridge").success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_macos_calendar");
+    println!("cargo:rustc-link-lib=framework=EventKit");
 }
