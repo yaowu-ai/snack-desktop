@@ -256,7 +256,7 @@ fn can_copy_video(v: &Value, w: u64, h: u64, hdr: bool) -> bool {
         && matches!(v["level"].as_i64(), Some(1..=41))
 }
 fn convert(root: &Path, dir: &Path, cancel: &AtomicBool, max_bytes: u64) -> Result<(), String> {
-    let mut probe = Command::new(binary(root, "ffprobe"));
+    let mut probe = crate::process::background_command(binary(root, "ffprobe"));
     probe.current_dir(dir).args(["-v","error"]).args(INPUT).args(["-show_entries","stream=codec_name,codec_type,profile,level,width,height,pix_fmt,color_transfer,avg_frame_rate,channels","-of","json","in"]).stdout(File::create(dir.join("probe")).map_err(|_|"VIDEO_TEMP")?);
     run(probe, cancel, max_bytes)?;
     let p = dir.join("probe");
@@ -282,7 +282,7 @@ fn convert(root: &Path, dir: &Path, cancel: &AtomicBool, max_bytes: u64) -> Resu
         Some("smpte2084" | "arib-std-b67")
     );
     let copy = can_copy_video(v, w, h, hdr);
-    let mut cmd = Command::new(binary(root, "ffmpeg"));
+    let mut cmd = crate::process::background_command(binary(root, "ffmpeg"));
     cmd.current_dir(dir)
         .args(["-nostdin", "-v", "error"])
         .args(INPUT)
@@ -344,14 +344,8 @@ fn convert(root: &Path, dir: &Path, cancel: &AtomicBool, max_bytes: u64) -> Resu
     run(cmd, cancel, max_bytes)
 }
 fn run(mut cmd: Command, cancel: &AtomicBool, max_bytes: u64) -> Result<(), String> {
+    crate::process::hide_window(&mut cmd);
     cmd.stderr(Stdio::null()).stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let dir = cmd.get_current_dir().ok_or("VIDEO_TEMP")?.to_path_buf();
     let mut child = cmd.spawn().map_err(|_| "VIDEO_RUNTIME")?;
     let start = Instant::now();

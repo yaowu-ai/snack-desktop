@@ -31,29 +31,16 @@ pub(crate) fn initialization_script() -> String {
 
     format!(
         r#"(function () {{
-  var safeTop = {safe_top};
   try {{
     Object.defineProperty(window, '__SNACK_DESKTOP_CHROME__', {{
-      value: Object.freeze({{ mode: 'integrated', platform: '{platform}', safeTop: safeTop }}),
+      value: Object.freeze({{ mode: 'integrated', platform: '{platform}' }}),
       configurable: true
     }});
   }} catch (_) {{}}
 
-  function applyChromeRootAttrs() {{
-    var root = document.documentElement;
-    if (!root) return false;
-    root.setAttribute('data-desktop-chrome', 'integrated');
-    root.setAttribute('data-desktop-platform', '{platform}');
-    if (!root.style.getPropertyValue('--desktop-safe-top')) {{
-      root.style.setProperty('--desktop-safe-top', safeTop + 'px');
-    }}
-    return true;
-  }}
-  if (!applyChromeRootAttrs()) {{
-    document.addEventListener('DOMContentLoaded', applyChromeRootAttrs, {{ once: true }});
-  }}
-
   if ('{platform}' !== 'windows') return;
+
+  var safeTop = {safe_top};
 
   function invokeTauri(cmd, args) {{
     var inv = (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)
@@ -318,19 +305,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initialization_script_injects_compact_safe_top_metadata_and_root_attributes() {
-        let script = initialization_script();
-        assert!(script.contains("safeTop: safeTop"));
-        assert!(script.contains("var safeTop = 32;"));
-        assert!(script.contains("data-desktop-chrome"));
-        assert!(script.contains("data-desktop-platform"));
-        assert!(script.contains("--desktop-safe-top"));
-    }
-
-    #[test]
     fn fallback_offline_page_uses_compact_32px_topbar_and_macos_inset() {
         assert!(FALLBACK_HTML.contains("height: 32px;"));
-        assert!(FALLBACK_HTML.contains("html[data-desktop-platform=\"macos\"] .topbar"));
+        assert!(FALLBACK_HTML.contains("body.platform-macos .topbar"));
         assert!(FALLBACK_HTML.contains("data-tauri-drag-region=\"deep\""));
     }
 }

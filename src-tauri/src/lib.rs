@@ -22,6 +22,7 @@ mod macos_notification;
 mod windows_notification;
 mod notification_permission;
 mod platform;
+mod process;
 mod record_import;
 mod screenshot;
 mod site;
@@ -296,9 +297,7 @@ pub fn run() {
             }
             #[cfg(windows)]
             {
-                window_builder = window_builder
-                    .decorations(false)
-                    .browser_accelerator_keys(devtools_enabled);
+                window_builder = window_builder.decorations(false);
             }
 
             let window = window_builder.build()?;
