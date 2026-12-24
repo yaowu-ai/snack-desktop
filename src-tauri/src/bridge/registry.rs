@@ -476,6 +476,22 @@ const METHODS: &[BridgeMethodRegistration] = &[
         },
         handler: clipboard_write_image_handler,
     },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.autostart.get",
+            introduced_contract_revision: 19,
+            api_versions: &[1],
+        },
+        handler: desktop_autostart_get_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "desktop.autostart.set",
+            introduced_contract_revision: 19,
+            api_versions: &[1],
+        },
+        handler: desktop_autostart_set_handler,
+    },
 ];
 
 fn msgdb_dispatch(
@@ -1228,13 +1244,56 @@ fn clipboard_write_image_handler(
     })
 }
 
+fn desktop_autostart_get_handler(
+    context: BridgeContext,
+    _payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let state = crate::autostart::get_state(&context.app).map_err(|message| {
+            BridgeHandlerError {
+                code: "AUTOSTART_READ_FAILED",
+                message,
+            }
+        })?;
+        serde_json::to_value(state).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
+fn desktop_autostart_set_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: crate::autostart::SetAutoStartRequest = parse_payload(payload)?;
+        let state =
+            crate::autostart::set_enabled(&context.app, request.enabled).map_err(|message| {
+                BridgeHandlerError {
+                    code: "AUTOSTART_WRITE_FAILED",
+                    message,
+                }
+            })?;
+        serde_json::to_value(state).map_err(|error| BridgeHandlerError {
+            code: "SERIALIZATION_FAILED",
+            message: error.to_string(),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 56);
+        assert_eq!(descriptors().len(), 58);
+        for v19_method in ["desktop.autostart.get", "desktop.autostart.set"] {
+            let reg = find(v19_method).expect(v19_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 19);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
         let clipboard_reg = find("clipboard.writeImage").expect("clipboard.writeImage");
         assert_eq!(clipboard_reg.descriptor.introduced_contract_revision, 18);
         assert_eq!(clipboard_reg.descriptor.api_versions, &[1]);

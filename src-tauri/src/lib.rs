@@ -1,5 +1,6 @@
 mod app_menu;
 mod attention;
+mod autostart;
 mod bridge;
 mod chat_video;
 mod commands;
@@ -187,6 +188,7 @@ pub fn run() {
         ])
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
+            autostart::initialize(app.handle());
             web_cache::apply_pending_reset(app.handle());
             task_queue::initialize(app.handle());
             bridge::initialize(app.handle());
