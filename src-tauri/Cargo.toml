@@ -33,9 +33,11 @@ crossbeam-channel = "0.5"
 fs4 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 minisign-verify = "0.2"
 notify-rust = "4.18.0"
+png = "0.18"
 rand = "0.8"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "json"] }
 rfd = "0.15"

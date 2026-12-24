@@ -476,6 +476,14 @@ const METHODS: &[BridgeMethodRegistration] = &[
         },
         handler: emoji_prepare_custom_handler,
     },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "clipboard.writeImage",
+            introduced_contract_revision: 18,
+            api_versions: &[1],
+        },
+        handler: clipboard_write_image_handler,
+    },
 ];
 
 fn msgdb_dispatch(
@@ -1219,13 +1227,32 @@ fn emoji_prepare_custom_handler(
     })
 }
 
+fn clipboard_write_image_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: crate::screenshot::CopyImageClipboardRequest = parse_payload(payload)?;
+        crate::screenshot::copy_image_to_clipboard(context.app, context.window, request)
+            .await
+            .map_err(|message| BridgeHandlerError {
+                code: "CLIPBOARD_WRITE_IMAGE_FAILED",
+                message,
+            })?;
+        Ok(serde_json::json!({ "copied": true }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 56);
+        assert_eq!(descriptors().len(), 57);
+        let clipboard_reg = find("clipboard.writeImage").expect("clipboard.writeImage");
+        assert_eq!(clipboard_reg.descriptor.introduced_contract_revision, 18);
+        assert_eq!(clipboard_reg.descriptor.api_versions, &[1]);
         let calendar = find("calendar.events").expect("calendar.events");
         assert_eq!(calendar.descriptor.introduced_contract_revision, 18);
         assert_eq!(calendar.descriptor.api_versions, &[1]);
