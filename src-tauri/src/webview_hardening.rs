@@ -6,6 +6,9 @@ pub(crate) fn apply_main_webview_hardening(window: &WebviewWindow, devtools_enab
     let _ = window.with_webview(move |platform_webview| {
         #[cfg(windows)]
         {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+            use windows_core::Interface;
+
             let controller = platform_webview.controller();
             unsafe {
                 if let Ok(core) = controller.CoreWebView2() {
@@ -14,6 +17,9 @@ pub(crate) fn apply_main_webview_hardening(window: &WebviewWindow, devtools_enab
                         let _ = settings.SetIsStatusBarEnabled(false);
                         let _ = settings.SetIsZoomControlEnabled(false);
                         let _ = settings.SetAreDevToolsEnabled(devtools_enabled);
+                        if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                            let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(devtools_enabled);
+                        }
                     }
                 }
             }

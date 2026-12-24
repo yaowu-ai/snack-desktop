@@ -62,49 +62,49 @@ fn run_open_command(mut command: Command) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn build_open_command(path: &Path) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg(path);
     command
 }
 
 #[cfg(target_os = "macos")]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg("-R").arg(path);
     command
 }
 
 #[cfg(windows)]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("explorer.exe");
+    let mut command = crate::process::command("explorer.exe");
     command.arg(format!("/select,{}", path.to_string_lossy()));
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_open_command(path: &Path) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(path);
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(path.parent().unwrap_or_else(|| Path::new("/")));
     command
 }
 
 #[cfg(target_os = "macos")]
 fn build_open_url_command(url: &str) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg(url);
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_open_url_command(url: &str) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(url);
     command
 }

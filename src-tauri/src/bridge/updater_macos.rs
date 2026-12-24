@@ -3,7 +3,6 @@ use std::io::{Cursor, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use flate2::read::GzDecoder;
 use tauri::{AppHandle, Manager};
@@ -256,7 +255,9 @@ fn replace_bundle_same_volume(
     // `extract_dir` has been atomically renamed to `app_bundle_path`; disarm its TempDir cleanup.
     let _ = extract_dir.keep();
     let _ = backup_dir.close();
-    let _ = Command::new("/usr/bin/touch").arg(app_bundle_path).status();
+    let _ = crate::process::command("/usr/bin/touch")
+        .arg(app_bundle_path)
+        .status();
     Ok(())
 }
 
@@ -271,7 +272,7 @@ fn replace_bundle_with_admin_privileges(
         escape_applescript_string(&shell_script)
     );
 
-    let output = Command::new("/usr/bin/osascript")
+    let output = crate::process::command("/usr/bin/osascript")
         .arg("-e")
         .arg(&apple_script)
         .output()
