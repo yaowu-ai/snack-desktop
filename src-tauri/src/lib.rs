@@ -7,6 +7,7 @@ mod commands;
 mod constants;
 mod custom_emoji;
 mod desktop_chrome;
+mod devtools;
 mod download;
 mod file_preview;
 mod i18n;
@@ -30,6 +31,7 @@ mod task_queue;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
+mod webview_hardening;
 mod window_state;
 
 use app_menu::install_close_to_status_menu;
@@ -106,6 +108,7 @@ pub fn run() {
             bridge::bridge_probe,
             bridge::bridge_update,
             desktop_chrome::open_desktop_quick_menu,
+            devtools::open_desktop_devtools,
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
@@ -236,6 +239,7 @@ pub fn run() {
             };
 
             let user_agent = desktop_user_agent();
+            let devtools_enabled = devtools::is_enabled(app.handle());
             let app_handle = app.handle().clone();
             let page_load_app_handle = app.handle().clone();
             let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
@@ -244,8 +248,12 @@ pub fn run() {
             let mut window_builder = WebviewWindowBuilder::from_config(app, &window_config)?
                 .visible(false)
                 .user_agent(&user_agent)
+                .devtools(devtools_enabled)
+                .zoom_hotkeys_enabled(false)
+                .accept_first_mouse(true)
                 .initialization_script(web_runtime_recovery::initialization_script())
                 .initialization_script(desktop_chrome::initialization_script())
+                .initialization_script(devtools::initialization_script(devtools_enabled))
                 .initialization_script(
                     "Object.defineProperty(window, 'snackImageWindowV1', { value: true });",
                 )
@@ -287,10 +295,13 @@ pub fn run() {
             }
             #[cfg(windows)]
             {
-                window_builder = window_builder.decorations(false);
+                window_builder = window_builder
+                    .decorations(false)
+                    .browser_accelerator_keys(devtools_enabled);
             }
 
             let window = window_builder.build()?;
+            webview_hardening::apply_main_webview_hardening(&window, devtools_enabled);
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;
@@ -302,6 +313,7 @@ pub fn run() {
                 "Main webview created",
                 Some(&serde_json::json!({
                     "userAgent": user_agent,
+                    "devtoolsEnabled": devtools_enabled,
                     "url": window.url().map(|url| url.to_string()).unwrap_or_default(),
                 })),
             );

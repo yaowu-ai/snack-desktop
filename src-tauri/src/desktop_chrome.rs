@@ -163,8 +163,13 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
       background: #f8fafc;
       color: #0f172a;
       overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-user-select: none;
       user-select: none;
+      -webkit-touch-callout: none;
     }
+    img, a { -webkit-user-drag: none; }
+    :focus:not(:focus-visible) { outline: none; }
     .topbar {
       position: fixed;
       top: 0; left: 0; right: 0;
@@ -176,6 +181,8 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
       background: #ffffff;
       border-bottom: 1px solid #e2e8f0;
     }
+    body.platform-macos .topbar { padding-left: 78px; }
+    body.platform-macos .win-only { display: none; }
     .brand { font-size: 13px; font-weight: 600; color: #334155; }
     .controls { display: flex; height: 100%; }
     .ctrl-btn {
@@ -206,6 +213,7 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
     }
     h1 { font-size: 18px; font-weight: 600; margin-bottom: 10px; }
     p { font-size: 13px; color: #64748b; line-height: 1.6; margin-bottom: 24px; }
+    .status { font-size: 12px; color: #fe720a; min-height: 18px; margin-bottom: 12px; }
     .actions { display: flex; flex-direction: column; gap: 10px; }
     .btn {
       height: 40px;
@@ -231,15 +239,16 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
     <span class="brand" data-tauri-drag-region>Snack</span>
     <div class="controls">
       <button class="ctrl-btn" id="btn-menu" title="快捷菜单（切换站点 / 清除缓存 / 后退）">☰</button>
-      <button class="ctrl-btn" id="btn-min" title="最小化">—</button>
-      <button class="ctrl-btn" id="btn-max" title="最大化/还原">□</button>
-      <button class="ctrl-btn close" id="btn-close" title="关闭">×</button>
+      <button class="ctrl-btn win-only" id="btn-min" title="最小化">—</button>
+      <button class="ctrl-btn win-only" id="btn-max" title="最大化/还原">□</button>
+      <button class="ctrl-btn close win-only" id="btn-close" title="关闭">×</button>
     </div>
   </div>
   <div class="main">
     <div class="card">
       <h1>页面加载失败</h1>
       <p>当前无法连接到 Snack 服务，请检查网络或尝试切换站点、清除缓存。</p>
+      <div class="status" id="online-status"></div>
       <div class="actions">
         <button class="btn primary" id="action-retry">重新加载</button>
         <button class="btn" id="action-menu">切换站点 / 清除缓存 / 后退</button>
@@ -248,6 +257,10 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
   </div>
   <script>
     window.__SNACK_WEB_TITLEBAR_READY__ = true;
+    if (/Mac/i.test(navigator.platform || navigator.userAgent || '')) {
+      document.body.classList.add('platform-macos');
+    }
+    window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     function invokeTauri(cmd, args) {
       var inv = (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke)
         || (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke);
@@ -257,12 +270,7 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
       var rect = el.getBoundingClientRect();
       invokeTauri('open_desktop_quick_menu', { x: Math.round(rect.left), y: Math.round(rect.bottom + 2) });
     }
-    document.getElementById('btn-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
-    document.getElementById('action-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
-    document.getElementById('btn-min').onclick = function () { invokeTauri('plugin:window|minimize', { label: 'main' }); };
-    document.getElementById('btn-max').onclick = function () { invokeTauri('plugin:window|toggle_maximize', { label: 'main' }); };
-    document.getElementById('btn-close').onclick = function () { invokeTauri('plugin:window|close', { label: 'main' }); };
-    document.getElementById('action-retry').onclick = function () {
+    function retryNavigation() {
       var params = new URLSearchParams(location.search);
       var retry = params.get('retry');
       if (retry && /^https?:\/\//.test(retry)) {
@@ -270,7 +278,18 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
       } else {
         history.back();
       }
-    };
+    }
+    document.getElementById('btn-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
+    document.getElementById('action-menu').onclick = function (e) { openMenuFromEl(e.currentTarget); };
+    document.getElementById('btn-min').onclick = function () { invokeTauri('plugin:window|minimize', { label: 'main' }); };
+    document.getElementById('btn-max').onclick = function () { invokeTauri('plugin:window|toggle_maximize', { label: 'main' }); };
+    document.getElementById('btn-close').onclick = function () { invokeTauri('plugin:window|close', { label: 'main' }); };
+    document.getElementById('action-retry').onclick = retryNavigation;
+    window.addEventListener('online', function () {
+      var status = document.getElementById('online-status');
+      if (status) status.textContent = '网络已恢复，正在重新连接…';
+      setTimeout(retryNavigation, 800);
+    });
   </script>
 </body>
 </html>"#;
