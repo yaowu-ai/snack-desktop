@@ -280,6 +280,8 @@ pub fn run() {
                         meeting::shortcut_policy::clear_account_binding();
                     }
                     if payload.event() == PageLoadEvent::Finished {
+                        #[cfg(target_os = "macos")]
+                        desktop_chrome::sync_macos_traffic_lights(&window);
                         #[cfg(any(target_os = "macos", windows))]
                         app_menu::sync_site_after_load(
                             &page_load_app_handle,
@@ -302,12 +304,12 @@ pub fn run() {
             }
 
             let window = window_builder.build()?;
-            #[cfg(target_os = "macos")]
-            desktop_chrome::hide_macos_traffic_lights(&window);
             webview_hardening::apply_main_webview_hardening(&window, devtools_enabled);
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;
+            #[cfg(target_os = "macos")]
+            desktop_chrome::sync_macos_traffic_lights(&window);
 
             logging::write_app_log(
                 app.handle(),
@@ -363,14 +365,22 @@ pub fn run() {
                     ..
                 } if label == "main" => {
                     if let Some(main_window) = app.get_webview_window("main") {
-                        desktop_chrome::hide_macos_traffic_lights(&main_window);
+                        desktop_chrome::sync_macos_traffic_lights(&main_window);
                     }
                 }
                 tauri::RunEvent::WindowEvent {
-                    event: tauri::WindowEvent::Focused(true),
+                    label,
+                    event: tauri::WindowEvent::Focused(focused),
                     ..
                 } => {
-                    notification_permission::invalidate_cache();
+                    if focused {
+                        notification_permission::invalidate_cache();
+                    }
+                    if label == "main" {
+                        if let Some(main_window) = app.get_webview_window("main") {
+                            desktop_chrome::sync_macos_traffic_lights(&main_window);
+                        }
+                    }
                 }
                 _ => {}
             }

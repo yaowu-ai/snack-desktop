@@ -6,10 +6,11 @@ use tauri::{
 pub(crate) const FALLBACK_SCHEME: &str = "snack-fallback";
 pub(crate) const DESKTOP_SAFE_TOP_PX: u32 = 32;
 
-/// Hide native 12pt macOS traffic light buttons so web/fallback chrome can render
-/// compact 10px controls while keeping native Overlay window corners, shadow, and fullscreen.
+/// Hide native 12pt macOS traffic light buttons in windowed mode so web/fallback chrome can
+/// render compact 10px controls while keeping native Overlay window corners, shadow, and fullscreen.
+/// Restores them in native fullscreen so the auto-hiding macOS menu bar controls continue to work.
 #[cfg(target_os = "macos")]
-pub(crate) fn hide_macos_traffic_lights(window: &WebviewWindow) {
+pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
     let handle = window.clone();
     let _ = window.run_on_main_thread(move || {
         use objc2::{
@@ -17,9 +18,7 @@ pub(crate) fn hide_macos_traffic_lights(window: &WebviewWindow) {
             runtime::{AnyObject, Bool},
         };
 
-        if handle.is_fullscreen().unwrap_or(false) {
-            return;
-        }
+        let is_fullscreen = handle.is_fullscreen().unwrap_or(false);
         let Ok(pointer) = handle.ns_window() else {
             return;
         };
@@ -27,13 +26,18 @@ pub(crate) fn hide_macos_traffic_lights(window: &WebviewWindow) {
         if ns_window.is_null() {
             return;
         }
+        let hidden = if is_fullscreen { Bool::NO } else { Bool::YES };
+        let enabled = if is_fullscreen { Bool::YES } else { Bool::NO };
+        let alpha: f64 = if is_fullscreen { 1.0 } else { 0.0 };
         unsafe {
             // NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2
             for button_kind in 0usize..=2usize {
                 let button: *mut AnyObject =
                     msg_send![ns_window, standardWindowButton: button_kind];
                 if !button.is_null() {
-                    let (): () = msg_send![button, setHidden: Bool::YES];
+                    let (): () = msg_send![button, setHidden: hidden];
+                    let (): () = msg_send![button, setAlphaValue: alpha];
+                    let (): () = msg_send![button, setEnabled: enabled];
                 }
             }
         }

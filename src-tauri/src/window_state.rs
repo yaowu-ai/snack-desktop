@@ -177,6 +177,8 @@ pub(crate) fn restore_track_and_show(app: &AppHandle, window: &WebviewWindow) {
         if should_maximize {
             maximize_without_fullscreen(&worker_app, &worker_window);
         }
+        #[cfg(target_os = "macos")]
+        crate::desktop_chrome::sync_macos_traffic_lights(&worker_window);
         track(&worker_app, &worker_window, path, (MIN_WIDTH, MIN_HEIGHT));
     });
 }
