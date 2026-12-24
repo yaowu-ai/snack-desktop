@@ -293,22 +293,7 @@ pub(crate) fn setup_windows_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
-            use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-
-            let should_show = match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => true,
-                _ => false,
-            };
-
-            if should_show {
+            if should_show_main_window_on_tray_event(&event) {
                 show_main_window(tray.app_handle());
             }
         })
@@ -346,7 +331,26 @@ pub(crate) fn setup_windows_tray(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn should_show_main_window_on_tray_event(event: &tauri::tray::TrayIconEvent) -> bool {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        }
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -768,7 +772,12 @@ pub(crate) fn setup_macos_status_menu(app: &mut tauri::App) -> tauri::Result<()>
         .icon_as_template(true)
         .tooltip("Snack")
         .menu(&menu)
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if should_show_main_window_on_tray_event(&event) {
+                show_main_window(tray.app_handle());
+            }
+        })
         .build(app)?;
 
     register_status_menu_events(app);
@@ -782,12 +791,52 @@ mod tests {
     use super::{
         clear_cache_all_action, clear_cache_confirmation_description,
         clear_cache_confirmation_title, clear_cache_preserve_login_action,
-        map_clear_cache_dialog_result, site_switch_confirmation_description,
-        site_switch_confirmation_title,
+        map_clear_cache_dialog_result, should_show_main_window_on_tray_event,
+        site_switch_confirmation_description, site_switch_confirmation_title,
     };
     use crate::site::SiteKey;
     use crate::web_cache::ClearCacheMode;
     use rfd::MessageDialogResult;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent, TrayIconId};
+    use tauri::{PhysicalPosition, PhysicalSize, Position, Rect, Size};
+
+    #[test]
+    fn tray_left_click_shows_main_window_and_right_click_does_not() {
+        let id = TrayIconId::new("main-tray");
+        let position = PhysicalPosition::new(0.0, 0.0);
+        let rect = Rect {
+            position: Position::Physical(PhysicalPosition::new(0, 0)),
+            size: Size::Physical(PhysicalSize::new(22, 22)),
+        };
+
+        assert!(should_show_main_window_on_tray_event(&TrayIconEvent::Click {
+            id: id.clone(),
+            position,
+            rect,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        }));
+        assert!(should_show_main_window_on_tray_event(&TrayIconEvent::DoubleClick {
+            id: id.clone(),
+            position,
+            rect,
+            button: MouseButton::Left,
+        }));
+        assert!(!should_show_main_window_on_tray_event(&TrayIconEvent::Click {
+            id: id.clone(),
+            position,
+            rect,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Down,
+        }));
+        assert!(!should_show_main_window_on_tray_event(&TrayIconEvent::Click {
+            id,
+            position,
+            rect,
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+        }));
+    }
 
     #[test]
     fn site_switch_confirmation_uses_the_target_site_name() {
