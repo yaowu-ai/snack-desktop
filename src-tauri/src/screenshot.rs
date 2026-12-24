@@ -328,7 +328,10 @@ fn encode_png_as_cf_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "windows")]
 unsafe fn set_windows_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
-    use windows_sys::Win32::System::{DataExchange, Memory};
+    use windows_sys::Win32::{
+        Foundation,
+        System::{DataExchange, Memory},
+    };
 
     let hmem = Memory::GlobalAlloc(Memory::GMEM_MOVEABLE, bytes.len());
     if hmem.is_null() {
@@ -336,13 +339,13 @@ unsafe fn set_windows_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), S
     }
     let ptr = Memory::GlobalLock(hmem) as *mut u8;
     if ptr.is_null() {
-        let _ = Memory::GlobalFree(hmem);
+        let _ = Foundation::GlobalFree(hmem);
         return Err("GlobalLock failed for clipboard data".to_string());
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
     Memory::GlobalUnlock(hmem);
     if DataExchange::SetClipboardData(format, hmem as _).is_null() {
-        let _ = Memory::GlobalFree(hmem);
+        let _ = Foundation::GlobalFree(hmem);
         return Err("SetClipboardData failed".to_string());
     }
     Ok(())
