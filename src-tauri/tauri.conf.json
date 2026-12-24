@@ -50,7 +50,9 @@
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "headerImage": null,
-        "sidebarImage": null
+        "sidebarImage": null,
+        "template": "nsis/installer.nsi",
+        "languages": ["SimpChinese", "English"]
       }
     },
     "macOS": {

@@ -372,6 +372,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_autostart_requires_contract_nineteen() {
+        for method in ["desktop.autostart.get", "desktop.autostart.set"] {
+            let request = probe(method, 19, 1);
+            let old = resolve_probe_for_revision(&request, 18);
+            assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+            assert_eq!(old.current_contract_revision, 18);
+            assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+            assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+            assert_eq!(
+                resolve_probe(&probe(method, 19, 2)).status,
+                BridgeProbeStatus::Unsupported
+            );
+        }
+    }
+
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {
         BridgeProbeRequest {
             method: method.to_string(),
