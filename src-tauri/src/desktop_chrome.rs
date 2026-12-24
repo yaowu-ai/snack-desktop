@@ -6,6 +6,40 @@ use tauri::{
 pub(crate) const FALLBACK_SCHEME: &str = "snack-fallback";
 pub(crate) const DESKTOP_SAFE_TOP_PX: u32 = 32;
 
+/// Hide native 12pt macOS traffic light buttons so web/fallback chrome can render
+/// compact 10px controls while keeping native Overlay window corners, shadow, and fullscreen.
+#[cfg(target_os = "macos")]
+pub(crate) fn hide_macos_traffic_lights(window: &WebviewWindow) {
+    let handle = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        use objc2::{
+            msg_send,
+            runtime::{AnyObject, Bool},
+        };
+
+        if handle.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        let Ok(pointer) = handle.ns_window() else {
+            return;
+        };
+        let ns_window = pointer.cast::<AnyObject>();
+        if ns_window.is_null() {
+            return;
+        }
+        unsafe {
+            // NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2
+            for button_kind in 0usize..=2usize {
+                let button: *mut AnyObject =
+                    msg_send![ns_window, standardWindowButton: button_kind];
+                if !button.is_null() {
+                    let (): () = msg_send![button, setHidden: Bool::YES];
+                }
+            }
+        }
+    });
+}
+
 pub(crate) fn fallback_offline_url(retry_url: &str) -> String {
     let base = if cfg!(windows) {
         format!("http://{FALLBACK_SCHEME}.localhost/offline")
@@ -27,18 +61,23 @@ pub(crate) fn initialization_script() -> String {
     } else {
         "linux"
     };
+    let macos_traffic_lights = if cfg!(target_os = "macos") {
+        "custom"
+    } else {
+        "none"
+    };
     let safe_top = DESKTOP_SAFE_TOP_PX;
 
     format!(
         r#"(function () {{
   try {{
     Object.defineProperty(window, '__SNACK_DESKTOP_CHROME__', {{
-      value: Object.freeze({{ mode: 'integrated', platform: '{platform}' }}),
+      value: Object.freeze({{ mode: 'integrated', platform: '{platform}', macosTrafficLights: '{macos_traffic_lights}' }}),
       configurable: true
     }});
   }} catch (_) {{}}
 
-  if ('{platform}' !== 'windows') return;
+  if ('{platform}' !== 'windows' && '{platform}' !== 'macos') return;
 
   var safeTop = {safe_top};
 
@@ -69,6 +108,35 @@ pub(crate) fn initialization_script() -> String {
     var bar = document.createElement('div');
     bar.id = FALLBACK_ID;
     bar.setAttribute('data-tauri-drag-region', 'deep');
+    if ('{platform}' === 'macos') {{
+      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:' + safeTop + 'px;z-index:2147483647;display:flex;align-items:center;padding-left:15px;gap:6px;background:transparent;pointer-events:none;font-family:system-ui,-apple-system,sans-serif;';
+      function makeMacDot(bg, title, onClick) {{
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.title = title;
+        btn.style.cssText = 'width:10px;height:10px;border-radius:9999px;border:0.5px solid rgba(0,0,0,0.12);background:' + bg + ';cursor:pointer;pointer-events:auto;padding:0;flex-shrink:0;';
+        btn.onclick = onClick;
+        return btn;
+      }}
+      bar.appendChild(makeMacDot('#ff5f57', '关闭', function () {{
+        invokeTauri('plugin:window|close', {{ label: 'main' }});
+      }}));
+      bar.appendChild(makeMacDot('#febc2e', '最小化', function () {{
+        invokeTauri('plugin:window|minimize', {{ label: 'main' }});
+      }}));
+      bar.appendChild(makeMacDot('#28c840', '全屏', function (e) {{
+        if (e.altKey) {{
+          invokeTauri('plugin:window|toggle_maximize', {{ label: 'main' }});
+        }} else {{
+          invokeTauri('plugin:window|is_fullscreen', {{ label: 'main' }}).then(function (fs) {{
+            invokeTauri('plugin:window|set_fullscreen', {{ label: 'main', value: !fs }});
+          }});
+        }}
+      }}));
+      document.body.appendChild(bar);
+      return;
+    }}
+
     bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:' + safeTop + 'px;z-index:2147483647;display:flex;justify-content:flex-end;align-items:stretch;background:#ffffff;border-bottom:1px solid #f1f5f9;pointer-events:auto;font-family:system-ui,-apple-system,sans-serif;';
 
     var controls = document.createElement('div');
@@ -186,9 +254,20 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
       border-bottom: 1px solid #f1f5f9;
     }
     body.platform-macos .topbar,
-    html[data-desktop-platform="macos"] .topbar { padding-left: 84px; }
+    html[data-desktop-platform="macos"] .topbar { padding-left: 14px; }
     body.platform-macos .win-only,
     html[data-desktop-platform="macos"] .win-only { display: none; }
+    .mac-controls { display: none; align-items: center; gap: 6px; margin-right: 10px; }
+    body.platform-macos .mac-controls,
+    html[data-desktop-platform="macos"] .mac-controls { display: flex; }
+    .mac-dot {
+      width: 10px; height: 10px; border-radius: 9999px;
+      border: 0.5px solid rgba(0,0,0,0.12); padding: 0; cursor: pointer;
+    }
+    .mac-dot.close { background: #ff5f57; }
+    .mac-dot.min { background: #febc2e; }
+    .mac-dot.zoom { background: #28c840; }
+    .topbar-left { display: flex; align-items: center; }
     .brand { font-size: 12px; font-weight: 600; color: #334155; }
     .controls { display: flex; height: 100%; }
     .ctrl-btn {
@@ -242,7 +321,14 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <div class="topbar" data-tauri-drag-region="deep">
-    <span class="brand">Snack</span>
+    <div class="topbar-left">
+      <div class="mac-controls">
+        <button class="mac-dot close" id="btn-mac-close" title="关闭"></button>
+        <button class="mac-dot min" id="btn-mac-min" title="最小化"></button>
+        <button class="mac-dot zoom" id="btn-mac-zoom" title="全屏"></button>
+      </div>
+      <span class="brand">Snack</span>
+    </div>
     <div class="controls">
       <button class="ctrl-btn" id="btn-menu" title="快捷菜单（切换站点 / 清除缓存 / 后退）">☰</button>
       <button class="ctrl-btn win-only" id="btn-min" title="最小化">—</button>
@@ -290,6 +376,17 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
     document.getElementById('btn-min').onclick = function () { invokeTauri('plugin:window|minimize', { label: 'main' }); };
     document.getElementById('btn-max').onclick = function () { invokeTauri('plugin:window|toggle_maximize', { label: 'main' }); };
     document.getElementById('btn-close').onclick = function () { invokeTauri('plugin:window|close', { label: 'main' }); };
+    document.getElementById('btn-mac-close').onclick = function () { invokeTauri('plugin:window|close', { label: 'main' }); };
+    document.getElementById('btn-mac-min').onclick = function () { invokeTauri('plugin:window|minimize', { label: 'main' }); };
+    document.getElementById('btn-mac-zoom').onclick = function (e) {
+      if (e.altKey) {
+        invokeTauri('plugin:window|toggle_maximize', { label: 'main' });
+      } else {
+        invokeTauri('plugin:window|is_fullscreen', { label: 'main' }).then(function (fs) {
+          invokeTauri('plugin:window|set_fullscreen', { label: 'main', value: !fs });
+        });
+      }
+    };
     document.getElementById('action-retry').onclick = retryNavigation;
     window.addEventListener('online', function () {
       var status = document.getElementById('online-status');
@@ -305,9 +402,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_offline_page_uses_compact_32px_topbar_and_macos_inset() {
+    fn fallback_offline_page_uses_compact_32px_topbar_and_macos_10px_controls() {
         assert!(FALLBACK_HTML.contains("height: 32px;"));
-        assert!(FALLBACK_HTML.contains("body.platform-macos .topbar"));
+        assert!(FALLBACK_HTML.contains("body.platform-macos .mac-controls"));
+        assert!(FALLBACK_HTML.contains("width: 10px; height: 10px;"));
         assert!(FALLBACK_HTML.contains("data-tauri-drag-region=\"deep\""));
     }
 }

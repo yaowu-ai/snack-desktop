@@ -43,6 +43,8 @@ use app_menu::setup_navigation_menu;
 #[cfg(windows)]
 use app_menu::setup_windows_tray;
 use navigation::handle_new_window_request;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 use tauri::{webview::PageLoadEvent, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 use web::desktop_user_agent;
@@ -292,8 +294,7 @@ pub fn run() {
             {
                 window_builder = window_builder
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true)
-                    .traffic_light_position(tauri::LogicalPosition::new(12.0, 16.0));
+                    .hidden_title(true);
             }
             #[cfg(windows)]
             {
@@ -301,6 +302,8 @@ pub fn run() {
             }
 
             let window = window_builder.build()?;
+            #[cfg(target_os = "macos")]
+            desktop_chrome::hide_macos_traffic_lights(&window);
             webview_hardening::apply_main_webview_hardening(&window, devtools_enabled);
             #[cfg(windows)]
             setup_navigation_menu(app)?;
@@ -353,6 +356,15 @@ pub fn run() {
                     // A visible recording overlay must never prevent a Dock click from restoring
                     // the main window. Restoring keeps the user's current route unchanged.
                     app_menu::show_main_window(app);
+                }
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::Resized(_),
+                    ..
+                } if label == "main" => {
+                    if let Some(main_window) = app.get_webview_window("main") {
+                        desktop_chrome::hide_macos_traffic_lights(&main_window);
+                    }
                 }
                 tauri::RunEvent::WindowEvent {
                     event: tauri::WindowEvent::Focused(true),
