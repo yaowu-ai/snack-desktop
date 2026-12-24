@@ -1,4 +1,5 @@
 mod browser;
+mod calendar;
 pub(crate) mod protocol;
 mod registry;
 mod updater;

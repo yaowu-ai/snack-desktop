@@ -13,6 +13,10 @@
 	<string>AppIcon</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Snack 需要读取日历，以展示会议日程并在会前提醒你录音。不会修改日历。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Snack 需要读取日历，以展示会议日程并在会前提醒你录音。不会修改日历。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Snack 需要使用麦克风录制现场声音并在本地生成会议转写。</string>
 	<key>NSAudioCaptureUsageDescription</key>

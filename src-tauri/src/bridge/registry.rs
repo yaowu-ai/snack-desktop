@@ -30,6 +30,14 @@ struct BridgeMethodRegistration {
 const METHODS: &[BridgeMethodRegistration] = &[
     BridgeMethodRegistration {
         descriptor: BridgeMethodDescriptor {
+            method: "calendar.events",
+            introduced_contract_revision: 18,
+            api_versions: &[1],
+        },
+        handler: calendar_events_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
             method: "desktop.site.list",
             introduced_contract_revision: 17,
             api_versions: &[1],
@@ -710,6 +718,13 @@ fn video_handler(context: BridgeContext, payload: serde_json::Value) -> BridgeHa
     })
 }
 
+fn calendar_events_handler(_: BridgeContext, payload: serde_json::Value) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request = parse_payload(payload)?;
+        super::calendar::read(request).await
+    })
+}
+
 fn browser_open_handler(
     _context: BridgeContext,
     payload: serde_json::Value,
@@ -1234,10 +1249,13 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 56);
+        assert_eq!(descriptors().len(), 57);
         let clipboard_reg = find("clipboard.writeImage").expect("clipboard.writeImage");
         assert_eq!(clipboard_reg.descriptor.introduced_contract_revision, 18);
         assert_eq!(clipboard_reg.descriptor.api_versions, &[1]);
+        let calendar = find("calendar.events").expect("calendar.events");
+        assert_eq!(calendar.descriptor.introduced_contract_revision, 18);
+        assert_eq!(calendar.descriptor.api_versions, &[1]);
         for v17_method in [
             "desktop.site.list",
             "desktop.site.switch",
