@@ -1051,6 +1051,19 @@ pub(crate) fn meeting_check_permissions(
 }
 
 #[tauri::command]
+pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, String> {
+    require_allowed_window(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(capture_macos::audio_input_active())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn meeting_request_quick_recording(
     app: AppHandle,
     window: WebviewWindow,
