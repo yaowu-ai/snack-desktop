@@ -6,17 +6,28 @@ use tauri::{
 pub(crate) const FALLBACK_SCHEME: &str = "snack-fallback";
 pub(crate) const DESKTOP_SAFE_TOP_PX: u32 = 32;
 
-/// Hide native 12pt macOS traffic light buttons in windowed mode so web/fallback chrome can
-/// render compact 10px controls while keeping native Overlay window corners, shadow, and fullscreen.
-/// Restores them in native fullscreen so the auto-hiding macOS menu bar controls continue to work.
+/// Hide native macOS traffic light buttons in windowed mode so web/fallback chrome can
+/// render 12px custom controls while keeping native Overlay window corners, shadow, and fullscreen.
+///
+/// AppKit ignores `-[NSWindow miniaturize:]` whenever `NSWindowMiniaturizeButton` is hidden,
+/// disabled, or has `alphaValue == 0`. Keep the miniaturize button enabled, unhidden, nearly
+/// transparent (`0.001`), and parked off-screen in windowed mode so `plugin:window|minimize`
+/// and Cmd+M animate cleanly into the Dock without intercepting mouse input. Restores all
+/// native buttons in fullscreen so the auto-hiding macOS menu bar controls continue to work.
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
     let handle = window.clone();
     let _ = window.run_on_main_thread(move || {
+        use std::sync::OnceLock;
+
         use objc2::{
             msg_send,
             runtime::{AnyObject, Bool},
         };
+        use objc2_foundation::{NSPoint, NSRect};
+
+        static SAVED_MIN_ORIGIN: OnceLock<(f64, f64)> = OnceLock::new();
+        const OFFSCREEN_ORIGIN: f64 = -1000.0;
 
         let is_fullscreen = handle.is_fullscreen().unwrap_or(false);
         let Ok(pointer) = handle.ns_window() else {
@@ -26,18 +37,41 @@ pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
         if ns_window.is_null() {
             return;
         }
-        let hidden = if is_fullscreen { Bool::NO } else { Bool::YES };
-        let enabled = if is_fullscreen { Bool::YES } else { Bool::NO };
-        let alpha: f64 = if is_fullscreen { 1.0 } else { 0.0 };
         unsafe {
             // NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2
-            for button_kind in 0usize..=2usize {
+            for button_kind in [0usize, 2usize] {
                 let button: *mut AnyObject =
                     msg_send![ns_window, standardWindowButton: button_kind];
                 if !button.is_null() {
+                    let hidden = if is_fullscreen { Bool::NO } else { Bool::YES };
+                    let enabled = if is_fullscreen { Bool::YES } else { Bool::NO };
+                    let alpha: f64 = if is_fullscreen { 1.0 } else { 0.0 };
                     let (): () = msg_send![button, setHidden: hidden];
                     let (): () = msg_send![button, setAlphaValue: alpha];
                     let (): () = msg_send![button, setEnabled: enabled];
+                }
+            }
+
+            let min_button: *mut AnyObject = msg_send![ns_window, standardWindowButton: 1usize];
+            if !min_button.is_null() {
+                let frame: NSRect = msg_send![min_button, frame];
+                if frame.origin.x > -500.0 && frame.origin.y > -500.0 {
+                    let _ = SAVED_MIN_ORIGIN.set((frame.origin.x, frame.origin.y));
+                }
+                let (): () = msg_send![min_button, setHidden: Bool::NO];
+                let (): () = msg_send![min_button, setEnabled: Bool::YES];
+                if is_fullscreen {
+                    let (): () = msg_send![min_button, setAlphaValue: 1.0f64];
+                    if let Some(&(orig_x, orig_y)) = SAVED_MIN_ORIGIN.get() {
+                        let (): () =
+                            msg_send![min_button, setFrameOrigin: NSPoint::new(orig_x, orig_y)];
+                    }
+                } else {
+                    let (): () = msg_send![min_button, setAlphaValue: 0.001f64];
+                    let (): () = msg_send![
+                        min_button,
+                        setFrameOrigin: NSPoint::new(OFFSCREEN_ORIGIN, OFFSCREEN_ORIGIN)
+                    ];
                 }
             }
         }
@@ -113,12 +147,12 @@ pub(crate) fn initialization_script() -> String {
     bar.id = FALLBACK_ID;
     bar.setAttribute('data-tauri-drag-region', 'deep');
     if ('{platform}' === 'macos') {{
-      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:' + safeTop + 'px;z-index:2147483647;display:flex;align-items:center;padding-left:15px;gap:6px;background:transparent;pointer-events:none;font-family:system-ui,-apple-system,sans-serif;';
+      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:' + safeTop + 'px;z-index:2147483647;display:flex;align-items:center;padding-left:11px;gap:7px;background:transparent;pointer-events:none;font-family:system-ui,-apple-system,sans-serif;';
       function makeMacDot(bg, title, onClick) {{
         var btn = document.createElement('button');
         btn.type = 'button';
         btn.title = title;
-        btn.style.cssText = 'width:10px;height:10px;border-radius:9999px;border:0.5px solid rgba(0,0,0,0.12);background:' + bg + ';cursor:pointer;pointer-events:auto;padding:0;flex-shrink:0;';
+        btn.style.cssText = 'width:12px;height:12px;border-radius:9999px;border:0.5px solid rgba(0,0,0,0.12);background:' + bg + ';cursor:pointer;pointer-events:auto;padding:0;flex-shrink:0;';
         btn.onclick = onClick;
         return btn;
       }}
@@ -261,11 +295,11 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
     html[data-desktop-platform="macos"] .topbar { padding-left: 14px; }
     body.platform-macos .win-only,
     html[data-desktop-platform="macos"] .win-only { display: none; }
-    .mac-controls { display: none; align-items: center; gap: 6px; margin-right: 10px; }
+    .mac-controls { display: none; align-items: center; gap: 7px; margin-right: 10px; }
     body.platform-macos .mac-controls,
     html[data-desktop-platform="macos"] .mac-controls { display: flex; }
     .mac-dot {
-      width: 10px; height: 10px; border-radius: 9999px;
+      width: 12px; height: 12px; border-radius: 9999px;
       border: 0.5px solid rgba(0,0,0,0.12); padding: 0; cursor: pointer;
     }
     .mac-dot.close { background: #ff5f57; }
@@ -406,10 +440,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_offline_page_uses_compact_32px_topbar_and_macos_10px_controls() {
+    fn fallback_offline_page_uses_compact_32px_topbar_and_macos_12px_controls() {
         assert!(FALLBACK_HTML.contains("height: 32px;"));
         assert!(FALLBACK_HTML.contains("body.platform-macos .mac-controls"));
-        assert!(FALLBACK_HTML.contains("width: 10px; height: 10px;"));
+        assert!(FALLBACK_HTML.contains("width: 12px; height: 12px;"));
         assert!(FALLBACK_HTML.contains("data-tauri-drag-region=\"deep\""));
     }
 }
