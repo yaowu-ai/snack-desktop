@@ -2829,7 +2829,7 @@ mod tests {
             "id": "m1",
             "seq": 1,
             "content": "hi",
-            "reactions": [{ "emojiId": 1, "count": 1, "reactedByMe": true, "users": [{ "userId": "u1", "name": "A" }] }]
+            "reactions": [{ "emojiCode": "thumbs_up", "count": 1, "reactedByMe": true, "users": [{ "userId": "u1", "name": "A" }] }]
         });
         store::upsert_messages(&mut conn, "conv_react", vec![with_reactions]).unwrap();
         let rows = store::get_page(
@@ -2879,7 +2879,7 @@ mod tests {
                     conv_id: "conv_react".to_string(),
                     message_id: "m1".to_string(),
                     seq: Some(1),
-                    reactions: vec![serde_json::json!({ "emojiId": 2, "count": 1, "reactedByMe": false, "users": [] })],
+                    reactions: vec![serde_json::json!({ "emojiCode": "ok_hand", "count": 1, "reactedByMe": false, "users": [] })],
                 },
                 MessageOp::Recall {
                     conv_id: "conv_react".to_string(),
