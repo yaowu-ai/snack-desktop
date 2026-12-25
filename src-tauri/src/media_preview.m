@@ -10,7 +10,8 @@ static const CGFloat kFallbackMaxHeight = 480.0;
 static const CGFloat kFallbackScreenRatio = 0.60;
 static const CGFloat kLongSideScreenShortRatio = 0.88;
 static const CGFloat kMinWindowWidth = 360.0;
-static const CGFloat kMinWindowHeight = 260.0;
+static const CGFloat kMinWindowHeight = 304.0;
+static const CGFloat kToolbarHeight = 44.0;
 static const CGFloat kMinZoom = 0.25;
 static const CGFloat kMaxZoom = 8.0;
 static const CGFloat kZoomStep = 1.25;
@@ -310,12 +311,15 @@ static const NSInteger kCenterStateVersion = 2;
 - (void)updateGalleryLength:(uint32_t)length index:(uint32_t)index;
 - (void)updateGalleryNavigationButtons;
 @property(nonatomic, strong) SnackMediaPreviewWindow *window;
+@property(nonatomic, strong) NSView *toolbarBar;
+@property(nonatomic, strong) NSView *stageView;
 @property(nonatomic, strong) SnackImageScrollView *scrollView;
 @property(nonatomic, strong) NSImageView *imageView;
 @property(nonatomic, strong) AVPlayerView *playerView;
 @property(nonatomic, strong) NSProgressIndicator *loadingSpinner;
 @property(nonatomic, strong) NSTextField *errorLabel;
-@property(nonatomic, strong) NSVisualEffectView *toolbarPill;
+@property(nonatomic, strong) NSStackView *navStack;
+@property(nonatomic, strong) NSTextField *galleryCounterLabel;
 @property(nonatomic, strong) NSStackView *toolbarStack;
 @property(nonatomic, strong) NSButton *zoomOutButton;
 @property(nonatomic, strong) NSButton *zoomInButton;
@@ -326,8 +330,8 @@ static const NSInteger kCenterStateVersion = 2;
 @property(nonatomic, assign) bool (*navigateAction)(int32_t);
 @property(nonatomic, strong) NSButton *downloadButton;
 @property(nonatomic, strong) NSButton *openExternalButton;
-@property(nonatomic, strong) SnackFloatingButton *previousButton;
-@property(nonatomic, strong) SnackFloatingButton *nextButton;
+@property(nonatomic, strong) NSButton *previousButton;
+@property(nonatomic, strong) NSButton *nextButton;
 @property(nonatomic, assign) uint32_t galleryLength;
 @property(nonatomic, assign) BOOL hasPrevious;
 @property(nonatomic, assign) BOOL hasNext;
@@ -391,9 +395,32 @@ static const NSInteger kCenterStateVersion = 2;
   NSView *content = win.contentView;
   content.wantsLayer = YES;
 
-  // Image scroll view
-  SnackImageScrollView *scroll = [[SnackImageScrollView alloc] initWithFrame:content.bounds];
-  scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  // Dedicated top toolbar region (separated from the preview stage below).
+  NSView *toolbarBar = [[NSView alloc] initWithFrame:NSZeroRect];
+  toolbarBar.translatesAutoresizingMaskIntoConstraints = NO;
+  toolbarBar.wantsLayer = YES;
+  toolbarBar.layer.backgroundColor = [[NSColor colorWithWhite:0.11 alpha:1.0] CGColor];
+  [content addSubview:toolbarBar];
+  self.toolbarBar = toolbarBar;
+
+  NSView *toolbarDivider = [[NSView alloc] initWithFrame:NSZeroRect];
+  toolbarDivider.translatesAutoresizingMaskIntoConstraints = NO;
+  toolbarDivider.wantsLayer = YES;
+  toolbarDivider.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.1] CGColor];
+  [toolbarBar addSubview:toolbarDivider];
+
+  // Dedicated preview stage region below the toolbar, clipping zoomed images.
+  NSView *stageView = [[NSView alloc] initWithFrame:NSZeroRect];
+  stageView.translatesAutoresizingMaskIntoConstraints = NO;
+  stageView.wantsLayer = YES;
+  stageView.layer.masksToBounds = YES;
+  stageView.layer.backgroundColor = [[NSColor colorWithWhite:0.08 alpha:1.0] CGColor];
+  [content addSubview:stageView];
+  self.stageView = stageView;
+
+  // Image scroll view (confined inside stageView)
+  SnackImageScrollView *scroll = [[SnackImageScrollView alloc] initWithFrame:NSZeroRect];
+  scroll.translatesAutoresizingMaskIntoConstraints = NO;
   scroll.drawsBackground = NO;
   scroll.hasHorizontalScroller = YES;
   scroll.hasVerticalScroller = YES;
@@ -402,11 +429,11 @@ static const NSInteger kCenterStateVersion = 2;
   scroll.minMagnification = kMinZoom;
   scroll.maxMagnification = kMaxZoom;
 
-  SnackCenteredClipView *clip = [[SnackCenteredClipView alloc] initWithFrame:content.bounds];
+  SnackCenteredClipView *clip = [[SnackCenteredClipView alloc] initWithFrame:NSZeroRect];
   clip.drawsBackground = NO;
   scroll.contentView = clip;
 
-  NSImageView *imgView = [[NSImageView alloc] initWithFrame:content.bounds];
+  NSImageView *imgView = [[NSImageView alloc] initWithFrame:NSZeroRect];
   imgView.imageScaling = NSImageScaleProportionallyUpOrDown;
   imgView.animates = YES;
   scroll.documentView = imgView;
@@ -422,30 +449,30 @@ static const NSInteger kCenterStateVersion = 2;
     }
   };
 
-  [content addSubview:scroll];
+  [stageView addSubview:scroll];
   self.scrollView = scroll;
   self.imageView = imgView;
 
-  // Video player view
-  AVPlayerView *player = [[AVPlayerView alloc] initWithFrame:content.bounds];
-  player.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  // Video player view (confined inside stageView)
+  AVPlayerView *player = [[AVPlayerView alloc] initWithFrame:NSZeroRect];
+  player.translatesAutoresizingMaskIntoConstraints = NO;
   player.controlsStyle = AVPlayerViewControlsStyleFloating;
   player.showsFullScreenToggleButton = YES;
   player.hidden = YES;
-  [content addSubview:player];
+  [stageView addSubview:player];
   self.playerView = player;
 
-  // Centered loading indicator
+  // Centered loading indicator inside stageView
   NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
   spinner.translatesAutoresizingMaskIntoConstraints = NO;
   spinner.style = NSProgressIndicatorStyleSpinning;
   spinner.controlSize = NSControlSizeRegular;
   spinner.indeterminate = YES;
   spinner.displayedWhenStopped = NO;
-  [content addSubview:spinner];
+  [stageView addSubview:spinner];
   self.loadingSpinner = spinner;
 
-  // Centered error message label
+  // Centered error message label inside stageView
   NSTextField *errorLabel = [NSTextField labelWithString:@""];
   errorLabel.translatesAutoresizingMaskIntoConstraints = NO;
   errorLabel.textColor = [NSColor colorWithWhite:0.78 alpha:1.0];
@@ -454,20 +481,38 @@ static const NSInteger kCenterStateVersion = 2;
   errorLabel.lineBreakMode = NSLineBreakByWordWrapping;
   errorLabel.maximumNumberOfLines = 3;
   errorLabel.hidden = YES;
-  [content addSubview:errorLabel];
+  [stageView addSubview:errorLabel];
   self.errorLabel = errorLabel;
 
-  // Minimal floating native toolbar (top-right, no filename, no header text)
-  NSVisualEffectView *pill = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
-  pill.translatesAutoresizingMaskIntoConstraints = NO;
-  pill.material = NSVisualEffectMaterialHUDWindow;
-  pill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
-  pill.state = NSVisualEffectStateActive;
-  pill.wantsLayer = YES;
-  pill.layer.cornerRadius = 16.0;
-  pill.layer.masksToBounds = YES;
-  pill.layer.borderWidth = 0.5;
-  pill.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.16] CGColor];
+  // Toolbar buttons (gallery navigation + actions all live inside toolbarBar)
+  self.previousButton = [self makeToolbarButtonWithSymbol:@"chevron.left"
+                                                 fallback:@"‹"
+                                                   action:@selector(handlePrevious)];
+  self.previousButton.hidden = YES;
+  self.nextButton = [self makeToolbarButtonWithSymbol:@"chevron.right"
+                                             fallback:@"›"
+                                               action:@selector(handleNext)];
+  self.nextButton.hidden = YES;
+
+  NSTextField *counterLabel = [NSTextField labelWithString:@""];
+  counterLabel.translatesAutoresizingMaskIntoConstraints = NO;
+  counterLabel.textColor = [NSColor colorWithWhite:0.76 alpha:1.0];
+  counterLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+  counterLabel.alignment = NSTextAlignmentCenter;
+  counterLabel.hidden = YES;
+  self.galleryCounterLabel = counterLabel;
+
+  NSStackView *navStack = [NSStackView stackViewWithViews:@[
+    self.previousButton,
+    counterLabel,
+    self.nextButton,
+  ]];
+  navStack.translatesAutoresizingMaskIntoConstraints = NO;
+  navStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  navStack.spacing = 4.0;
+  navStack.hidden = YES;
+  [toolbarBar addSubview:navStack];
+  self.navStack = navStack;
 
   self.zoomOutButton = [self makeToolbarButtonWithSymbol:@"minus.magnifyingglass"
                                                 fallback:@"-"
@@ -487,12 +532,6 @@ static const NSInteger kCenterStateVersion = 2;
   self.openExternalButton = [self makeToolbarButtonWithSymbol:@"arrow.up.forward.app"
                                                      fallback:@"↗"
                                                        action:@selector(handleOpenExternal)];
-  self.previousButton = [self makeNavButtonWithSymbol:@"chevron.left"
-                                             fallback:@"‹"
-                                               action:@selector(handlePrevious)];
-  self.nextButton = [self makeNavButtonWithSymbol:@"chevron.right"
-                                         fallback:@"›"
-                                           action:@selector(handleNext)];
 
   NSStackView *stack = [NSStackView stackViewWithViews:@[
     self.zoomOutButton,
@@ -505,39 +544,52 @@ static const NSInteger kCenterStateVersion = 2;
   stack.translatesAutoresizingMaskIntoConstraints = NO;
   stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
   stack.spacing = 4.0;
-  stack.edgeInsets = NSEdgeInsetsMake(2.0, 8.0, 2.0, 8.0);
-  [pill addSubview:stack];
-  pill.layer.zPosition = 100.0;
-  self.previousButton.layer.zPosition = 100.0;
-  self.nextButton.layer.zPosition = 100.0;
-  [content addSubview:self.previousButton];
-  [content addSubview:self.nextButton];
-  [content addSubview:pill];
+  [toolbarBar addSubview:stack];
+  self.toolbarStack = stack;
 
   [NSLayoutConstraint activateConstraints:@[
-    [spinner.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-    [spinner.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-    [errorLabel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-    [errorLabel.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-    [errorLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:content.leadingAnchor
-                                                          constant:24.0],
-    [errorLabel.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor
-                                                        constant:-24.0],
-    [self.previousButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:14.0],
-    [self.previousButton.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-    [self.nextButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-14.0],
-    [self.nextButton.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-    [stack.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor],
-    [stack.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor],
-    [stack.topAnchor constraintEqualToAnchor:pill.topAnchor],
-    [stack.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor],
-    [pill.heightAnchor constraintEqualToConstant:32.0],
-    [pill.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12.0],
-    [pill.topAnchor constraintEqualToAnchor:content.topAnchor constant:10.0],
-  ]];
+    // Top toolbar bar (44pt high)
+    [toolbarBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+    [toolbarBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+    [toolbarBar.topAnchor constraintEqualToAnchor:content.topAnchor],
+    [toolbarBar.heightAnchor constraintEqualToConstant:kToolbarHeight],
 
-  self.toolbarPill = pill;
-  self.toolbarStack = stack;
+    [toolbarDivider.leadingAnchor constraintEqualToAnchor:toolbarBar.leadingAnchor],
+    [toolbarDivider.trailingAnchor constraintEqualToAnchor:toolbarBar.trailingAnchor],
+    [toolbarDivider.bottomAnchor constraintEqualToAnchor:toolbarBar.bottomAnchor],
+    [toolbarDivider.heightAnchor constraintEqualToConstant:1.0],
+
+    // Clear macOS traffic-light buttons on the top-left (~78pt)
+    [navStack.leadingAnchor constraintEqualToAnchor:toolbarBar.leadingAnchor constant:78.0],
+    [navStack.centerYAnchor constraintEqualToAnchor:toolbarBar.centerYAnchor],
+    [stack.trailingAnchor constraintEqualToAnchor:toolbarBar.trailingAnchor constant:-12.0],
+    [stack.centerYAnchor constraintEqualToAnchor:toolbarBar.centerYAnchor],
+
+    // Preview stage strictly below toolbarBar
+    [stageView.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+    [stageView.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+    [stageView.topAnchor constraintEqualToAnchor:toolbarBar.bottomAnchor],
+    [stageView.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+
+    [scroll.leadingAnchor constraintEqualToAnchor:stageView.leadingAnchor],
+    [scroll.trailingAnchor constraintEqualToAnchor:stageView.trailingAnchor],
+    [scroll.topAnchor constraintEqualToAnchor:stageView.topAnchor],
+    [scroll.bottomAnchor constraintEqualToAnchor:stageView.bottomAnchor],
+
+    [player.leadingAnchor constraintEqualToAnchor:stageView.leadingAnchor],
+    [player.trailingAnchor constraintEqualToAnchor:stageView.trailingAnchor],
+    [player.topAnchor constraintEqualToAnchor:stageView.topAnchor],
+    [player.bottomAnchor constraintEqualToAnchor:stageView.bottomAnchor],
+
+    [spinner.centerXAnchor constraintEqualToAnchor:stageView.centerXAnchor],
+    [spinner.centerYAnchor constraintEqualToAnchor:stageView.centerYAnchor],
+    [errorLabel.centerXAnchor constraintEqualToAnchor:stageView.centerXAnchor],
+    [errorLabel.centerYAnchor constraintEqualToAnchor:stageView.centerYAnchor],
+    [errorLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:stageView.leadingAnchor
+                                                          constant:24.0],
+    [errorLabel.trailingAnchor constraintLessThanOrEqualToAnchor:stageView.trailingAnchor
+                                                        constant:-24.0],
+  ]];
 }
 
 - (NSButton *)makeToolbarButtonWithSymbol:(NSString *)symbolName
@@ -628,8 +680,13 @@ static const NSInteger kCenterStateVersion = 2;
   self.galleryLength = length;
   self.hasPrevious = length > 0 && index > 0;
   self.hasNext = length > 0 && index + 1 < length;
-  self.previousButton.hidden = length <= 1;
-  self.nextButton.hidden = length <= 1;
+  BOOL showNav = length > 1;
+  self.navStack.hidden = !showNav;
+  self.previousButton.hidden = !showNav;
+  self.nextButton.hidden = !showNav;
+  self.galleryCounterLabel.hidden = !showNav;
+  self.galleryCounterLabel.stringValue =
+      showNav ? [NSString stringWithFormat:@"%u / %u", index + 1, length] : @"";
   [self updateGalleryNavigationButtons];
 }
 
@@ -729,7 +786,7 @@ static const NSInteger kCenterStateVersion = 2;
       targetH = round(mediaH * scale);
     }
     targetW = MIN(vw, MAX(minW, targetW));
-    targetH = MIN(vh, MAX(minH, targetH));
+    targetH = MIN(vh, MAX(minH, targetH + kToolbarHeight));
     return NSMakeSize(targetW, targetH);
   }
 
@@ -998,7 +1055,7 @@ static const NSInteger kCenterStateVersion = 2;
   [self.window.contentView layoutSubtreeIfNeeded];
   NSSize viewport = self.scrollView.contentView.frame.size;
   if (viewport.width < 1.0 || viewport.height < 1.0) {
-    viewport = self.window.contentView.bounds.size;
+    viewport = self.stageView ? self.stageView.bounds.size : self.window.contentView.bounds.size;
   }
   NSSize imageSize = [self pixelSizeForImage:image];
   if (imageSize.width < 1.0 || imageSize.height < 1.0) {

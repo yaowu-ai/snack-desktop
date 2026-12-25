@@ -7,6 +7,13 @@ use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 use tauri::Url;
 
+#[cfg(windows)]
+pub(crate) fn open_path(path: &Path) -> Result<(), String> {
+    tauri_plugin_opener::open_path(path, None::<&str>)
+        .map_err(|_| "failed to open downloaded file".to_string())
+}
+
+#[cfg(not(windows))]
 pub(crate) fn open_path(path: &Path) -> Result<(), String> {
     run_open_command(build_open_command(path))
 }
@@ -15,6 +22,16 @@ pub(crate) fn reveal_path(path: &Path) -> Result<(), String> {
     run_open_command(build_reveal_command(path))
 }
 
+#[cfg(windows)]
+pub(crate) fn open_external_url(url: &Url) -> Result<(), String> {
+    // Use ShellExecuteW via tauri-plugin-opener instead of `cmd /C start`, which
+    // flashes an empty console window and splits query strings at `&` (breaking
+    // presigned OSS URLs with AccessDenied).
+    tauri_plugin_opener::open_url(url.as_str(), None::<&str>)
+        .map_err(|_| "failed to open URL".to_string())
+}
+
+#[cfg(not(windows))]
 pub(crate) fn open_external_url(url: &Url) -> Result<(), String> {
     run_open_command(build_open_url_command(url.as_str()))
 }
@@ -45,66 +62,49 @@ fn run_open_command(mut command: Command) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn build_open_command(path: &Path) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg(path);
     command
 }
 
 #[cfg(target_os = "macos")]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg("-R").arg(path);
     command
 }
 
 #[cfg(windows)]
-fn build_open_command(path: &Path) -> Command {
-    let mut command = Command::new("cmd");
-    command.arg("/C").arg("start").arg("").arg(path);
-    command
-}
-
-#[cfg(windows)]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("explorer.exe");
+    let mut command = crate::process::command("explorer.exe");
     command.arg(format!("/select,{}", path.to_string_lossy()));
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_open_command(path: &Path) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(path);
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_reveal_command(path: &Path) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(path.parent().unwrap_or_else(|| Path::new("/")));
     command
 }
 
 #[cfg(target_os = "macos")]
 fn build_open_url_command(url: &str) -> Command {
-    let mut command = Command::new("open");
+    let mut command = crate::process::command("open");
     command.arg(url);
-    command
-}
-
-#[cfg(windows)]
-fn build_open_url_command(url: &str) -> Command {
-    // `explorer.exe` may treat URLs containing a query as file-system paths and
-    // open File Explorer. Delegate the URL to Windows' default protocol handler
-    // instead, matching the browser behavior used on the other platforms.
-    let mut command = Command::new("cmd");
-    command.args(["/C", "start", "", url]);
     command
 }
 
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn build_open_url_command(url: &str) -> Command {
-    let mut command = Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command.arg(url);
     command
 }

@@ -7,7 +7,8 @@
       "commands": {
         "allow": [
           "write_desktop_log",
-          "reveal_desktop_log_dir"
+          "reveal_desktop_log_dir",
+          "open_desktop_devtools"
         ],
         "deny": []
       }

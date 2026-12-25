@@ -2,7 +2,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use super::key::validate_hex_key;
 
-pub(crate) const SCHEMA_VERSION: i32 = 6;
+pub(crate) const SCHEMA_VERSION: i32 = 7;
 
 pub(crate) const MESSAGE_TABLE_COLUMNS: &[&str] = &[
     "conv_id",
@@ -108,6 +108,66 @@ CREATE TABLE IF NOT EXISTS media_release_queue (
 );
 "#;
 
+const SCHEMA_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS message_search_meta (
+    doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conv_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,
+    conv_kind TEXT NOT NULL DEFAULT '',
+    sender_id TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    is_mine INTEGER NOT NULL DEFAULT 0,
+    message_role TEXT NOT NULL DEFAULT 'user',
+    message_type TEXT NOT NULL DEFAULT 'text',
+    create_time_ms INTEGER NOT NULL DEFAULT 0,
+    has_text INTEGER NOT NULL DEFAULT 0,
+    has_image INTEGER NOT NULL DEFAULT 0,
+    has_video INTEGER NOT NULL DEFAULT 0,
+    has_file INTEGER NOT NULL DEFAULT 0,
+    has_link INTEGER NOT NULL DEFAULT 0,
+    has_forward INTEGER NOT NULL DEFAULT 0,
+    has_card INTEGER NOT NULL DEFAULT 0,
+    has_ocr INTEGER NOT NULL DEFAULT 0,
+    image_hashes_json TEXT,
+    UNIQUE (conv_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_msm_time ON message_search_meta (create_time_ms DESC, conv_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_msm_conv_time ON message_search_meta (conv_id, create_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_msm_sender_time ON message_search_meta (sender_id, create_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_msm_image_time ON message_search_meta (has_image, create_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_msm_file_time ON message_search_meta (has_file, create_time_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_msm_link_time ON message_search_meta (has_link, create_time_ms DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(
+    content_tokens,
+    attachment_tokens,
+    link_tokens,
+    ocr_tokens,
+    sender_tokens,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TABLE IF NOT EXISTS media_ocr (
+    hash TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'pending',
+    ocr_text TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT '',
+    source_kind TEXT NOT NULL DEFAULT 'image',
+    error_code TEXT,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_ocr_status ON media_ocr (status, updated_at);
+
+CREATE TABLE IF NOT EXISTS message_media_ref (
+    hash TEXT NOT NULL,
+    conv_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (hash, conv_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mmr_conv_msg ON message_media_ref (conv_id, message_id);
+"#;
+
 pub(crate) struct MigrationStep {
     pub(crate) to_version: i32,
     pub(crate) name: &'static str,
@@ -144,6 +204,10 @@ fn migrate_to_v6(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+fn migrate_to_v7(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(SCHEMA_V7_SQL)
+}
+
 pub(crate) const MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         to_version: 1,
@@ -174,6 +238,11 @@ pub(crate) const MIGRATIONS: &[MigrationStep] = &[
         to_version: 6,
         name: "v6_conv_meta_gaps_json",
         apply: migrate_to_v6,
+    },
+    MigrationStep {
+        to_version: 7,
+        name: "v7_search_and_ocr",
+        apply: migrate_to_v7,
     },
 ];
 

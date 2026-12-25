@@ -10,12 +10,20 @@
       "https://snack.mechandlink.com/*",
       "https://qasnack.mechlabs.cn/*",
       "http://localhost:3000/*",
-      "http://127.0.0.1:3000/*"
+      "http://127.0.0.1:3000/*",
+      "snack-fallback://*",
+      "http://snack-fallback.localhost/*"
     ]
   },
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-is-maximized",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-set-fullscreen",
     "notification:default",
     {
       "identifier": "opener:allow-open-url",

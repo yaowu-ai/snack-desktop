@@ -1,9 +1,13 @@
 mod app_menu;
 mod attention;
+mod autostart;
 mod bridge;
 mod chat_video;
 mod commands;
 mod constants;
+mod custom_emoji;
+mod desktop_chrome;
+mod devtools;
 mod download;
 mod file_preview;
 mod i18n;
@@ -18,7 +22,9 @@ mod macos_notification;
 mod windows_notification;
 mod notification_permission;
 mod platform;
+mod process;
 mod record_import;
+mod screenshot;
 mod site;
 mod startup_recovery;
 mod system_idle;
@@ -26,6 +32,7 @@ mod task_queue;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
+mod webview_hardening;
 mod window_state;
 
 use app_menu::install_close_to_status_menu;
@@ -36,6 +43,8 @@ use app_menu::setup_navigation_menu;
 #[cfg(windows)]
 use app_menu::setup_windows_tray;
 use navigation::handle_new_window_request;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 use tauri::{webview::PageLoadEvent, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 use web::desktop_user_agent;
@@ -53,6 +62,12 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
         .register_uri_scheme_protocol(meeting::overlay::OVERLAY_SCHEME, |ctx, request| {
             meeting::overlay::handle_overlay_request(ctx.app_handle(), ctx.webview_label(), request)
+        })
+        .register_uri_scheme_protocol(desktop_chrome::FALLBACK_SCHEME, |ctx, request| {
+            desktop_chrome::handle_fallback_request(ctx.app_handle(), request)
+        })
+        .register_uri_scheme_protocol(screenshot::SCREENSHOT_OVERLAY_SCHEME, |ctx, request| {
+            screenshot::handle_protocol_request(ctx.app_handle(), ctx.webview_label(), request)
         })
         .register_asynchronous_uri_scheme_protocol(
             media_preview::MEDIA_PREVIEW_SCHEME,
@@ -95,6 +110,8 @@ pub fn run() {
             bridge::bridge_info,
             bridge::bridge_probe,
             bridge::bridge_update,
+            desktop_chrome::open_desktop_quick_menu,
+            devtools::open_desktop_devtools,
             commands::delete_downloaded_file,
             navigation::close_image_preview_window,
             media_preview::media_preview_get_state,
@@ -103,6 +120,10 @@ pub fn run() {
             media_preview::media_preview_open_external,
             media_preview::media_preview_close,
             media_preview::media_preview_report_dimensions,
+            media_preview::media_preview_add_custom_emoji,
+            screenshot::screenshot_get_state,
+            screenshot::screenshot_confirm,
+            screenshot::screenshot_cancel,
             commands::download_snack_file,
             commands::exit_after_force_update_cancel,
             commands::open_downloaded_file,
@@ -112,6 +133,7 @@ pub fn run() {
             commands::set_desktop_attention,
             commands::write_desktop_log,
             meeting::meeting_cancel_install,
+            meeting::meeting_audio_input_active,
             meeting::meeting_check_permissions,
             meeting::meeting_claim_transcript_asset_upload,
             meeting::meeting_clear_task_records,
@@ -173,12 +195,14 @@ pub fn run() {
         ])
         .setup(|app| {
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
+            autostart::initialize(app.handle());
             web_cache::apply_pending_reset(app.handle());
             task_queue::initialize(app.handle());
             bridge::initialize(app.handle());
             system_idle::initialize(app.handle());
             msgdb::initialize(app.handle());
             media_preview::initialize(app.handle());
+            screenshot::initialize(app.handle());
             record_import::initialize(app.handle()).map_err(std::io::Error::other)?;
             meeting::initialize(app.handle()).map_err(std::io::Error::other)?;
             logging::write_app_log(
@@ -219,15 +243,21 @@ pub fn run() {
             };
 
             let user_agent = desktop_user_agent();
+            let devtools_enabled = devtools::is_enabled(app.handle());
             let app_handle = app.handle().clone();
             let page_load_app_handle = app.handle().clone();
             let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
             let page_load_recovery = startup_recovery.clone();
 
-            let window = WebviewWindowBuilder::from_config(app, &window_config)?
+            let mut window_builder = WebviewWindowBuilder::from_config(app, &window_config)?
                 .visible(false)
                 .user_agent(&user_agent)
+                .devtools(devtools_enabled)
+                .zoom_hotkeys_enabled(false)
+                .accept_first_mouse(true)
                 .initialization_script(web_runtime_recovery::initialization_script())
+                .initialization_script(desktop_chrome::initialization_script())
+                .initialization_script(devtools::initialization_script(devtools_enabled))
                 .initialization_script(
                     "Object.defineProperty(window, 'snackImageWindowV1', { value: true });",
                 )
@@ -251,6 +281,8 @@ pub fn run() {
                         meeting::shortcut_policy::clear_account_binding();
                     }
                     if payload.event() == PageLoadEvent::Finished {
+                        #[cfg(target_os = "macos")]
+                        desktop_chrome::sync_macos_traffic_lights(&window);
                         #[cfg(any(target_os = "macos", windows))]
                         app_menu::sync_site_after_load(
                             &page_load_app_handle,
@@ -259,11 +291,26 @@ pub fn run() {
                         );
                         record_import::handle_page_load(&page_load_app_handle, &window);
                     }
-                })
-                .build()?;
+                });
+
+            #[cfg(target_os = "macos")]
+            {
+                window_builder = window_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+            #[cfg(windows)]
+            {
+                window_builder = window_builder.decorations(false);
+            }
+
+            let window = window_builder.build()?;
+            webview_hardening::apply_main_webview_hardening(&window, devtools_enabled);
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;
+            #[cfg(target_os = "macos")]
+            desktop_chrome::sync_macos_traffic_lights(&window);
 
             logging::write_app_log(
                 app.handle(),
@@ -272,6 +319,7 @@ pub fn run() {
                 "Main webview created",
                 Some(&serde_json::json!({
                     "userAgent": user_agent,
+                    "devtoolsEnabled": devtools_enabled,
                     "url": window.url().map(|url| url.to_string()).unwrap_or_default(),
                 })),
             );
@@ -313,10 +361,27 @@ pub fn run() {
                     app_menu::show_main_window(app);
                 }
                 tauri::RunEvent::WindowEvent {
-                    event: tauri::WindowEvent::Focused(true),
+                    label,
+                    event: tauri::WindowEvent::Resized(_),
+                    ..
+                } if label == "main" => {
+                    if let Some(main_window) = app.get_webview_window("main") {
+                        desktop_chrome::sync_macos_traffic_lights(&main_window);
+                    }
+                }
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::Focused(focused),
                     ..
                 } => {
-                    notification_permission::invalidate_cache();
+                    if focused {
+                        notification_permission::invalidate_cache();
+                    }
+                    if label == "main" {
+                        if let Some(main_window) = app.get_webview_window("main") {
+                            desktop_chrome::sync_macos_traffic_lights(&main_window);
+                        }
+                    }
                 }
                 _ => {}
             }

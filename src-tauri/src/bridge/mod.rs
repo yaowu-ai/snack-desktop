@@ -1,7 +1,10 @@
 mod browser;
+mod calendar;
 pub(crate) mod protocol;
 mod registry;
 mod updater;
+#[cfg(target_os = "macos")]
+mod updater_macos;
 
 use tauri::{AppHandle, Manager, WebviewWindow};
 
@@ -46,8 +49,36 @@ pub(crate) async fn bridge_call(
     require_allowed_main_webview(&window)?;
     match resolve_probe(&probe_from_call(&request)).status {
         BridgeProbeStatus::Supported => dispatch_call(app, window, request).await,
-        BridgeProbeStatus::UpdateRequired => Ok(start_required_update(&app).await),
-        BridgeProbeStatus::Unsupported => Ok(unsupported_response(&app, &request)),
+        BridgeProbeStatus::UpdateRequired => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge",
+                "Bridge call requires newer contract revision",
+                Some(&serde_json::json!({
+                    "method": request.method,
+                    "requiredContractRevision": request.required_contract_revision,
+                    "currentContractRevision": BRIDGE_CONTRACT_REVISION,
+                    "apiVersion": request.api_version,
+                })),
+            );
+            Ok(start_required_update(&app).await)
+        }
+        BridgeProbeStatus::Unsupported => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "bridge",
+                "Bridge call method or api version unsupported",
+                Some(&serde_json::json!({
+                    "method": request.method,
+                    "requiredContractRevision": request.required_contract_revision,
+                    "currentContractRevision": BRIDGE_CONTRACT_REVISION,
+                    "apiVersion": request.api_version,
+                })),
+            );
+            Ok(unsupported_response(&app, &request))
+        }
     }
 }
 
@@ -77,14 +108,29 @@ async fn dispatch_call(
     request: BridgeCallRequest,
 ) -> Result<BridgeCallResponse, String> {
     let unsupported = unsupported_response(&app, &request);
+    let method = request.method.trim().to_string();
+    let app_for_log = app.clone();
     let context = BridgeContext { app, window };
-    let result = registry::dispatch(context, request.method.trim(), request.payload).await;
+    let result = registry::dispatch(context, &method, request.payload).await;
     Ok(match result {
         Some(Ok(data)) => BridgeCallResponse::Ok { data },
-        Some(Err(error)) => BridgeCallResponse::Unsupported {
-            code: error.code,
-            message: error.message,
-        },
+        Some(Err(error)) => {
+            crate::logging::write_app_log(
+                &app_for_log,
+                "error",
+                "bridge",
+                "Bridge method handler failed",
+                Some(&serde_json::json!({
+                    "method": method,
+                    "code": error.code,
+                    "error": error.message,
+                })),
+            );
+            BridgeCallResponse::Unsupported {
+                code: error.code,
+                message: error.message,
+            }
+        }
         None => unsupported,
     })
 }
@@ -308,6 +354,38 @@ mod tests {
             resolve_probe(&probe("updater.prefetch", 15, 2)).status,
             BridgeProbeStatus::Unsupported
         );
+    }
+
+    #[test]
+    fn msgdb_search_requires_contract_sixteen() {
+        for method in ["msgdb.searchMessages", "msgdb.getSearchIndexStatus"] {
+            let request = probe(method, 16, 1);
+            let old = resolve_probe_for_revision(&request, 15);
+            assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+            assert_eq!(old.current_contract_revision, 15);
+            assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+            assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+            assert_eq!(
+                resolve_probe(&probe(method, 16, 2)).status,
+                BridgeProbeStatus::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_autostart_requires_contract_nineteen() {
+        for method in ["desktop.autostart.get", "desktop.autostart.set"] {
+            let request = probe(method, 19, 1);
+            let old = resolve_probe_for_revision(&request, 18);
+            assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+            assert_eq!(old.current_contract_revision, 18);
+            assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+            assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+            assert_eq!(
+                resolve_probe(&probe(method, 19, 2)).status,
+                BridgeProbeStatus::Unsupported
+            );
+        }
     }
 
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {

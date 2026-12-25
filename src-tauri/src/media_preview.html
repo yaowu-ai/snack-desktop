@@ -16,13 +16,46 @@
     color: #f3f4f6;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
+  body {
+    display: flex;
+    flex-direction: column;
+  }
+  #toolbar {
+    flex: 0 0 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 12px;
+    background: #1c1c1f;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    z-index: 20;
+  }
+  .toolbar-group {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .toolbar-group[hidden] { display: none; }
+  #gallery-counter {
+    min-width: 38px;
+    text-align: center;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.72);
+    padding: 0 2px;
+  }
   #stage {
-    position: fixed;
-    inset: 0;
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    background: #141414;
   }
   #loading {
     display: none;
@@ -67,30 +100,15 @@
     background: #000;
     outline: none;
   }
-  #toolbar {
-    position: fixed;
-    top: 10px;
-    right: 12px;
-    z-index: 20;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    height: 32px;
-    padding: 2px 8px;
-    border-radius: 16px;
-    background: rgba(32, 32, 36, 0.78);
-    backdrop-filter: blur(12px);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-  }
   #toolbar button {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     padding: 0;
     border: 0;
-    border-radius: 14px;
+    border-radius: 8px;
     background: transparent;
     color: rgba(255, 255, 255, 0.92);
     cursor: pointer;
@@ -99,67 +117,82 @@
   #toolbar button:active:not(:disabled) { background: rgba(255, 255, 255, 0.22); }
   #toolbar button:disabled { opacity: 0.35; cursor: default; }
   #toolbar button[hidden] { display: none; }
-  .gallery-nav {
+  #toast {
     position: fixed;
-    top: 50%;
-    z-index: 20;
-    width: 44px;
-    height: 44px;
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    border-radius: 50%;
-    background: rgba(32, 32, 36, 0.72);
-    color: white;
-    font-size: 28px;
-    line-height: 1;
-    transform: translateY(-50%);
-    cursor: pointer;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(24, 24, 27, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f8fafc;
+    font-size: 12px;
+    z-index: 30;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
   }
-  .gallery-nav:hover:not(:disabled) { background: rgba(48, 48, 54, 0.88); }
-  .gallery-nav:disabled { opacity: 0.28; cursor: default; }
-  .gallery-nav[hidden] { display: none; }
-  #btn-previous { left: 14px; }
-  #btn-next { right: 14px; }
+  #toast.show { opacity: 1; }
   svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 </style>
 </head>
 <body>
+  <div id="toolbar">
+    <div id="gallery-nav-group" class="toolbar-group" hidden>
+      <button id="btn-previous" type="button" aria-label="Previous media" title="上一项">
+        <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+      </button>
+      <span id="gallery-counter"></span>
+      <button id="btn-next" type="button" aria-label="Next media" title="下一项">
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+      </button>
+    </div>
+    <div class="toolbar-group" style="margin-left: auto;">
+      <button id="btn-zoom-out" type="button" title="缩小">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+      </button>
+      <button id="btn-zoom-in" type="button" title="放大">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+      </button>
+      <button id="btn-zoom-reset" type="button" title="重置缩放">
+        <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      </button>
+      <button id="btn-add-emoji" type="button" title="添加到表情" hidden>
+        <svg viewBox="0 0 24 24"><path d="M22 11v1a10 10 0 1 1-9-10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/><path d="M16 5h6"/><path d="M19 2v6"/></svg>
+      </button>
+      <button id="btn-dock" type="button" title="停靠到右侧">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+      </button>
+      <button id="btn-download" type="button" title="下载">
+        <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      </button>
+      <button id="btn-external" type="button" title="使用系统应用打开">
+        <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+      </button>
+    </div>
+  </div>
   <div id="stage">
     <div id="loading" aria-label="Loading"><div class="spinner"></div></div>
     <div id="error" role="status"></div>
     <img id="img" alt="" />
     <video id="video" controls autoplay playsinline></video>
   </div>
-  <button id="btn-previous" class="gallery-nav" type="button" aria-label="Previous media">‹</button>
-  <button id="btn-next" class="gallery-nav" type="button" aria-label="Next media">›</button>
-  <div id="toolbar">
-    <button id="btn-zoom-out" type="button" title="缩小">
-      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
-    </button>
-    <button id="btn-zoom-in" type="button" title="放大">
-      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
-    </button>
-    <button id="btn-zoom-reset" type="button" title="重置缩放">
-      <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-    </button>
-    <button id="btn-dock" type="button" title="停靠到右侧">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
-    </button>
-    <button id="btn-download" type="button" title="下载">
-      <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-    </button>
-    <button id="btn-external" type="button" title="使用系统应用打开">
-      <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-    </button>
-  </div>
+  <div id="toast" role="status" aria-live="polite"></div>
 <script>
 (() => {
+  const stage = document.getElementById('stage');
   const loading = document.getElementById('loading');
   const errorBox = document.getElementById('error');
   const img = document.getElementById('img');
   const video = document.getElementById('video');
+  const toastEl = document.getElementById('toast');
+  const galleryNavGroup = document.getElementById('gallery-nav-group');
+  const galleryCounter = document.getElementById('gallery-counter');
   const btnOut = document.getElementById('btn-zoom-out');
   const btnIn = document.getElementById('btn-zoom-in');
   const btnReset = document.getElementById('btn-zoom-reset');
+  const btnAddEmoji = document.getElementById('btn-add-emoji');
   const btnDock = document.getElementById('btn-dock');
   const btnDownload = document.getElementById('btn-download');
   const btnExternal = document.getElementById('btn-external');
@@ -167,6 +200,17 @@
   const btnNext = document.getElementById('btn-next');
 
   let isVideo = false;
+  let isAddingEmoji = false;
+  let toastTimer = null;
+  let currentLabels = {};
+
+  function showToast(text) {
+    if (!text) return;
+    toastEl.textContent = text;
+    toastEl.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
   let isReady = false;
   let isLoading = false;
   let galleryLength = 0;
@@ -212,6 +256,7 @@
     btnOut.disabled = !enabled;
     btnIn.disabled = !enabled;
     btnReset.disabled = !enabled;
+    btnAddEmoji.disabled = !enabled || isAddingEmoji;
     btnDownload.disabled = !enabled;
     btnExternal.disabled = !enabled;
   }
@@ -238,10 +283,12 @@
     const state = await invoke('media_preview_get_state');
     if (!state || sequence !== refreshSequence) return;
     if (state.labels) {
+      currentLabels = state.labels;
       btnDock.title = state.labels.dock || btnDock.title;
       btnOut.title = state.labels.zoomOut || btnOut.title;
       btnIn.title = state.labels.zoomIn || btnIn.title;
       btnReset.title = state.labels.zoomReset || btnReset.title;
+      btnAddEmoji.title = state.labels.addCustomEmoji || btnAddEmoji.title;
       btnDownload.title = state.labels.download || btnDownload.title;
       btnExternal.title = state.labels.openExternal || btnExternal.title;
     }
@@ -253,8 +300,11 @@
     btnNext.title = nextLabel;
     galleryLength = Number(state.galleryLength || 0);
     isLoading = state.status === 'loading';
-    btnPrevious.hidden = galleryLength <= 1;
-    btnNext.hidden = galleryLength <= 1;
+    const hasGallery = galleryLength > 1;
+    galleryNavGroup.hidden = !hasGallery;
+    btnPrevious.hidden = !hasGallery;
+    btnNext.hidden = !hasGallery;
+    galleryCounter.textContent = hasGallery ? `${Number(state.galleryIndex || 0) + 1} / ${galleryLength}` : '';
     btnPrevious.disabled = state.galleryIndex <= 0 || isLoading;
     btnNext.disabled = state.galleryIndex >= galleryLength - 1 || isLoading;
     isVideo = Boolean(state.isVideo);
@@ -262,6 +312,7 @@
     btnOut.hidden = isVideo;
     btnIn.hidden = isVideo;
     btnReset.hidden = isVideo;
+    btnAddEmoji.hidden = isVideo || !state.canAddCustomEmoji;
     resetZoom();
 
     if (state.status === 'loading') {
@@ -330,6 +381,25 @@
   btnOut.addEventListener('click', () => zoomBy(1 / 1.25));
   btnIn.addEventListener('click', () => zoomBy(1.25));
   btnReset.addEventListener('click', resetZoom);
+  btnAddEmoji.addEventListener('click', async () => {
+    if (!isReady || isVideo || isAddingEmoji) return;
+    isAddingEmoji = true;
+    btnAddEmoji.disabled = true;
+    try {
+      const result = await invoke('media_preview_add_custom_emoji');
+      if (result && result.duplicated) {
+        showToast(currentLabels.addCustomEmojiDuplicated || '该表情已存在');
+      } else {
+        showToast(currentLabels.addCustomEmojiSuccess || '已添加到自定义表情');
+      }
+    } catch (err) {
+      const msg = typeof err === 'string' && err.trim() ? err : (currentLabels.addCustomEmojiFailed || '添加表情失败');
+      showToast(msg);
+    } finally {
+      isAddingEmoji = false;
+      btnAddEmoji.disabled = !isReady;
+    }
+  });
   btnDownload.addEventListener('click', () => { if (isReady) invoke('media_preview_download'); });
   btnExternal.addEventListener('click', () => { if (isReady) invoke('media_preview_open_external'); });
   btnPrevious.addEventListener('click', () => navigate(-1));
@@ -365,7 +435,7 @@
     img.classList.remove('dragging');
   });
 
-  window.addEventListener('wheel', (e) => {
+  stage.addEventListener('wheel', (e) => {
     if (isVideo || !isReady) return;
     e.preventDefault();
     zoomBy(e.deltaY < 0 ? 1.15 : 1 / 1.15);

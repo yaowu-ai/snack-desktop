@@ -24,6 +24,11 @@ const MAX_VIDEO_BYTES: u64 = 2048 * 1024 * 1024;
 const MAX_DATA_URL_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_MEDIA_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MEDIA_DIMENSION: u32 = 65_535;
+const MAX_GALLERY_ITEMS: usize = 200;
+#[cfg(not(target_os = "macos"))]
+const MEDIA_PREVIEW_TOOLBAR_HEIGHT: u32 = 44;
+
+static PREVIEW_FOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +63,8 @@ pub(crate) struct MediaPreviewRequest {
     items: Vec<MediaPreviewItem>,
     #[serde(default)]
     initial_index: usize,
+    #[serde(default)]
+    can_add_custom_emoji: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -101,6 +108,7 @@ impl MediaPreviewItem {
             height: self.height,
             items,
             initial_index,
+            can_add_custom_emoji: false,
         }
     }
 }
@@ -124,6 +132,10 @@ pub(crate) struct MediaPreviewLabels {
     load_failed: &'static str,
     previous: &'static str,
     next: &'static str,
+    add_custom_emoji: &'static str,
+    add_custom_emoji_success: &'static str,
+    add_custom_emoji_duplicated: &'static str,
+    add_custom_emoji_failed: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,7 +178,12 @@ pub(crate) struct MediaPreviewState {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     next_version: Mutex<u64>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
+    window_generation: AtomicU64,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    window_closing: AtomicBool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     programmatic_move: Arc<AtomicBool>,
+    can_add_custom_emoji: AtomicBool,
 }
 
 impl Default for MediaPreviewState {
@@ -179,7 +196,10 @@ impl Default for MediaPreviewState {
             active_request_id: AtomicU64::new(0),
             next_request_id: AtomicU64::new(1),
             next_version: Mutex::new(0),
+            window_generation: AtomicU64::new(0),
+            window_closing: AtomicBool::new(false),
             programmatic_move: Arc::new(AtomicBool::new(false)),
+            can_add_custom_emoji: AtomicBool::new(false),
         }
     }
 }
@@ -192,6 +212,7 @@ pub(crate) struct MediaPreviewWindowState {
     media_url: Option<String>,
     error_message: Option<String>,
     is_video: bool,
+    can_add_custom_emoji: bool,
     gallery_index: usize,
     gallery_length: usize,
     labels: MediaPreviewLabels,
@@ -237,6 +258,10 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             load_failed: "加载失败",
             previous: "上一项",
             next: "下一项",
+            add_custom_emoji: "添加到表情",
+            add_custom_emoji_success: "已添加到自定义表情",
+            add_custom_emoji_duplicated: "该表情已存在",
+            add_custom_emoji_failed: "添加表情失败，请重试",
         },
         Locale::En => MediaPreviewLabels {
             open_external: "Open with System App",
@@ -248,6 +273,10 @@ fn labels_for_locale(locale: Locale) -> MediaPreviewLabels {
             load_failed: "Failed to load",
             previous: "Previous",
             next: "Next",
+            add_custom_emoji: "Add to emojis",
+            add_custom_emoji_success: "Added to custom emojis",
+            add_custom_emoji_duplicated: "Already in custom emojis",
+            add_custom_emoji_failed: "Failed to add emoji",
         },
     }
 }
@@ -337,6 +366,27 @@ fn current_gallery_index(app: &AppHandle) -> Option<usize> {
     Some(index)
 }
 
+/// Slice an oversized gallery around `initial_index` so long conversations with
+/// more than `MAX_GALLERY_ITEMS` images/videos always open reliably.
+fn slice_gallery_window(
+    mut items: Vec<MediaPreviewItem>,
+    initial_index: usize,
+    max_len: usize,
+) -> (Vec<MediaPreviewItem>, usize) {
+    if items.is_empty() {
+        return (items, 0);
+    }
+    let clamped = initial_index.min(items.len() - 1);
+    if items.len() <= max_len {
+        return (items, clamped);
+    }
+    let half = max_len / 2;
+    let start = clamped.saturating_sub(half).min(items.len() - max_len);
+    let end = start + max_len;
+    let sliced = items.drain(start..end).collect();
+    (sliced, clamped - start)
+}
+
 /// Immediately open the native preview container in a loading state with the target size/position,
 /// then download/decode the media in the background and transition to the ready state.
 pub(crate) async fn preview(
@@ -344,17 +394,34 @@ pub(crate) async fn preview(
     window: WebviewWindow,
     request: MediaPreviewRequest,
 ) -> Result<MediaPreviewResult, String> {
-    let prefetch_items = if request.items.len() > 1 && request.items.len() <= 200 {
-        let mut items = request.items.clone();
+    if let Some(state) = app.try_state::<MediaPreviewState>() {
+        state
+            .can_add_custom_emoji
+            .store(request.can_add_custom_emoji, Ordering::SeqCst);
+    }
+    let prefetch_items = if request.items.len() > 1 {
+        let (mut items, idx) =
+            slice_gallery_window(request.items.clone(), request.initial_index, MAX_GALLERY_ITEMS);
         for item in &mut items {
             item.kind = normalize_media_kind(item.kind, &item.filename, item.mime_type.as_deref());
         }
-        let idx = request.initial_index.min(items.len() - 1);
         Some((items, idx))
     } else {
         None
     };
-    let result = preview_with_resize(app.clone(), window.clone(), request, true, None).await?;
+    let result = match preview_with_resize(app.clone(), window.clone(), request, true, None).await {
+        Ok(res) => res,
+        Err(error) => {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "media-preview",
+                "Failed to open native media preview",
+                Some(&serde_json::json!({ "error": error })),
+            );
+            return Err(error);
+        }
+    };
     if let Some((items, idx)) = prefetch_items {
         prefetch_neighbors(&app, &window, &items, idx);
     }
@@ -371,14 +438,11 @@ async fn preview_with_resize(
     let is_navigation = preview_id_override.is_some();
     let mut request = request;
     if !request.items.is_empty() {
-        if request.items.len() > 200 {
-            return Err("PREVIEW_GALLERY_TOO_LARGE".into());
-        }
-        let mut items = request.items.clone();
+        let (mut items, index) =
+            slice_gallery_window(request.items.clone(), request.initial_index, MAX_GALLERY_ITEMS);
         for item in &mut items {
             item.kind = normalize_media_kind(item.kind, &item.filename, item.mime_type.as_deref());
         }
-        let index = request.initial_index.min(items.len() - 1);
         request = items[index].clone().into_request(items, index);
     } else {
         request.kind =
@@ -539,6 +603,7 @@ async fn preview_with_resize(
         (id, prev_index)
     };
 
+    let initial_ready = matches!(source, MediaLoadSource::Prepared);
     if let Err(error) = begin_native_viewer(
         app.clone(),
         window.clone(),
@@ -550,6 +615,7 @@ async fn preview_with_resize(
         hint_size,
         resize_for_media,
         owned_temp,
+        initial_ready,
         labels.clone(),
         preview_id.clone(),
     )
@@ -573,6 +639,14 @@ async fn preview_with_resize(
         }
         let _ = tokio::fs::remove_dir_all(&folder).await;
         return Err(error);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if initial_ready {
+        return Ok(MediaPreviewResult {
+            status: "opened",
+            preview_id,
+        });
     }
 
     let bg_app = app.clone();
@@ -876,6 +950,7 @@ async fn begin_native_viewer(
     hint_size: Option<(u32, u32)>,
     resize_for_media: bool,
     _owned_temp: bool,
+    _initial_ready: bool,
     labels: MediaPreviewLabels,
     preview_id: String,
 ) -> Result<(), String> {
@@ -1049,6 +1124,11 @@ fn fail_native_viewer(app: &AppHandle, request_id: u64, message: &'static str) {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn with_toolbar_height(size: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    size.map(|(w, h)| (w, h.saturating_add(MEDIA_PREVIEW_TOOLBAR_HEIGHT)))
+}
+
+#[cfg(not(target_os = "macos"))]
 async fn begin_native_viewer(
     app: AppHandle,
     main_window: WebviewWindow,
@@ -1060,10 +1140,11 @@ async fn begin_native_viewer(
     hint_size: Option<(u32, u32)>,
     resize_for_media: bool,
     owned_temp: bool,
+    initial_ready: bool,
     _labels: MediaPreviewLabels,
     preview_id: String,
 ) -> Result<(), String> {
-    let (previous, programmatic_move) = {
+    let (previous, programmatic_move, is_closing) = {
         let state = app.state::<MediaPreviewState>();
         let version = {
             let mut next = state.next_version.lock().unwrap_or_else(|e| e.into_inner());
@@ -1078,7 +1159,11 @@ async fn begin_native_viewer(
             is_video,
             version,
             request_id,
-            status: MediaLoadStatus::Loading,
+            status: if initial_ready {
+                MediaLoadStatus::Ready
+            } else {
+                MediaLoadStatus::Loading
+            },
             hint_size,
             resized_for_actual: !resize_for_media,
             opened_externally: false,
@@ -1086,7 +1171,11 @@ async fn begin_native_viewer(
             preview_id,
             source_label: main_window.label().to_owned(),
         });
-        (prev, Arc::clone(&state.programmatic_move))
+        (
+            prev,
+            Arc::clone(&state.programmatic_move),
+            state.window_closing.load(Ordering::SeqCst),
+        )
     };
 
     if let Some(prev) = previous {
@@ -1097,27 +1186,46 @@ async fn begin_native_viewer(
         }
     }
 
+    let frame_hint = with_toolbar_height(hint_size);
+
     if let Some(existing) = app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL) {
-        if resize_for_media {
-            crate::window_state::media_preview_resize_keeping_center(
-                &app,
-                &existing,
-                Some(&main_window),
-                hint_size,
-                &programmatic_move,
-            );
+        if !is_closing {
+            if resize_for_media {
+                crate::window_state::media_preview_resize_keeping_center(
+                    &app,
+                    &existing,
+                    Some(&main_window),
+                    frame_hint,
+                    &programmatic_move,
+                );
+            }
+            let _ = existing.unminimize();
+            crate::window_state::recover_if_unreachable(&existing);
+            let _ = existing
+                .eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(());
         }
-        let _ =
-            existing.eval("window.__SNACK_MEDIA_REFRESH__ && window.__SNACK_MEDIA_REFRESH__();");
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
+        // Previous preview window is mid-close; ensure it finishes tearing down
+        // before building a fresh window with the same label.
+        let _ = existing.destroy();
+        for _ in 0..10 {
+            if app.get_webview_window(MEDIA_PREVIEW_WINDOW_LABEL).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
-    let frame = crate::window_state::media_preview_frame_for_open(&app, &main_window, hint_size);
-    let size = frame.map_or(tauri::LogicalSize::new(640., 480.), |f| f.logical_size);
+    let frame = crate::window_state::media_preview_frame_for_open(&app, &main_window, frame_hint);
+    let size = frame.map_or(tauri::LogicalSize::new(640., 524.), |f| f.logical_size);
     let url = tauri::Url::parse(&format!("{MEDIA_PREVIEW_SCHEME}://localhost/index.html"))
         .map_err(|_| "PREVIEW_URL_INVALID")?;
+
+    let state = app.state::<MediaPreviewState>();
+    let generation = state.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    state.window_closing.store(false, Ordering::SeqCst);
 
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -1126,11 +1234,20 @@ async fn begin_native_viewer(
     )
     .title("")
     .inner_size(size.width, size.height)
-    .min_inner_size(360., 260.)
+    .min_inner_size(360., 304.)
     .visible(false)
     .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .build()
-    .map_err(|_| "PREVIEW_WINDOW_UNAVAILABLE")?;
+    .map_err(|error| {
+        crate::logging::write_app_log(
+            &app,
+            "warn",
+            "media-preview",
+            "WebviewWindowBuilder::build failed for media_preview",
+            Some(&serde_json::json!({ "error": error.to_string() })),
+        );
+        "PREVIEW_WINDOW_UNAVAILABLE"
+    })?;
 
     if let Some(frame) = frame {
         crate::window_state::apply_media_preview_frame(&window, frame, &programmatic_move);
@@ -1140,9 +1257,21 @@ async fn begin_native_viewer(
     crate::window_state::track_media_preview_center(&app, &window, programmatic_move);
 
     let cleanup_app = app.clone();
-    window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+    window.on_window_event(move |event| match event {
+        tauri::WindowEvent::CloseRequested { .. } => {
             if let Some(state) = cleanup_app.try_state::<MediaPreviewState>() {
+                if state.window_generation.load(Ordering::SeqCst) == generation {
+                    state.window_closing.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            if let Some(state) = cleanup_app.try_state::<MediaPreviewState>() {
+                // Only clear active state when this destroyed window is still the current generation.
+                if state.window_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                state.window_closing.store(false, Ordering::SeqCst);
                 state.active_request_id.store(0, Ordering::SeqCst);
                 *state
                     .session_preview_id
@@ -1151,6 +1280,7 @@ async fn begin_native_viewer(
             }
             cleanup_active_state(&cleanup_app, None);
         }
+        _ => {}
     });
 
     let _ = window.show();
@@ -1193,6 +1323,13 @@ async fn finish_native_viewer(
 
 #[cfg(not(target_os = "macos"))]
 fn fail_native_viewer(app: &AppHandle, request_id: u64, message: &'static str) {
+    crate::logging::write_app_log(
+        app,
+        "warn",
+        "media-preview",
+        "Native media preview transitioned to error state",
+        Some(&serde_json::json!({ "requestId": request_id, "message": message })),
+    );
     let updated = {
         let Some(state) = app.try_state::<MediaPreviewState>() else {
             return;
@@ -1528,6 +1665,9 @@ pub(crate) fn media_preview_get_state(
             (index, length)
         })
         .unwrap_or((0, 0));
+    let can_add_custom_emoji = app
+        .try_state::<MediaPreviewState>()
+        .is_some_and(|state| state.can_add_custom_emoji.load(Ordering::SeqCst));
     let item = app
         .try_state::<MediaPreviewState>()
         .and_then(|state| state.active.lock().ok().and_then(|guard| guard.clone()));
@@ -1539,6 +1679,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: None,
                 is_video: item.is_video,
+                can_add_custom_emoji: can_add_custom_emoji && !item.is_video,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1549,6 +1690,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: Some(media_url_for_version(item.version)),
                 error_message: None,
                 is_video: item.is_video,
+                can_add_custom_emoji: can_add_custom_emoji && !item.is_video,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1559,6 +1701,7 @@ pub(crate) fn media_preview_get_state(
                 media_url: None,
                 error_message: Some(message),
                 is_video: item.is_video,
+                can_add_custom_emoji: false,
                 gallery_index,
                 gallery_length,
                 labels,
@@ -1570,6 +1713,7 @@ pub(crate) fn media_preview_get_state(
             media_url: None,
             error_message: None,
             is_video: false,
+            can_add_custom_emoji: false,
             gallery_index: 0,
             gallery_length: 0,
             labels,
@@ -1685,7 +1829,7 @@ pub(crate) fn media_preview_report_dimensions(
                 &app,
                 &window,
                 source.as_ref(),
-                Some(actual),
+                with_toolbar_height(Some(actual)),
                 &programmatic_move,
             );
         }
@@ -1743,6 +1887,38 @@ pub(crate) fn media_preview_open_external(
         item.path.clone()
     };
     crate::platform::open_path(&path)
+}
+
+#[tauri::command]
+pub(crate) async fn media_preview_add_custom_emoji(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<crate::custom_emoji::UploadCustomEmojiResult, String> {
+    if window.label() != MEDIA_PREVIEW_WINDOW_LABEL {
+        return Err("unauthorized".into());
+    }
+    let (item, allowed) = {
+        let state = app.state::<MediaPreviewState>();
+        let allowed = state.can_add_custom_emoji.load(Ordering::SeqCst);
+        let item = state
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (item, allowed)
+    };
+    if !allowed {
+        return Err("forbidden".into());
+    }
+    let item = item.ok_or("no active media")?;
+    if item.is_video || item.status != MediaLoadStatus::Ready {
+        return Err("image not ready".into());
+    }
+    let source = app
+        .get_webview_window(&item.source_label)
+        .ok_or("source unavailable")?;
+    crate::custom_emoji::add_custom_emoji_from_local_path(&app, &source, item.path, item.filename)
+        .await
 }
 
 #[tauri::command]
@@ -1920,7 +2096,8 @@ fn create_preview_folder(app: &AppHandle) -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "PREVIEW_CLOCK_ERROR")?
         .as_nanos();
-    let folder = root.join(format!("{}-{id}", std::process::id()));
+    let seq = PREVIEW_FOLDER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let folder = root.join(format!("{}-{id}-{seq}", std::process::id()));
     std::fs::create_dir(&folder).map_err(|_| "PREVIEW_CACHE_UNAVAILABLE")?;
     Ok(folder)
 }
@@ -2086,6 +2263,7 @@ mod progressive_preview_tests {
             height: None,
             items: Vec::new(),
             initial_index: 0,
+            can_add_custom_emoji: false,
         }
     }
 
@@ -2366,6 +2544,33 @@ mod tests {
         assert_eq!(request.initial_index, 1);
         assert_eq!(request.items[0].kind, MediaKind::Image);
         assert_eq!(request.items[1].kind, MediaKind::Video);
+    }
+
+    #[test]
+    fn slices_oversized_gallery_around_initial_index() {
+        let make_item = |i: usize| MediaPreviewItem {
+            url: format!("/api/snack/files/{i}/content"),
+            filename: format!("img-{i}.png"),
+            kind: MediaKind::Image,
+            mime_type: None,
+            original_url: None,
+            preview_url: None,
+            original_state: None,
+            local_path: None,
+            blake3: None,
+            width: None,
+            height: None,
+        };
+        let items: Vec<_> = (0..260).map(make_item).collect();
+        let (sliced, idx) = slice_gallery_window(items, 210, 200);
+        assert_eq!(sliced.len(), 200);
+        assert_eq!(sliced[idx].filename, "img-210.png");
+
+        let items_start: Vec<_> = (0..260).map(make_item).collect();
+        let (sliced_start, idx_start) = slice_gallery_window(items_start, 5, 200);
+        assert_eq!(sliced_start.len(), 200);
+        assert_eq!(idx_start, 5);
+        assert_eq!(sliced_start[idx_start].filename, "img-5.png");
     }
 
     #[test]

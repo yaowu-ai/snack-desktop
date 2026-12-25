@@ -214,7 +214,14 @@ struct SystemAudioTap {
     _context: Box<TapContext>,
 }
 
+/// Reads whether another app currently has the default microphone input active.
+/// Core Audio exposes this state without starting a capture stream or prompting.
+pub(crate) fn audio_input_active() -> bool {
+    unsafe { snack_audio_input_active() != 0 }
+}
+
 extern "C" {
+    fn snack_audio_input_active() -> i32;
     fn snack_audio_tap_start(
         callback: extern "C" fn(*const f32, usize, f64, *mut std::ffi::c_void),
         context: *mut std::ffi::c_void,

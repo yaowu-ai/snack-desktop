@@ -33,9 +33,11 @@ crossbeam-channel = "0.5"
 fs4 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 minisign-verify = "0.2"
 notify-rust = "4.18.0"
+png = "0.18"
 rand = "0.8"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "json"] }
 rfd = "0.15"
@@ -45,7 +47,7 @@ serde_json = "1"
 strfmt = "0.2"
 sys-locale = "0.3"
 sha2 = "0.10"
-tauri = { version = "2.11.3", default-features = false, features = ["compression", "dbus", "dynamic-acl", "macos-private-api", "protocol-asset", "tray-icon", "wry", "x11"] }
+tauri = { version = "2.11.3", default-features = false, features = ["compression", "dbus", "devtools", "dynamic-acl", "macos-private-api", "protocol-asset", "tray-icon", "wry", "x11"] }
 tauri-plugin-deep-link = "2.4.9"
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-notification = "2.3.3"
@@ -54,17 +56,23 @@ tauri-plugin-process = "2.3.1"
 tauri-plugin-single-instance = { version = "2.4.3", features = ["deep-link"] }
 tauri-plugin-updater = "2.10.1"
 tokio = { version = "1", features = ["fs", "io-util", "time", "sync"] }
+xcap = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 core-graphics = "0.25"
+flate2 = "1"
+libc = "0.2"
 objc2-app-kit = { version = "0.3.2", features = ["NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3.2", features = ["NSString"] }
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSString"] }
 screencapturekit = { version = "=1.5.4", features = ["macos_13_0"] }
+tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.60", default-features = false, features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
-windows-sys = { version = "0.61.2", features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
+webview2-com = "0.38"
+windows = { version = "0.60", default-features = false, features = ["Data_Xml_Dom", "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams", "UI_Notifications", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.61"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole"] }
 winreg = "0.55"

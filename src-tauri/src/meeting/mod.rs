@@ -1051,6 +1051,19 @@ pub(crate) fn meeting_check_permissions(
 }
 
 #[tauri::command]
+pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, String> {
+    require_allowed_window(&window)?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(capture_macos::audio_input_active())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn meeting_request_quick_recording(
     app: AppHandle,
     window: WebviewWindow,
@@ -2632,6 +2645,7 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
             let recording_id_for_progress = recording_id.clone();
             let runtime_dir = model_dir.join("runtime");
             let ensure_runtime = || {
+                let announced_setup = std::cell::Cell::new(false);
                 let on_stage = |stage| {
                     crate::logging::write_app_log(
                         &app,
@@ -2643,6 +2657,32 @@ fn spawn_transcription(app: AppHandle, store: MeetingStore, recording_id: String
                             "stage": format!("{stage:?}"),
                         })),
                     );
+                    let progress_text = match stage {
+                        python_runtime::RuntimeSetupStage::Checking => None,
+                        python_runtime::RuntimeSetupStage::CreatingEnvironment => {
+                            announced_setup.set(true);
+                            Some("正在初始化本地转写运行环境…")
+                        }
+                        python_runtime::RuntimeSetupStage::InstallingDependencies => {
+                            announced_setup.set(true);
+                            Some("正在安装本地转写依赖（首次或版本升级后需要几分钟）…")
+                        }
+                        python_runtime::RuntimeSetupStage::Ready => {
+                            announced_setup.replace(false).then_some("")
+                        }
+                    };
+                    if let Some(current_text) = progress_text {
+                        let _ = app.emit(
+                            TRANSCRIPTION_PROGRESS_EVENT,
+                            serde_json::json!({
+                                "recordingId": recording_id.as_str(),
+                                "percent": 2,
+                                "remainingSeconds": serde_json::Value::Null,
+                                "currentText": current_text,
+                                "segmentCount": 0,
+                            }),
+                        );
+                    }
                 };
                 python_runtime::ensure_ready(python_runtime::RuntimeSetup {
                     app: &app,

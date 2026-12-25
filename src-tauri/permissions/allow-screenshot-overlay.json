@@ -1,0 +1,17 @@
+{
+  "default": null,
+  "permission": [
+    {
+      "identifier": "allow-screenshot-overlay",
+      "description": "Allow the screenshot annotation overlay window to read state, confirm, or cancel capture.",
+      "commands": {
+        "allow": [
+          "screenshot_get_state",
+          "screenshot_confirm",
+          "screenshot_cancel"
+        ],
+        "deny": []
+      }
+    }
+  ]
+}
