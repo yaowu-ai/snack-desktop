@@ -2,26 +2,28 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <Vision/Vision.h>
+#import <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Status codes returned via out_status:
-// 0 = done (text found)
-// 1 = empty (no text recognized or image too small)
-// 2 = unsupported
-// 3 = invalid_image
-// 4 = error
-char *snack_macos_recognize_text_from_file(const char *file_path, int *out_status) {
-    if (out_status != NULL) {
-        *out_status = 4;
-    }
-    if (file_path == NULL || file_path[0] == '\0') {
-        if (out_status != NULL) {
-            *out_status = 3;
-        }
-        return NULL;
-    }
+static const size_t kMinOcrImageDimension = 64;
+static const NSInteger kMaxOcrImageDimension = 2048;
 
+static dispatch_queue_t snack_ocr_background_queue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_BACKGROUND,
+            0
+        );
+        queue = dispatch_queue_create("cn.yaowutech.snack.ocr.background", attr);
+    });
+    return queue;
+}
+
+static char *snack_macos_recognize_text_impl(const char *file_path, int *out_status) {
     @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String:file_path];
         if (path == nil || path.length == 0) {
@@ -32,7 +34,13 @@ char *snack_macos_recognize_text_from_file(const char *file_path, int *out_statu
         }
 
         NSURL *fileURL = [NSURL fileURLWithPath:path];
-        CGImageSourceRef imageSource = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
+        NSDictionary *sourceOptions = @{
+            (id)kCGImageSourceShouldCache : @NO,
+        };
+        CGImageSourceRef imageSource = CGImageSourceCreateWithURL(
+            (__bridge CFURLRef)fileURL,
+            (__bridge CFDictionaryRef)sourceOptions
+        );
         if (imageSource == NULL) {
             if (out_status != NULL) {
                 *out_status = 3;
@@ -40,7 +48,23 @@ char *snack_macos_recognize_text_from_file(const char *file_path, int *out_statu
             return NULL;
         }
 
-        CGImageRef cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, NULL);
+        // Downscale oversized images directly during decode (longest edge <= 2048px)
+        // and disable ImageIO caching to keep peak memory and CPU/ANE usage low.
+        NSDictionary *thumbOptions = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform : @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize : @(kMaxOcrImageDimension),
+            (id)kCGImageSourceShouldCache : @NO,
+            (id)kCGImageSourceShouldCacheImmediately : @NO,
+        };
+        CGImageRef cgImage = CGImageSourceCreateThumbnailAtIndex(
+            imageSource,
+            0,
+            (__bridge CFDictionaryRef)thumbOptions
+        );
+        if (cgImage == NULL) {
+            cgImage = CGImageSourceCreateImageAtIndex(imageSource, 0, NULL);
+        }
         CFRelease(imageSource);
         if (cgImage == NULL) {
             if (out_status != NULL) {
@@ -51,7 +75,7 @@ char *snack_macos_recognize_text_from_file(const char *file_path, int *out_statu
 
         size_t width = CGImageGetWidth(cgImage);
         size_t height = CGImageGetHeight(cgImage);
-        if (width < 64 || height < 64) {
+        if (width < kMinOcrImageDimension || height < kMinOcrImageDimension) {
             CGImageRelease(cgImage);
             if (out_status != NULL) {
                 *out_status = 1;
@@ -127,6 +151,36 @@ char *snack_macos_recognize_text_from_file(const char *file_path, int *out_statu
         }
         return copy;
     }
+}
+
+// Status codes returned via out_status:
+// 0 = done (text found)
+// 1 = empty (no text recognized or image too small)
+// 2 = unsupported
+// 3 = invalid_image
+// 4 = error
+char *snack_macos_recognize_text_from_file(const char *file_path, int *out_status) {
+    if (out_status != NULL) {
+        *out_status = 4;
+    }
+    if (file_path == NULL || file_path[0] == '\0') {
+        if (out_status != NULL) {
+            *out_status = 3;
+        }
+        return NULL;
+    }
+
+    // Run Vision OCR on a dedicated QOS_CLASS_BACKGROUND serial queue so macOS
+    // schedules it on efficiency cores and yields to audio recording/transcription.
+    __block char *result = NULL;
+    __block int status = 4;
+    dispatch_sync(snack_ocr_background_queue(), ^{
+        result = snack_macos_recognize_text_impl(file_path, &status);
+    });
+    if (out_status != NULL) {
+        *out_status = status;
+    }
+    return result;
 }
 
 void snack_ocr_free_string(char *ptr) {
