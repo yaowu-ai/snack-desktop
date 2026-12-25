@@ -133,6 +133,7 @@ pub fn run() {
             commands::set_desktop_attention,
             commands::write_desktop_log,
             meeting::meeting_cancel_install,
+            meeting::meeting_audio_input_active,
             meeting::meeting_check_permissions,
             meeting::meeting_claim_transcript_asset_upload,
             meeting::meeting_clear_task_records,

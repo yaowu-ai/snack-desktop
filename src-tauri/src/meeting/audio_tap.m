@@ -124,3 +124,39 @@ void *snack_audio_tap_start(SnackAudioCallback callback, void *context,
     *error = -1;
     return NULL;
 }
+
+// Returns 1 while any process is actively using the default audio input device.
+// Reading this Core Audio property does not open the microphone or prompt for access.
+int32_t snack_audio_input_active(void) {
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 size = sizeof(device);
+    AudioObjectPropertyAddress defaultInput = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    OSStatus status = AudioObjectGetPropertyData(
+        kAudioObjectSystemObject, &defaultInput, 0, NULL, &size, &device);
+    if (status != noErr || device == kAudioObjectUnknown) return 0;
+
+    UInt32 running = 0;
+    size = sizeof(running);
+    AudioObjectPropertyAddress inputRunning = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioDevicePropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    status = AudioObjectGetPropertyData(device, &inputRunning, 0, NULL, &size, &running);
+    if (status != noErr) {
+        running = 0;
+        size = sizeof(running);
+        AudioObjectPropertyAddress anywhereRunning = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        status = AudioObjectGetPropertyData(device, &anywhereRunning, 0, NULL, &size, &running);
+        if (status != noErr) return 0;
+    }
+    return running != 0 ? 1 : 0;
+}
