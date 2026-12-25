@@ -2792,4 +2792,117 @@ mod tests {
             25 * 1024 * 1024
         ));
     }
+
+    #[test]
+    fn reactions_merge_apply_op_clear_and_recall_scrub() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "r".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let (mut conn, _) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+
+        let caps = store::get_capabilities(&conn).unwrap();
+        assert!(caps.features.contains(&"reaction_ops".to_string()));
+
+        let base = StoredMessage {
+            conv_id: "conv_react".to_string(),
+            id: "m1".to_string(),
+            seq: 1,
+            version: 1,
+            sender_id: "u1".to_string(),
+            is_mine: false,
+            message_role: "user".to_string(),
+            message_type: "text".to_string(),
+            state: "completed".to_string(),
+            create_time: "2026-12-25T10:00:00.000Z".to_string(),
+            body: serde_json::json!({ "id": "m1", "seq": 1, "content": "hi" }),
+            layout: None,
+            cached_at: 1000,
+            metadata: None,
+            schema_version: None,
+        };
+        store::upsert_messages(&mut conn, "conv_react", vec![base.clone()]).unwrap();
+
+        // 1. 同版本 upsert 合并 reactions
+        let mut with_reactions = base.clone();
+        with_reactions.body = serde_json::json!({
+            "id": "m1",
+            "seq": 1,
+            "content": "hi",
+            "reactions": [{ "emojiId": 1, "count": 1, "reactedByMe": true, "users": [{ "userId": "u1", "name": "A" }] }]
+        });
+        store::upsert_messages(&mut conn, "conv_react", vec![with_reactions]).unwrap();
+        let rows = store::get_page(
+            &conn,
+            "conv_react",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(rows[0].body["reactions"].as_array().unwrap().len(), 1);
+
+        // 2. MessageOp::ReactionUpdated 支持原地清空为空数组 []
+        apply_ops(
+            &mut conn,
+            vec![MessageOp::ReactionUpdated {
+                conv_id: "conv_react".to_string(),
+                message_id: "m1".to_string(),
+                seq: Some(1),
+                reactions: vec![],
+            }],
+        )
+        .unwrap();
+        let cleared = store::get_page(
+            &conn,
+            "conv_react",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared[0].body["reactions"].as_array().unwrap().len(), 0);
+
+        // 3. 撤回消息时物理清除 reactions
+        apply_ops(
+            &mut conn,
+            vec![
+                MessageOp::ReactionUpdated {
+                    conv_id: "conv_react".to_string(),
+                    message_id: "m1".to_string(),
+                    seq: Some(1),
+                    reactions: vec![serde_json::json!({ "emojiId": 2, "count": 1, "reactedByMe": false, "users": [] })],
+                },
+                MessageOp::Recall {
+                    conv_id: "conv_react".to_string(),
+                    message_id: "m1".to_string(),
+                    version: 2,
+                    recalled_at: None,
+                },
+            ],
+        )
+        .unwrap();
+        let recalled = store::get_page(
+            &conn,
+            "conv_react",
+            &MessagePageQuery {
+                latest: Some(true),
+                before_seq: None,
+                after_seq: None,
+                before_id: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(recalled[0].state, "recalled");
+        assert!(recalled[0].body.get("reactions").is_none());
+    }
 }

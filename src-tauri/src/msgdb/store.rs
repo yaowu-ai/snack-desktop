@@ -32,6 +32,7 @@ const DERIVED_BODY_KEYS: &[&str] = &[
     "eventSummary",
     "canStopAgentRun",
     "isBlockedByViewer",
+    "reactions",
 ];
 
 #[derive(Debug, Clone)]
@@ -243,6 +244,14 @@ pub(crate) enum MessageOp {
         from_message_id: Option<String>,
         #[serde(default = "default_true")]
         inclusive: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReactionUpdated {
+        conv_id: String,
+        message_id: String,
+        #[allow(dead_code)]
+        seq: Option<i64>,
+        reactions: Vec<serde_json::Value>,
     },
 }
 
@@ -1179,6 +1188,7 @@ fn scrub_recalled_message(
     body_map.remove("forwardOrigin");
     body_map.insert("eventSummary".to_string(), serde_json::Value::Null);
     body_map.remove("readReceipt");
+    body_map.remove("reactions");
     if let Some(ts) = recalled_at {
         body_map.insert("recalledAt".to_string(), serde_json::json!(ts));
     }
@@ -1525,6 +1535,26 @@ pub(crate) fn apply_ops(conn: &mut Connection, ops: Vec<MessageOp>) -> Result<()
                     }
                 }
                 recompute_conv_bounds_in_tx(&tx, &conv_id)?;
+            }
+            MessageOp::ReactionUpdated {
+                conv_id,
+                message_id,
+                reactions,
+                ..
+            } => {
+                if let Some(existing) = get_single_message_in_tx(&tx, &conv_id, &message_id)? {
+                    if existing.state != "recalled" {
+                        let mut body_map = existing.body.as_object().cloned().unwrap_or_default();
+                        body_map.insert(
+                            "reactions".to_string(),
+                            serde_json::Value::Array(reactions),
+                        );
+                        let mut next = existing;
+                        next.body = serde_json::Value::Object(body_map);
+                        next.cached_at = now_ms();
+                        put_message_in_tx(&tx, &next)?;
+                    }
+                }
             }
         }
     }
@@ -2923,6 +2953,7 @@ pub(crate) fn get_capabilities(conn: &Connection) -> Result<StorageCapabilities,
             "byte_eviction".to_string(),
             "fts5_search".to_string(),
             "offline_ocr".to_string(),
+            "reaction_ops".to_string(),
         ],
     })
 }
