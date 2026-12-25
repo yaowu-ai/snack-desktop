@@ -2604,6 +2604,180 @@ mod tests {
     }
 
     #[test]
+    fn search_excludes_image_and_video_filenames_and_rebuilds_stale_v7_fts() {
+        let dir = TempDir::new().unwrap();
+        let keys = MockKeyProvider::default();
+        let scope_key = "e".repeat(32);
+        let db_path = db_file_path(dir.path(), &scope_key);
+        let hex_key = "33".repeat(32);
+        keys.set_raw(&scope_key, &hex_key);
+        let (mut conn, recovered) = open_or_recover(&db_path, &scope_key, &keys).unwrap();
+        assert!(recovered.is_none());
+
+        set_meta(
+            &mut conn,
+            "team_media",
+            ConvMetaPatch {
+                kind: Some("team_chat".to_string()),
+                team_id: Some(Some("t_media".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        upsert_messages(
+            &mut conn,
+            "team_media",
+            vec![
+                StoredMessage {
+                    conv_id: "team_media".to_string(),
+                    id: "m_img_only".to_string(),
+                    seq: 1,
+                    version: 1,
+                    sender_id: "u1".to_string(),
+                    is_mine: false,
+                    message_role: "user".to_string(),
+                    message_type: "image".to_string(),
+                    state: "completed".to_string(),
+                    create_time: "2026-12-20T08:00:00Z".to_string(),
+                    body: serde_json::json!({
+                        "content": "",
+                        "sender": { "id": "u1", "name": "张三" },
+                        "attachments": [
+                            { "id": "11", "name": "IMG_DESKTOP_SECRET.png", "mimeType": "image/png" }
+                        ]
+                    }),
+                    layout: None,
+                    metadata: None,
+                    cached_at: 1000,
+                    schema_version: None,
+                },
+                StoredMessage {
+                    conv_id: "team_media".to_string(),
+                    id: "m_vid_only".to_string(),
+                    seq: 2,
+                    version: 1,
+                    sender_id: "u1".to_string(),
+                    is_mine: false,
+                    message_role: "user".to_string(),
+                    message_type: "video".to_string(),
+                    state: "completed".to_string(),
+                    create_time: "2026-12-20T09:00:00Z".to_string(),
+                    body: serde_json::json!({
+                        "content": "",
+                        "sender": { "id": "u1", "name": "张三" },
+                        "attachments": [
+                            {
+                                "id": "12",
+                                "name": "VID_DESKTOP_SECRET.mp4",
+                                "mimeType": "video/mp4",
+                                "video": { "version": 1, "width": 1280, "height": 720, "durationMs": 4000 }
+                            }
+                        ]
+                    }),
+                    layout: None,
+                    metadata: None,
+                    cached_at: 2000,
+                    schema_version: None,
+                },
+                StoredMessage {
+                    conv_id: "team_media".to_string(),
+                    id: "m_file_only".to_string(),
+                    seq: 3,
+                    version: 1,
+                    sender_id: "u1".to_string(),
+                    is_mine: false,
+                    message_role: "user".to_string(),
+                    message_type: "file".to_string(),
+                    state: "completed".to_string(),
+                    create_time: "2026-12-20T10:00:00Z".to_string(),
+                    body: serde_json::json!({
+                        "content": "",
+                        "sender": { "id": "u1", "name": "张三" },
+                        "attachments": [
+                            { "id": "13", "name": "项目计划.pdf", "mimeType": "application/pdf" }
+                        ]
+                    }),
+                    layout: None,
+                    metadata: None,
+                    cached_at: 3000,
+                    schema_version: None,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 模拟旧 v7 索引残留图片/视频文件名到 FTS5
+        conn.execute(
+            "UPDATE message_search_fts SET attachment_tokens = 'img_desktop_secret png'
+             WHERE rowid = (SELECT doc_id FROM message_search_meta WHERE conv_id = 'team_media' AND message_id = 'm_img_only')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('search.fts_index_version', '7', 1)",
+            [],
+        )
+        .unwrap();
+
+        let by_img_name = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("IMG_DESKTOP_SECRET".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_img_name.hits.is_empty());
+
+        let by_vid_name = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("VID_DESKTOP_SECRET".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_vid_name.hits.is_empty());
+
+        let img_cat = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                categories: Some(vec!["image".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(img_cat.hits.len(), 1);
+        assert_eq!(img_cat.hits[0].message_id, "m_img_only");
+        assert_eq!(img_cat.hits[0].snippet, "");
+
+        let vid_cat = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                categories: Some(vec!["video".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(vid_cat.hits.len(), 1);
+        assert_eq!(vid_cat.hits[0].message_id, "m_vid_only");
+        assert_eq!(vid_cat.hits[0].snippet, "");
+
+        let by_file_name = search::search_messages(
+            &mut conn,
+            &search::LocalMessageSearchQuery {
+                keyword: Some("项目计划".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(by_file_name.hits.len(), 1);
+        assert_eq!(by_file_name.hits[0].message_id, "m_file_only");
+        assert!(by_file_name.hits[0].snippet.contains("项目计划.pdf"));
+    }
+
+    #[test]
     fn ocr_enqueue_filter_skips_svg_gif_non_image_and_oversized() {
         assert!(ocr::should_enqueue_for_ocr("image", "image/png", 1024));
         assert!(ocr::should_enqueue_for_ocr("thumb", "image/jpeg", 2048));

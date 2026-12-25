@@ -15,6 +15,9 @@ const SNIPPET_RADIUS_CHARS: usize = 28;
 const MAX_SNIPPET_CHARS: usize = 140;
 const SEARCH_INDEX_VERSION_KEY: &str = "search.index_version";
 const SEARCH_INDEX_VERSION_VALUE: &str = "7";
+const SEARCH_FTS_VERSION_KEY: &str = "search.fts_index_version";
+const SEARCH_FTS_VERSION_VALUE: &str = "8";
+const SEARCH_FTS_REBUILDING_VALUE: &str = "8-rebuilding";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -408,6 +411,9 @@ fn extract_forward_text(metadata: Option<&serde_json::Value>) -> String {
             }
             if let Some(atts) = item.get("attachments").and_then(|v| v.as_array()) {
                 for att in atts {
+                    if !is_file_attachment(att) {
+                        continue;
+                    }
                     if let Some(name) = att.get("name").and_then(|v| v.as_str()) {
                         if !name.trim().is_empty() {
                             out.push(name.trim().to_string());
@@ -509,6 +515,7 @@ pub(crate) fn extract_message_fields(msg: &StoredMessage) -> ExtractedSearchFiel
         .unwrap_or_default();
     let attachment_names: Vec<String> = attachments
         .iter()
+        .filter(|att| is_file_attachment(att))
         .filter_map(|att| att.get("name").and_then(|v| v.as_str()))
         .filter(|name| !name.is_empty())
         .map(ToString::to_string)
@@ -846,6 +853,93 @@ pub(crate) fn backfill_search_index_batch(
     Ok(count)
 }
 
+/// 针对 FTS5 索引规则升级（如 v8 去除图片/视频文件名），分批补建缺失的 `message_search_fts` 行。
+pub(crate) fn backfill_missing_fts_batch(
+    conn: &mut Connection,
+    batch_size: usize,
+) -> Result<usize, StoreError> {
+    let limit = batch_size.clamp(1, 500) as i64;
+    let sql = "SELECT msg.conv_id, msg.id, msg.seq, msg.version, msg.sender_id, msg.is_mine,
+                      msg.message_role, msg.message_type, msg.state, msg.create_time,
+                      msg.body_json, msg.layout_json, msg.cached_at,
+                      s.doc_id
+               FROM message_search_meta s
+               INNER JOIN messages msg ON msg.conv_id = s.conv_id AND msg.id = s.message_id
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM message_search_fts f WHERE f.rowid = s.doc_id
+               )
+               LIMIT ?1";
+    let pending: Vec<(StoredMessage, i64)> = {
+        let mut stmt = conn.prepare(sql).map_err(StoreError::from_sqlite)?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                let stored = row_to_stored_message(row)?;
+                let doc_id: i64 = row.get(13)?;
+                Ok((stored, doc_id))
+            })
+            .map_err(StoreError::from_sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from_sqlite)?;
+        rows
+    };
+
+    let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+    let count = pending.len();
+    for (msg, doc_id) in &pending {
+        let fields = extract_message_fields(msg);
+        let ocr_entries = load_ocr_texts_for_hashes_in_tx(&tx, &fields.image_hashes)?;
+        let ocr_joined = ocr_entries
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let has_ocr = !ocr_joined.trim().is_empty();
+        let content_raw = format!(
+            "{}\n{}\n{}",
+            fields.content, fields.forward_text, fields.card_text
+        );
+        let content_tokens = tokenize_for_cjk_search(&content_raw);
+        let attachment_tokens = tokenize_for_cjk_search(&fields.attachment_names.join(" "));
+        let link_tokens = tokenize_for_cjk_search(&fields.links.join(" "));
+        let ocr_tokens = tokenize_for_cjk_search(&ocr_joined);
+        let sender_tokens = tokenize_for_cjk_search(&fields.sender_name);
+
+        tx.execute(
+            "DELETE FROM message_search_fts WHERE rowid = ?1",
+            params![doc_id],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        tx.execute(
+            "INSERT INTO message_search_fts (
+                rowid, content_tokens, attachment_tokens, link_tokens, ocr_tokens, sender_tokens
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                doc_id,
+                content_tokens,
+                attachment_tokens,
+                link_tokens,
+                ocr_tokens,
+                sender_tokens,
+            ],
+        )
+        .map_err(StoreError::from_sqlite)?;
+        tx.execute(
+            "UPDATE message_search_meta SET has_ocr = ?2 WHERE doc_id = ?1",
+            params![doc_id, i64::from(has_ocr)],
+        )
+        .map_err(StoreError::from_sqlite)?;
+    }
+    if count < limit as usize {
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![SEARCH_FTS_VERSION_KEY, SEARCH_FTS_VERSION_VALUE, now_ms()],
+        )
+        .map_err(StoreError::from_sqlite)?;
+    }
+    tx.commit().map_err(StoreError::from_sqlite)?;
+    Ok(count)
+}
+
 pub(crate) fn ensure_index_ready(conn: &mut Connection) -> Result<(), StoreError> {
     let current: Option<String> = conn
         .query_row(
@@ -855,13 +949,47 @@ pub(crate) fn ensure_index_ready(conn: &mut Connection) -> Result<(), StoreError
         )
         .optional()
         .map_err(StoreError::from_sqlite)?;
-    if current.as_deref() == Some(SEARCH_INDEX_VERSION_VALUE) {
-        return Ok(());
+    if current.as_deref() != Some(SEARCH_INDEX_VERSION_VALUE) {
+        for _ in 0..10 {
+            let processed = backfill_search_index_batch(conn, 200)?;
+            if processed < 200 {
+                break;
+            }
+        }
     }
-    for _ in 0..10 {
-        let processed = backfill_search_index_batch(conn, 200)?;
-        if processed < 200 {
-            break;
+
+    let fts_current: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv_meta WHERE key = ?1",
+            params![SEARCH_FTS_VERSION_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from_sqlite)?;
+    if fts_current.as_deref() != Some(SEARCH_FTS_VERSION_VALUE) {
+        if fts_current.as_deref() != Some(SEARCH_FTS_REBUILDING_VALUE) {
+            let tx = conn.transaction().map_err(StoreError::from_sqlite)?;
+            tx.execute(
+                "DELETE FROM message_search_fts
+                 WHERE rowid IN (
+                     SELECT doc_id FROM message_search_meta
+                     WHERE has_image = 1 OR has_video = 1 OR has_forward = 1
+                 )",
+                [],
+            )
+            .map_err(StoreError::from_sqlite)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![SEARCH_FTS_VERSION_KEY, SEARCH_FTS_REBUILDING_VALUE, now_ms()],
+            )
+            .map_err(StoreError::from_sqlite)?;
+            tx.commit().map_err(StoreError::from_sqlite)?;
+        }
+        for _ in 0..10 {
+            let processed = backfill_missing_fts_batch(conn, 200)?;
+            if processed < 200 {
+                break;
+            }
         }
     }
     Ok(())
