@@ -16,6 +16,7 @@ mod media_preview;
 mod meeting;
 mod msgdb;
 mod navigation;
+mod network_monitor;
 #[cfg(target_os = "macos")]
 mod macos_notification;
 #[cfg(target_os = "windows")]
@@ -43,7 +44,6 @@ use app_menu::setup_navigation_menu;
 #[cfg(windows)]
 use app_menu::setup_windows_tray;
 use navigation::handle_new_window_request;
-#[cfg(target_os = "macos")]
 use tauri::Manager;
 use tauri::{webview::PageLoadEvent, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -309,6 +309,9 @@ pub fn run() {
 
             let window = window_builder.build()?;
             webview_hardening::apply_main_webview_hardening(&window, devtools_enabled);
+            if let Some(recovery) = &startup_recovery {
+                recovery.install_native_hooks(app.handle(), &window);
+            }
             #[cfg(windows)]
             setup_navigation_menu(app)?;
             window.set_title(&window_title)?;
@@ -342,10 +345,21 @@ pub fn run() {
                 }
             }
 
+            // Start one shared OS network monitor for both startup recovery and runtime webview events.
+            let network_monitor = network_monitor::NetworkMonitor::start();
+            let startup_net_rx = network_monitor.subscribe();
+            let runtime_net_rx = network_monitor.subscribe();
+            app.manage(network_monitor);
+            network_monitor::start_runtime_bridge(
+                app.handle().clone(),
+                window.clone(),
+                runtime_net_rx,
+            );
+
             // The hidden webview loads while display detection runs, then becomes visible once.
             window_state::restore_track_and_show(app.handle(), &window);
             if let Some(recovery) = startup_recovery {
-                recovery.start(app.handle().clone(), window);
+                recovery.start(app.handle().clone(), window, startup_net_rx);
             }
 
             Ok(())
