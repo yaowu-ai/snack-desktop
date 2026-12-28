@@ -510,6 +510,10 @@ pub(crate) async fn capture(
     }
 }
 
+fn capture_image_url(version: u64) -> String {
+    format!("/capture.png?v={version}")
+}
+
 #[tauri::command]
 pub(crate) fn screenshot_get_state(
     app: AppHandle,
@@ -521,7 +525,7 @@ pub(crate) fn screenshot_get_state(
     let state = app.state::<ScreenshotState>();
     let guard = state.session.lock().unwrap_or_else(|e| e.into_inner());
     Ok(guard.as_ref().map(|session| ScreenshotOverlayStatePayload {
-        image_url: format!("{SCREENSHOT_OVERLAY_SCHEME}://localhost/capture.png?v={}", session.version),
+        image_url: capture_image_url(session.version),
         version: session.version,
         labels: session.labels.clone(),
     }))
@@ -675,5 +679,11 @@ mod tests {
         assert_eq!(parse_version_query(Some("foo=1&v=7")), Some(7));
         assert_eq!(parse_version_query(Some("v=abc")), None);
         assert_eq!(parse_version_query(None), None);
+    }
+
+    #[test]
+    fn capture_image_url_is_same_origin_relative_path() {
+        assert_eq!(capture_image_url(1), "/capture.png?v=1");
+        assert_eq!(capture_image_url(42), "/capture.png?v=42");
     }
 }
