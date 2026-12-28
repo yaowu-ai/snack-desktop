@@ -246,7 +246,10 @@ pub fn run() {
             let devtools_enabled = devtools::is_enabled(app.handle());
             let app_handle = app.handle().clone();
             let page_load_app_handle = app.handle().clone();
-            let startup_recovery = startup_recovery::StartupRecovery::for_url(&window_config.url);
+            let startup_recovery = startup_recovery::StartupRecovery::for_config(
+                &window_config.url,
+                &app.config().build,
+            );
             let page_load_recovery = startup_recovery.clone();
 
             let mut window_builder = WebviewWindowBuilder::from_config(app, &window_config)?

@@ -7,6 +7,7 @@ use std::time::Duration;
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use serde::Deserialize;
 use tauri::{
+    utils::config::{BuildConfig, FrontendDist},
     webview::{PageLoadEvent, PageLoadPayload},
     AppHandle, Url, WebviewUrl, WebviewWindow,
 };
@@ -16,6 +17,7 @@ use crate::{i18n, logging};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_AUTOMATIC_RETRIES: u32 = 2;
 
 // Return only the page's state. Text and URLs from the page stay inside the WebView.
 const PROBE_SCRIPT: &str = r#"
@@ -25,10 +27,18 @@ const PROBE_SCRIPT: &str = r#"
   if (document.readyState === "loading") return "loading";
   var body = document.body;
   if (body && body.getClientRects().length && getComputedStyle(body).opacity !== "0") {
-    if (getComputedStyle(body).visibility === "visible" && body.innerText.trim()) return "rendered";
+    var fallbackBar = document.getElementById("__snack_emergency_titlebar__");
+    if (getComputedStyle(body).visibility === "visible") {
+      var text = body.innerText || "";
+      if (fallbackBar && fallbackBar.innerText) {
+        text = text.replace(fallbackBar.innerText, "");
+      }
+      if (text.trim()) return "rendered";
+    }
     var graphics = body.querySelectorAll("img, svg, canvas, video");
     for (var i = 0; i < graphics.length; i++) {
       var element = graphics[i];
+      if (fallbackBar && fallbackBar.contains(element)) continue;
       var bounds = element.getBoundingClientRect();
       var style = getComputedStyle(element);
       if (bounds.width && bounds.height && style.visibility === "visible" && style.opacity !== "0") {
@@ -64,13 +74,11 @@ pub(crate) struct StartupRecovery {
 }
 
 impl StartupRecovery {
-    pub(crate) fn for_url(url: &WebviewUrl) -> Option<Arc<Self>> {
-        let WebviewUrl::External(entry_url) = url else {
-            return None;
-        };
-        crate::web::is_allowed_web_origin(entry_url).then(|| {
+    pub(crate) fn for_config(url: &WebviewUrl, build: &BuildConfig) -> Option<Arc<Self>> {
+        let entry_url = resolve_entry_url(url, build, tauri::is_dev())?;
+        crate::web::is_allowed_web_origin(&entry_url).then(|| {
             Arc::new(Self {
-                entry_url: entry_url.clone(),
+                entry_url,
                 active: AtomicBool::new(true),
                 committed_url: Mutex::new(None),
             })
@@ -118,7 +126,7 @@ impl StartupRecovery {
                 return;
             }
 
-            if attempt > 1 {
+            if attempt > MAX_AUTOMATIC_RETRIES {
                 let current_url = self
                     .committed_url
                     .lock()
@@ -128,6 +136,13 @@ impl StartupRecovery {
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| self.entry_url.to_string());
                 if let Ok(fallback) = Url::parse(&crate::desktop_chrome::fallback_offline_url(&retry_target)) {
+                    logging::write_app_log(
+                        app,
+                        "warn",
+                        "startup",
+                        "Showing offline fallback page after startup retries failed",
+                        Some(&serde_json::json!({ "attempt": attempt, "state": format!("{state:?}") })),
+                    );
                     let _ = window.navigate(fallback);
                     return;
                 }
@@ -212,6 +227,25 @@ impl StartupRecovery {
     }
 }
 
+fn resolve_entry_url(url: &WebviewUrl, build: &BuildConfig, is_dev: bool) -> Option<Url> {
+    match url {
+        WebviewUrl::External(entry_url) => Some(entry_url.clone()),
+        WebviewUrl::App(_) => {
+            let dist_url = match build.frontend_dist.as_ref() {
+                Some(FrontendDist::Url(url)) => Some(url),
+                _ => None,
+            };
+            let dev_url = build.dev_url.as_ref();
+            if is_dev {
+                dev_url.or(dist_url).cloned()
+            } else {
+                dist_url.or(dev_url).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
 fn recovery_url(entry_url: &Url, current_url: Option<Url>) -> Option<Url> {
     match current_url {
         Some(url) if url.origin() == entry_url.origin() => Some(url),
@@ -259,5 +293,55 @@ mod tests {
         }
         assert!(!PageState::Rendered.needs_retry());
         assert!(!PageState::OtherOrigin.needs_retry());
+    }
+
+    #[test]
+    fn resolves_entry_url_from_build_config_when_window_uses_default_app_url() {
+        let prod_url = Url::parse("https://snack.mechlabs.cn/").unwrap();
+        let qa_url = Url::parse("https://qasnack.mechlabs.cn/").unwrap();
+        let build = BuildConfig {
+            dev_url: Some(qa_url.clone()),
+            frontend_dist: Some(FrontendDist::Url(prod_url.clone())),
+            ..Default::default()
+        };
+        let default_app = WebviewUrl::App("index.html".into());
+
+        assert_eq!(
+            resolve_entry_url(&default_app, &build, false),
+            Some(prod_url.clone())
+        );
+        assert_eq!(
+            resolve_entry_url(&default_app, &build, true),
+            Some(qa_url.clone())
+        );
+
+        let external = WebviewUrl::External(qa_url.clone());
+        assert_eq!(
+            resolve_entry_url(&external, &build, false),
+            Some(qa_url.clone())
+        );
+
+        let recovery = StartupRecovery::for_config(&default_app, &build)
+            .expect("startup recovery should activate for build URL");
+        let expected = if tauri::is_dev() { qa_url } else { prod_url };
+        assert_eq!(recovery.entry_url, expected);
+    }
+
+    #[test]
+    fn skips_startup_recovery_for_disallowed_origins_or_local_dist_directories() {
+        let disallowed = BuildConfig {
+            frontend_dist: Some(FrontendDist::Url(
+                Url::parse("https://example.com/").unwrap(),
+            )),
+            ..Default::default()
+        };
+        let default_app = WebviewUrl::App("index.html".into());
+        assert!(StartupRecovery::for_config(&default_app, &disallowed).is_none());
+
+        let local_dist = BuildConfig {
+            frontend_dist: Some(FrontendDist::Directory("dist".into())),
+            ..Default::default()
+        };
+        assert!(StartupRecovery::for_config(&default_app, &local_dist).is_none());
     }
 }
