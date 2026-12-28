@@ -60,6 +60,8 @@ fn main() {
         build_file_preview();
         build_media_preview();
         build_macos_ocr();
+        build_macos_network_monitor();
+        build_macos_webview_recovery();
     }
     tauri_build::build()
 }
@@ -303,4 +305,87 @@ fn build_macos_calendar() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=snack_macos_calendar");
     println!("cargo:rustc-link-lib=framework=EventKit");
+}
+
+fn build_macos_network_monitor() {
+    use std::{path::PathBuf, process::Command};
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let object = out.join("network_monitor_macos.o");
+    println!("cargo:rerun-if-changed=src/network_monitor_macos.m");
+    assert!(Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=10.15",
+            "-Wall",
+            "-Werror",
+            "-c",
+            "src/network_monitor_macos.m",
+            "-o",
+        ])
+        .arg(&object)
+        .status()
+        .expect("compile macOS network monitor bridge")
+        .success());
+    assert!(Command::new("xcrun")
+        .args(["ar", "crs"])
+        .arg(out.join("libsnack_macos_network_monitor.a"))
+        .arg(&object)
+        .status()
+        .expect("archive macOS network monitor bridge")
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_macos_network_monitor");
+    println!("cargo:rustc-link-lib=framework=Network");
+}
+
+fn build_macos_webview_recovery() {
+    use std::{path::PathBuf, process::Command};
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let arch = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    let object = out.join("macos_webview_recovery.o");
+    println!("cargo:rerun-if-changed=src/macos_webview_recovery.m");
+    assert!(Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-arch",
+            arch,
+            "-mmacosx-version-min=10.15",
+            "-Wall",
+            "-Werror",
+            "-c",
+            "src/macos_webview_recovery.m",
+            "-o",
+        ])
+        .arg(&object)
+        .status()
+        .expect("compile macOS webview recovery proxy")
+        .success());
+    assert!(Command::new("xcrun")
+        .args(["ar", "crs"])
+        .arg(out.join("libsnack_macos_webview_recovery.a"))
+        .arg(&object)
+        .status()
+        .expect("archive macOS webview recovery proxy")
+        .success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=snack_macos_webview_recovery");
+    println!("cargo:rustc-link-lib=framework=WebKit");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }

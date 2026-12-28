@@ -13,9 +13,11 @@ pub(crate) fn apply_main_webview_hardening(window: &WebviewWindow, devtools_enab
             unsafe {
                 if let Ok(core) = controller.CoreWebView2() {
                     if let Ok(settings) = core.Settings() {
-                        // Hide the bottom-left browser URL hover status bar and zoom controls.
+                        // Hide the bottom-left browser URL hover status bar, zoom controls,
+                        // and Edge's built-in offline/error page (Snack renders its own recovery shell).
                         let _ = settings.SetIsStatusBarEnabled(false);
                         let _ = settings.SetIsZoomControlEnabled(false);
+                        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
                         let _ = settings.SetAreDevToolsEnabled(devtools_enabled);
                         if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
                             let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(devtools_enabled);

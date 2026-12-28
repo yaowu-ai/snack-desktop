@@ -225,7 +225,7 @@ fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::W
         Some(navigation_back_accelerator()),
     )?;
 
-    // Simplified macOS menu bar: App + Edit (required for Cmd+C/V/X/A) + consolidated actions
+    // Simplified macOS menu bar: App (includes Cmd+W close_window) + Edit (required for Cmd+C/V/X/A) + consolidated actions
     Menu::with_items(
         app,
         &[
@@ -243,6 +243,7 @@ fn default_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::W
                     &PredefinedMenuItem::hide(app, Some(&t(app, "desktop.hide")))?,
                     &PredefinedMenuItem::hide_others(app, Some(&t(app, "desktop.hideOthers")))?,
                     &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::close_window(app, Some(&t(app, "desktop.closeWindow")))?,
                     &PredefinedMenuItem::quit(app, Some(&t(app, "desktop.quit")))?,
                 ],
             )?,
