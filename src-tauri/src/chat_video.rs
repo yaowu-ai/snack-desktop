@@ -350,13 +350,19 @@ fn run(mut cmd: Command, cancel: &AtomicBool, max_bytes: u64) -> Result<(), Stri
     let mut child = cmd.spawn().map_err(|_| "VIDEO_RUNTIME")?;
     let start = Instant::now();
     loop {
-        if cancel.load(Ordering::Relaxed)
-            || start.elapsed() > Duration::from_secs(300)
-            || fs::metadata(dir.join("out.mp4")).is_ok_and(|m| m.len() > max_bytes)
-        {
+        let abort_reason = if cancel.load(Ordering::Relaxed) {
+            Some("VIDEO_CANCELLED")
+        } else if start.elapsed() > Duration::from_secs(300) {
+            Some("VIDEO_TIMEOUT")
+        } else if fs::metadata(dir.join("out.mp4")).is_ok_and(|m| m.len() > max_bytes) {
+            Some("VIDEO_OUTPUT_LIMIT")
+        } else {
+            None
+        };
+        if let Some(reason) = abort_reason {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("VIDEO_CANCELLED_OR_LIMIT".into());
+            return Err(reason.into());
         }
         if let Some(status) = child.try_wait().map_err(|_| "VIDEO_WORKER")? {
             return if status.success() {
