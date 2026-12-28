@@ -330,6 +330,10 @@ impl StartupRecovery {
                 app: app.clone(),
                 window: window.clone(),
             })) as *mut std::ffi::c_void;
+            // `with_webview` requires a `Send` closure. The context remains owned by the
+            // native delegate for the WebView lifetime, so capture its address as an integer
+            // and restore the pointer only inside the WebView closure.
+            let hook_ctx_address = hook_ctx as usize;
 
             let _ = window.with_webview(move |platform_webview| {
                 let wk_webview = platform_webview.inner();
@@ -338,7 +342,7 @@ impl StartupRecovery {
                         wk_webview,
                         macos_on_navigation_failed,
                         macos_on_process_terminated,
-                        hook_ctx,
+                        hook_ctx_address as *mut std::ffi::c_void,
                     );
                 }
             });
