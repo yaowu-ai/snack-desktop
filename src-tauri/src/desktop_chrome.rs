@@ -9,11 +9,9 @@ pub(crate) const DESKTOP_SAFE_TOP_PX: u32 = 32;
 /// Hide native macOS traffic light buttons in windowed mode so web/fallback chrome can
 /// render 12px custom controls while keeping native Overlay window corners, shadow, and fullscreen.
 ///
-/// AppKit ignores `-[NSWindow miniaturize:]` whenever `NSWindowMiniaturizeButton` is hidden,
-/// disabled, or has `alphaValue == 0`. Keep the miniaturize button enabled, unhidden, nearly
-/// transparent (`0.001`), and parked off-screen in windowed mode so `plugin:window|minimize`
-/// and Cmd+M animate cleanly into the Dock without intercepting mouse input. Restores all
-/// native buttons in fullscreen so the auto-hiding macOS menu bar controls continue to work.
+/// AppKit requires the close and minimize buttons to be visible and enabled for Cmd+W and Cmd+M.
+/// Keep them nearly transparent and off-screen in windowed mode so they do not intercept mouse
+/// input. Restore their frames in fullscreen so the native controls can be used there.
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
     let handle = window.clone();
@@ -26,7 +24,8 @@ pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
         };
         use objc2_foundation::{NSPoint, NSRect};
 
-        static SAVED_MIN_ORIGIN: OnceLock<(f64, f64)> = OnceLock::new();
+        static SAVED_CLOSE_ORIGIN: OnceLock<(f64, f64)> = OnceLock::new();
+        static SAVED_MINIMIZE_ORIGIN: OnceLock<(f64, f64)> = OnceLock::new();
         const OFFSCREEN_ORIGIN: f64 = -1000.0;
 
         let is_fullscreen = handle.is_fullscreen().unwrap_or(false);
@@ -39,37 +38,41 @@ pub(crate) fn sync_macos_traffic_lights(window: &WebviewWindow) {
         }
         unsafe {
             // NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2
-            for button_kind in [0usize, 2usize] {
-                let button: *mut AnyObject =
-                    msg_send![ns_window, standardWindowButton: button_kind];
-                if !button.is_null() {
-                    let hidden = if is_fullscreen { Bool::NO } else { Bool::YES };
-                    let enabled = if is_fullscreen { Bool::YES } else { Bool::NO };
-                    let alpha: f64 = if is_fullscreen { 1.0 } else { 0.0 };
-                    let (): () = msg_send![button, setHidden: hidden];
-                    let (): () = msg_send![button, setAlphaValue: alpha];
-                    let (): () = msg_send![button, setEnabled: enabled];
-                }
+            let zoom_button: *mut AnyObject = msg_send![ns_window, standardWindowButton: 2usize];
+            if !zoom_button.is_null() {
+                let hidden = if is_fullscreen { Bool::NO } else { Bool::YES };
+                let enabled = if is_fullscreen { Bool::YES } else { Bool::NO };
+                let alpha: f64 = if is_fullscreen { 1.0 } else { 0.0 };
+                let (): () = msg_send![zoom_button, setHidden: hidden];
+                let (): () = msg_send![zoom_button, setAlphaValue: alpha];
+                let (): () = msg_send![zoom_button, setEnabled: enabled];
             }
 
-            let min_button: *mut AnyObject = msg_send![ns_window, standardWindowButton: 1usize];
-            if !min_button.is_null() {
-                let frame: NSRect = msg_send![min_button, frame];
-                if frame.origin.x > -500.0 && frame.origin.y > -500.0 {
-                    let _ = SAVED_MIN_ORIGIN.set((frame.origin.x, frame.origin.y));
+            for (button_kind, saved_origin) in [
+                (0usize, &SAVED_CLOSE_ORIGIN),
+                (1usize, &SAVED_MINIMIZE_ORIGIN),
+            ] {
+                let button: *mut AnyObject =
+                    msg_send![ns_window, standardWindowButton: button_kind];
+                if button.is_null() {
+                    continue;
                 }
-                let (): () = msg_send![min_button, setHidden: Bool::NO];
-                let (): () = msg_send![min_button, setEnabled: Bool::YES];
+                let frame: NSRect = msg_send![button, frame];
+                if frame.origin.x > -500.0 && frame.origin.y > -500.0 {
+                    let _ = saved_origin.set((frame.origin.x, frame.origin.y));
+                }
+                let (): () = msg_send![button, setHidden: Bool::NO];
+                let (): () = msg_send![button, setEnabled: Bool::YES];
                 if is_fullscreen {
-                    let (): () = msg_send![min_button, setAlphaValue: 1.0f64];
-                    if let Some(&(orig_x, orig_y)) = SAVED_MIN_ORIGIN.get() {
+                    let (): () = msg_send![button, setAlphaValue: 1.0f64];
+                    if let Some(&(orig_x, orig_y)) = saved_origin.get() {
                         let (): () =
-                            msg_send![min_button, setFrameOrigin: NSPoint::new(orig_x, orig_y)];
+                            msg_send![button, setFrameOrigin: NSPoint::new(orig_x, orig_y)];
                     }
                 } else {
-                    let (): () = msg_send![min_button, setAlphaValue: 0.001f64];
+                    let (): () = msg_send![button, setAlphaValue: 0.001f64];
                     let (): () = msg_send![
-                        min_button,
+                        button,
                         setFrameOrigin: NSPoint::new(OFFSCREEN_ORIGIN, OFFSCREEN_ORIGIN)
                     ];
                 }
