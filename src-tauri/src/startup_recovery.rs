@@ -501,6 +501,9 @@ impl StartupRecovery {
                             continue;
                         }
                     }
+                    if !self.probe(window).await.needs_retry() {
+                        return;
+                    }
                     if !self.navigate_to_recovery_target(app, window) {
                         return;
                     }
@@ -692,9 +695,11 @@ impl StartupRecovery {
                     }
                 }
                 Ok(Either::Right(())) => {
-                    let reason = self
-                        .take_navigation_error()
-                        .unwrap_or_else(|| "navigation_failed".to_string());
+                    // Ignore stale stored Notify permits whose error was already cleared before
+                    // starting a fresh navigation (e.g., recovering from the offline fallback page).
+                    let Some(reason) = self.take_navigation_error() else {
+                        continue;
+                    };
                     if check_system_offline && net_rx.borrow().status == NetworkStatus::Offline {
                         return WaitOutcome::SystemOffline;
                     }
