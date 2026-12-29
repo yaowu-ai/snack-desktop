@@ -6,33 +6,82 @@ use tauri::{AppHandle, Manager};
 
 use crate::i18n::{self, Locale};
 
-static REMINDER_APPLICATION: Mutex<String> = Mutex::new(String::new());
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReminderSource {
+    Application(String),
+    CalendarUpcoming { title: String },
+    CalendarLive { title: String },
+}
 
-#[cfg(target_os = "macos")]
+static REMINDER_SOURCE: Mutex<ReminderSource> = Mutex::new(ReminderSource::Application(String::new()));
+
+pub(crate) fn set_reminder_source(source: ReminderSource) {
+    if let Ok(mut current) = REMINDER_SOURCE.lock() {
+        *current = source;
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn set_reminder_application(name: &str) {
-    if let Ok(mut application) = REMINDER_APPLICATION.lock() {
-        *application = name.to_owned();
+    set_reminder_source(ReminderSource::Application(name.to_owned()));
+}
+
+fn format_reminder_description(source: &ReminderSource, locale: Locale, fallback: Locale) -> String {
+    let english = i18n::module_locale(locale, "desktop") == Locale::En;
+    match source {
+        ReminderSource::Application(application) => {
+            let name = if application.trim().is_empty() {
+                i18n::text(locale, fallback, "desktop.overlay.meetingApplication")
+            } else {
+                application.clone()
+            };
+            let arguments = [("application".to_owned(), name)].into_iter().collect();
+            strfmt::strfmt(
+                &i18n::text(locale, fallback, "desktop.overlay.reminderDescription"),
+                &arguments,
+            )
+            .unwrap_or_else(|_| i18n::text(locale, fallback, "common.unavailable"))
+        }
+        ReminderSource::CalendarUpcoming { title } => {
+            let name = normalize_calendar_title(title, english);
+            if english {
+                format!("{name} is starting soon")
+            } else {
+                format!("{name}即将开始")
+            }
+        }
+        ReminderSource::CalendarLive { title } => {
+            let name = normalize_calendar_title(title, english);
+            if english {
+                format!("Detected {name} in progress")
+            } else {
+                format!("检测到{name}正在进行")
+            }
+        }
+    }
+}
+
+fn normalize_calendar_title(title: &str, english: bool) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        if english {
+            "Meeting".to_string()
+        } else {
+            "会议".to_string()
+        }
+    } else {
+        trimmed.chars().take(120).collect()
     }
 }
 
 pub(crate) fn payload(locale: Locale, fallback: Locale) -> Value {
     let messages = i18n::resource(locale, fallback, "desktop.overlay");
-    let application = REMINDER_APPLICATION
+    let source = REMINDER_SOURCE
         .lock()
         .ok()
-        .map(|name| name.clone())
-        .unwrap_or_default();
-    let name = if application.is_empty() {
-        i18n::text(locale, fallback, "desktop.overlay.meetingApplication")
-    } else {
-        application
-    };
-    let arguments = [("application".to_owned(), name)].into_iter().collect();
-    let description = strfmt::strfmt(
-        &i18n::text(locale, fallback, "desktop.overlay.reminderDescription"),
-        &arguments,
-    )
-    .unwrap_or_else(|_| i18n::text(locale, fallback, "common.unavailable"));
+        .map(|value| value.clone())
+        .unwrap_or_else(|| ReminderSource::Application(String::new()));
+    let description = format_reminder_description(&source, locale, fallback);
     json!({ "locale": i18n::module_locale(locale, "desktop"), "messages": messages, "reminderDescription": description })
 }
 
@@ -100,6 +149,7 @@ mod tests {
 
     #[test]
     fn payload_has_both_locales_and_a_complete_reminder_sentence() {
+        set_reminder_source(ReminderSource::Application(String::new()));
         let en = payload(Locale::En, Locale::Zh);
         let zh = payload(Locale::Zh, Locale::En);
         assert_eq!(en["messages"]["pause"], i18n::text(Locale::En, Locale::Zh, "desktop.overlay.pause"));
@@ -109,6 +159,50 @@ mod tests {
         assert_eq!(
             en["messages"].as_object().unwrap().len(),
             zh["messages"].as_object().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn calendar_reminder_descriptions_match_platform_copy() {
+        assert_eq!(
+            format_reminder_description(
+                &ReminderSource::CalendarUpcoming { title: "产品周会".into() },
+                Locale::Zh,
+                Locale::Zh
+            ),
+            "产品周会即将开始"
+        );
+        assert_eq!(
+            format_reminder_description(
+                &ReminderSource::CalendarLive { title: "产品周会".into() },
+                Locale::Zh,
+                Locale::Zh
+            ),
+            "检测到产品周会正在进行"
+        );
+        assert_eq!(
+            format_reminder_description(
+                &ReminderSource::CalendarUpcoming { title: "   ".into() },
+                Locale::Zh,
+                Locale::Zh
+            ),
+            "会议即将开始"
+        );
+        assert_eq!(
+            format_reminder_description(
+                &ReminderSource::CalendarLive { title: "".into() },
+                Locale::Zh,
+                Locale::Zh
+            ),
+            "检测到会议正在进行"
+        );
+        assert_eq!(
+            format_reminder_description(
+                &ReminderSource::Application("企业微信·会议".into()),
+                Locale::Zh,
+                Locale::Zh
+            ),
+            "检测到企业微信·会议正在播放声音"
         );
     }
 }

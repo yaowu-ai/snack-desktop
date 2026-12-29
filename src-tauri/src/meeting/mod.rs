@@ -1063,6 +1063,106 @@ pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, 
     }
 }
 
+fn validate_calendar_meeting_key(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err("无效的日程标识".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_calendar_meeting_title(value: &str) -> String {
+    value.trim().chars().take(200).collect()
+}
+
+#[tauri::command]
+pub(crate) fn meeting_sync_calendar_reminder_state(
+    app: AppHandle,
+    window: WebviewWindow,
+    calendar_connected: bool,
+    active_meeting: Option<reminder::CalendarReminderMeeting>,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let meeting = match active_meeting {
+        Some(item) => Some(reminder::CalendarReminderMeeting {
+            meeting_key: validate_calendar_meeting_key(&item.meeting_key)?,
+            title: normalize_calendar_meeting_title(&item.title),
+        }),
+        None => None,
+    };
+    app.state::<MeetingManagerState>()
+        .reminder
+        .sync_calendar_state(calendar_connected, meeting);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn meeting_show_calendar_reminder(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: String,
+    title: String,
+    live: bool,
+) -> Result<bool, String> {
+    require_allowed_window(&window)?;
+    let meeting_key = validate_calendar_meeting_key(&meeting_key)?;
+    let title = normalize_calendar_meeting_title(&title);
+    let state = app.state::<MeetingManagerState>();
+    let recording_active = state.recorder.lock().expect("recorder poisoned").is_some()
+        || state
+            .store
+            .load_task()
+            .is_some_and(|task| task.state.blocks_recording());
+    if recording_active {
+        return Ok(false);
+    }
+    if !state.reminder.claim_meeting_reminder(&meeting_key) {
+        return Ok(false);
+    }
+    overlay::show_calendar_recording_reminder(&app, meeting_key, title, live)?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub(crate) fn meeting_hide_calendar_reminder(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: Option<String>,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let key = match meeting_key {
+        Some(value) => Some(validate_calendar_meeting_key(&value)?),
+        None => None,
+    };
+    overlay::hide_calendar_recording_reminder(&app, key.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn meeting_mark_calendar_reminder_handled(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: String,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let meeting_key = validate_calendar_meeting_key(&meeting_key)?;
+    app.state::<MeetingManagerState>()
+        .reminder
+        .mark_meeting_reminded(&meeting_key);
+    overlay::hide_calendar_recording_reminder(&app, Some(&meeting_key));
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn meeting_reveal_main_window(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    crate::app_menu::show_main_window(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn meeting_request_quick_recording(
     app: AppHandle,

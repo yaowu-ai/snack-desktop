@@ -5,9 +5,12 @@
 //! even if the network drops or the main window is hidden, the user can still
 //! end the recording from the overlay.
 
-use super::overlay_locale;
+use super::overlay_locale::{self, ReminderSource};
 use crate::i18n;
+use std::sync::Mutex;
 use tauri::window::Color;
+#[cfg(target_os = "macos")]
+use tauri::LogicalPosition;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
 };
@@ -15,14 +18,22 @@ use tauri::{
 pub(crate) const OVERLAY_LABEL: &str = "record_overlay";
 pub(crate) const OVERLAY_SCHEME: &str = "snack-overlay";
 pub(crate) const REMINDER_LABEL: &str = "recording_reminder";
+pub(crate) const CALENDAR_REMINDER_ACTION_EVENT: &str = "meeting-calendar-reminder-action";
+pub(crate) const CALENDAR_REMINDER_SHOWN_EVENT: &str = "meeting-calendar-reminder-shown";
 const OVERLAY_STATE_EVENT: &str = "meeting-overlay-state";
 const OVERLAY_WIDTH: f64 = 240.0;
 const OVERLAY_HEIGHT: f64 = 108.0;
 const OVERLAY_EXPANDED_HEIGHT: f64 = 276.0;
-#[cfg(target_os = "macos")]
 const REMINDER_WIDTH: f64 = 326.0;
-#[cfg(target_os = "macos")]
 const REMINDER_HEIGHT: f64 = 116.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveCalendarReminder {
+    meeting_key: String,
+    title: String,
+}
+
+static ACTIVE_CALENDAR_REMINDER: Mutex<Option<ActiveCalendarReminder>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,7 +204,30 @@ pub(crate) fn show_window_without_focus(window: &tauri::WebviewWindow) -> Result
         rx.recv()
             .map_err(|_| "main thread overlay show cancelled".to_string())?
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        };
+        let raw = window.hwnd().map_err(|error| error.to_string())?;
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         window.show().map_err(|error| error.to_string())
     }
@@ -274,14 +308,49 @@ pub(crate) fn hide_overlay(app: &AppHandle) {
 
 /// Show a Snack-owned recording reminder without stealing focus from the
 /// meeting application or Snack's main window. The window and its assets are completely local.
-#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(crate) fn show_recording_reminder(
     app: &AppHandle,
     application_name: &str,
 ) -> Result<(), String> {
-    overlay_locale::set_reminder_application(application_name);
+    if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+        *active = None;
+    }
+    overlay_locale::set_reminder_source(ReminderSource::Application(application_name.to_owned()));
+    present_recording_reminder_window(app)
+}
+
+pub(crate) fn show_calendar_recording_reminder(
+    app: &AppHandle,
+    meeting_key: String,
+    title: String,
+    live: bool,
+) -> Result<(), String> {
+    if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+        *active = Some(ActiveCalendarReminder {
+            meeting_key: meeting_key.clone(),
+            title: title.clone(),
+        });
+    }
+    let source = if live {
+        ReminderSource::CalendarLive { title }
+    } else {
+        ReminderSource::CalendarUpcoming { title }
+    };
+    overlay_locale::set_reminder_source(source);
+    present_recording_reminder_window(app)?;
+    let _ = app.emit_to(
+        "main",
+        CALENDAR_REMINDER_SHOWN_EVENT,
+        serde_json::json!({ "meetingKey": meeting_key }),
+    );
+    Ok(())
+}
+
+fn present_recording_reminder_window(app: &AppHandle) -> Result<(), String> {
     overlay_locale::refresh(app);
     if let Some(window) = app.get_webview_window(REMINDER_LABEL) {
+        position_reminder_window(app, &window);
         let _ = window
             .eval("window.setSnackReminderApplication && window.setSnackReminderApplication();");
         let _ = window.unminimize();
@@ -319,21 +388,77 @@ pub(crate) fn show_recording_reminder(
         )
     })?;
 
-    if let Ok(Some(monitor)) = window.current_monitor() {
-        let area = monitor.work_area();
-        let window_width = window.outer_size().map(|size| size.width).unwrap_or(326) as i32;
-        let x = area.position.x + area.size.width as i32 - window_width - 24;
-        let y = area.position.y + 24;
-        let _ = window.set_position(PhysicalPosition::new(x, y));
-    }
-
+    position_reminder_window(app, &window);
     show_window_without_focus(&window)
 }
 
-#[cfg(target_os = "macos")]
+fn position_reminder_window(app: &AppHandle, window: &tauri::WebviewWindow) {
+    let monitor = app
+        .get_webview_window("main")
+        .and_then(|main| main.current_monitor().ok().flatten())
+        .or_else(|| window.current_monitor().ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor().max(1.0);
+        let (x, y) = reminder_target_physical_position(
+            area.position.x,
+            area.position.y,
+            area.size.width,
+            scale,
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window.set_position(LogicalPosition::new(
+                f64::from(x) / scale,
+                f64::from(y) / scale,
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+}
+
+fn reminder_target_physical_position(
+    area_x: i32,
+    area_y: i32,
+    area_width: u32,
+    scale: f64,
+) -> (i32, i32) {
+    let margin = (24.0 * scale).round() as i32;
+    let window_width = (REMINDER_WIDTH * scale).round() as i32;
+    let x = (area_x + area_width as i32 - window_width - margin).max(area_x);
+    let y = area_y + margin;
+    (x, y)
+}
+
 pub(crate) fn hide_recording_reminder(app: &AppHandle) {
+    if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+        *active = None;
+    }
     if let Some(window) = app.get_webview_window(REMINDER_LABEL) {
         let _ = window.close();
+    }
+}
+
+pub(crate) fn hide_calendar_recording_reminder(app: &AppHandle, meeting_key: Option<&str>) {
+    let should_close = if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+        let matches = active.as_ref().is_some_and(|current| {
+            meeting_key.is_none_or(|key| current.meeting_key == key)
+        });
+        if matches {
+            *active = None;
+        }
+        matches
+    } else {
+        false
+    };
+    if should_close {
+        if let Some(window) = app.get_webview_window(REMINDER_LABEL) {
+            let _ = window.close();
+        }
     }
 }
 
@@ -364,15 +489,50 @@ pub(crate) async fn start_recording_from_reminder(
     if !is_reminder_window(&window) {
         return Err(i18n::t(window.app_handle(), "desktop.overlay.reminderOnly"));
     }
+    let calendar = ACTIVE_CALENDAR_REMINDER
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take());
+    if let Some(reminder) = calendar {
+        app.emit_to(
+            "main",
+            CALENDAR_REMINDER_ACTION_EVENT,
+            serde_json::json!({
+                "action": "start",
+                "meetingKey": reminder.meeting_key,
+                "title": reminder.title,
+            }),
+        )
+        .map_err(|error| error.to_string())?;
+        let _ = window.close();
+        return Ok(());
+    }
     super::start_quick_recording(app).await?;
     let _ = window.close();
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn dismiss_recording_reminder(window: tauri::WebviewWindow) -> Result<(), String> {
+pub(crate) fn dismiss_recording_reminder(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
     if !is_reminder_window(&window) {
         return Err(i18n::t(window.app_handle(), "desktop.overlay.reminderOnly"));
+    }
+    let calendar = ACTIVE_CALENDAR_REMINDER
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take());
+    if let Some(reminder) = calendar {
+        let _ = app.emit_to(
+            "main",
+            CALENDAR_REMINDER_ACTION_EVENT,
+            serde_json::json!({
+                "action": "dismiss",
+                "meetingKey": reminder.meeting_key,
+            }),
+        );
     }
     window.close().map_err(|error| error.to_string())
 }
@@ -520,6 +680,12 @@ mod tests {
     fn project_asset_commands_are_in_meeting_permission_set() {
         let permissions = include_str!("../../permissions/allow-meeting.json");
         for command in [
+            "meeting_audio_input_active",
+            "meeting_sync_calendar_reminder_state",
+            "meeting_show_calendar_reminder",
+            "meeting_hide_calendar_reminder",
+            "meeting_mark_calendar_reminder_handled",
+            "meeting_reveal_main_window",
             "meeting_set_transcript_project",
             "meeting_claim_transcript_asset_upload",
             "meeting_mark_transcript_asset_file_uploaded",
@@ -593,6 +759,13 @@ mod tests {
         assert!(!html.contains("Snack Record"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn reminder_position_matches_top_right_margin_across_dpi_scales() {
+        assert_eq!(reminder_target_physical_position(0, 0, 1920, 1.0), (1570, 24));
+        assert_eq!(reminder_target_physical_position(0, 68, 2940, 2.0), (2240, 116));
+        assert_eq!(reminder_target_physical_position(0, 0, 1920, 1.5), (1395, 36));
     }
 
     #[test]
