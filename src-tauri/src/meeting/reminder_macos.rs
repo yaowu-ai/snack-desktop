@@ -3,6 +3,8 @@
 //! ScreenCaptureKit is filtered to one known meeting application. Audio
 //! samples are reduced to RMS energy in memory and are never persisted.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{after, bounded, unbounded, Receiver, Sender};
@@ -14,7 +16,10 @@ use screencapturekit::prelude::{
 };
 use tauri::AppHandle;
 
+use super::reminder::{claim_reminded_key, is_key_reminded, CalendarReminderMeeting};
+
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
+const CALENDAR_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_WAIT: Duration = Duration::from_secs(60);
 const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -27,11 +32,14 @@ pub(crate) struct ReminderControl {
 }
 
 impl ReminderControl {
-    pub(crate) fn start(app: AppHandle) -> Self {
+    pub(crate) fn start(
+        app: AppHandle,
+        reminded_meetings: Arc<Mutex<HashSet<String>>>,
+    ) -> Self {
         let (sender, receiver) = unbounded();
         std::thread::Builder::new()
             .name("snack-meeting-reminder".to_string())
-            .spawn(move || run_monitor(app, receiver))
+            .spawn(move || run_monitor(app, receiver, reminded_meetings))
             .expect("failed to start recording reminder monitor");
         Self { sender }
     }
@@ -45,17 +53,35 @@ impl ReminderControl {
             .sender
             .send(ReminderCommand::SetRecordingActive(active));
     }
+
+    pub(crate) fn sync_calendar_state(
+        &self,
+        calendar_connected: bool,
+        active_meeting: Option<CalendarReminderMeeting>,
+    ) {
+        let _ = self.sender.send(ReminderCommand::SyncCalendarState {
+            calendar_connected,
+            active_meeting,
+        });
+    }
 }
 
 enum ReminderCommand {
     SetEnabled(bool),
     SetRecordingActive(bool),
+    SyncCalendarState {
+        calendar_connected: bool,
+        active_meeting: Option<CalendarReminderMeeting>,
+    },
 }
 
 struct ReminderRuntime {
     app: AppHandle,
     enabled: bool,
     recording_active: bool,
+    calendar_connected: bool,
+    calendar_meeting: Option<CalendarReminderMeeting>,
+    reminded_meetings: Arc<Mutex<HashSet<String>>>,
     probe: Option<AudioProbe>,
     active_audio_seconds: f64,
     cooldown_until: Option<Instant>,
@@ -82,9 +108,13 @@ struct AudioSignal {
     duration_seconds: f64,
 }
 
-fn run_monitor(app: AppHandle, command_rx: Receiver<ReminderCommand>) {
+fn run_monitor(
+    app: AppHandle,
+    command_rx: Receiver<ReminderCommand>,
+    reminded_meetings: Arc<Mutex<HashSet<String>>>,
+) {
     let (audio_tx, audio_rx) = bounded(64);
-    let mut runtime = ReminderRuntime::new(app);
+    let mut runtime = ReminderRuntime::new(app, reminded_meetings);
     loop {
         let wait = runtime.wait_duration();
         let poll_timer = after(wait);
@@ -103,11 +133,14 @@ fn run_monitor(app: AppHandle, command_rx: Receiver<ReminderCommand>) {
 }
 
 impl ReminderRuntime {
-    fn new(app: AppHandle) -> Self {
+    fn new(app: AppHandle, reminded_meetings: Arc<Mutex<HashSet<String>>>) -> Self {
         Self {
             app,
             enabled: false,
             recording_active: false,
+            calendar_connected: false,
+            calendar_meeting: None,
+            reminded_meetings,
             probe: None,
             active_audio_seconds: 0.0,
             cooldown_until: None,
@@ -116,8 +149,28 @@ impl ReminderRuntime {
         }
     }
 
+    fn active_calendar_meeting_pending(&self) -> Option<&CalendarReminderMeeting> {
+        if !self.calendar_connected || self.recording_active {
+            return None;
+        }
+        let meeting = self.calendar_meeting.as_ref()?;
+        if is_key_reminded(&self.reminded_meetings, &meeting.meeting_key) {
+            return None;
+        }
+        Some(meeting)
+    }
+
     fn wait_duration(&self) -> Duration {
-        if !self.enabled || self.recording_active {
+        if self.recording_active {
+            return IDLE_WAIT;
+        }
+        if self.calendar_connected {
+            if self.active_calendar_meeting_pending().is_none() {
+                return IDLE_WAIT;
+            }
+            return self.next_poll.saturating_duration_since(Instant::now());
+        }
+        if !self.enabled {
             return IDLE_WAIT;
         }
         self.next_poll.saturating_duration_since(Instant::now())
@@ -127,13 +180,17 @@ impl ReminderRuntime {
         match command {
             ReminderCommand::SetEnabled(enabled) => self.set_enabled(enabled),
             ReminderCommand::SetRecordingActive(active) => self.set_recording_active(active),
+            ReminderCommand::SyncCalendarState {
+                calendar_connected,
+                active_meeting,
+            } => self.sync_calendar_state(calendar_connected, active_meeting),
         }
     }
 
     fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.next_poll = Instant::now();
-        if enabled {
+        if enabled || self.calendar_connected {
             return;
         }
         self.stop_probe();
@@ -149,11 +206,82 @@ impl ReminderRuntime {
         }
     }
 
+    fn sync_calendar_state(
+        &mut self,
+        calendar_connected: bool,
+        active_meeting: Option<CalendarReminderMeeting>,
+    ) {
+        let previous_connected = self.calendar_connected;
+        let previous_key = self
+            .calendar_meeting
+            .as_ref()
+            .map(|meeting| meeting.meeting_key.clone());
+        let next_key = active_meeting
+            .as_ref()
+            .map(|meeting| meeting.meeting_key.clone());
+
+        self.calendar_connected = calendar_connected;
+        self.calendar_meeting = if calendar_connected {
+            active_meeting
+        } else {
+            None
+        };
+        self.next_poll = Instant::now();
+
+        if !calendar_connected {
+            if previous_connected {
+                self.stop_probe();
+                super::overlay::hide_calendar_recording_reminder(&self.app, None);
+            }
+            return;
+        }
+
+        if !previous_connected {
+            // Switching into calendar-driven mode suppresses the standalone audio monitor.
+            self.stop_probe();
+        }
+        if let Some(prev) = previous_key {
+            if next_key.as_deref() != Some(prev.as_str()) {
+                self.stop_probe();
+                super::overlay::hide_calendar_recording_reminder(&self.app, Some(&prev));
+            }
+        } else if next_key.is_none() {
+            self.stop_probe();
+        }
+    }
+
     fn poll(&mut self, audio_tx: &Sender<AudioSignal>) {
+        if self.calendar_connected {
+            self.poll_calendar(audio_tx);
+            return;
+        }
         self.next_poll = Instant::now() + POLL_INTERVAL;
         if !self.should_probe() {
             return;
         }
+        self.ensure_sck_probe(audio_tx);
+    }
+
+    fn poll_calendar(&mut self, audio_tx: &Sender<AudioSignal>) {
+        self.next_poll = Instant::now() + CALENDAR_POLL_INTERVAL;
+        let Some(meeting) = self.active_calendar_meeting_pending().cloned() else {
+            self.stop_probe();
+            return;
+        };
+        // Signal 1: microphone in use by another app (Core Audio, no extra permission required).
+        if super::capture_macos::audio_input_active() {
+            self.trigger_calendar_reminder(meeting);
+            return;
+        }
+        // Signal 2: known meeting app playing audio (ScreenCaptureKit, only if already authorized).
+        if !core_graphics::access::ScreenCaptureAccess.preflight() {
+            self.stop_probe();
+            return;
+        }
+        self.ensure_sck_probe(audio_tx);
+    }
+
+    fn ensure_sck_probe(&mut self, audio_tx: &Sender<AudioSignal>) {
         let content = match shareable_content() {
             Ok(content) => content,
             Err(error) => {
@@ -187,7 +315,7 @@ impl ReminderRuntime {
         if !core_graphics::access::ScreenCaptureAccess.preflight() {
             return false;
         }
-        if !self.enabled || self.recording_active {
+        if self.calendar_connected || !self.enabled || self.recording_active {
             return false;
         }
         if self
@@ -247,7 +375,25 @@ impl ReminderRuntime {
     }
 
     fn handle_audio(&mut self, signal: AudioSignal) {
-        if !self.enabled || self.recording_active || self.probe.is_none() {
+        if self.recording_active || self.probe.is_none() {
+            return;
+        }
+        if self.calendar_connected {
+            let Some(meeting) = self.active_calendar_meeting_pending().cloned() else {
+                self.stop_probe();
+                return;
+            };
+            self.active_audio_seconds = next_active_audio_seconds(
+                self.active_audio_seconds,
+                signal.rms,
+                signal.duration_seconds,
+            );
+            if self.active_audio_seconds >= ACTIVE_AUDIO_TRIGGER_SECONDS {
+                self.trigger_calendar_reminder(meeting);
+            }
+            return;
+        }
+        if !self.enabled {
             return;
         }
         self.active_audio_seconds = next_active_audio_seconds(
@@ -266,6 +412,22 @@ impl ReminderRuntime {
         self.stop_probe();
         self.cooldown_until = Some(Instant::now() + COOLDOWN);
         if let Err(error) = super::overlay::show_recording_reminder(&self.app, &application_name) {
+            self.log_probe_error(&error);
+        }
+    }
+
+    fn trigger_calendar_reminder(&mut self, meeting: CalendarReminderMeeting) {
+        self.stop_probe();
+        self.calendar_meeting = None;
+        if !claim_reminded_key(&self.reminded_meetings, &meeting.meeting_key) {
+            return;
+        }
+        if let Err(error) = super::overlay::show_calendar_recording_reminder(
+            &self.app,
+            meeting.meeting_key,
+            meeting.title,
+            true,
+        ) {
             self.log_probe_error(&error);
         }
     }
