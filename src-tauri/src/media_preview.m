@@ -3,7 +3,10 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+#import <objc/runtime.h>
+#import <stddef.h>
 #import <stdint.h>
+#import <string.h>
 
 static const CGFloat kFallbackMaxWidth = 640.0;
 static const CGFloat kFallbackMaxHeight = 480.0;
@@ -17,6 +20,100 @@ static const CGFloat kMaxZoom = 8.0;
 static const CGFloat kZoomStep = 1.25;
 static const CGFloat kWheelZoomStep = 1.15;
 static const NSInteger kCenterStateVersion = 2;
+
+// macOS 27.3+ AVKit regression workaround:
+// AVDesktopPlayerViewContentView's `_mouseIsOverControlsView` can stay stuck at YES
+// after the pointer leaves the floating control bar, preventing controls from auto-hiding.
+static NSView *SnackFindViewMatchingIvar(NSView *root,
+                                         Class targetCls,
+                                         const char *ivarName,
+                                         Ivar *ivarOut) {
+  if (!root || !targetCls || !ivarName) return nil;
+  if ([root isKindOfClass:targetCls]) {
+    Ivar ivar = class_getInstanceVariable([root class], ivarName);
+    if (ivar) {
+      const char *encoding = ivar_getTypeEncoding(ivar);
+      if (encoding && (strcmp(encoding, "B") == 0 || strcmp(encoding, "c") == 0)) {
+        if (ivarOut) *ivarOut = ivar;
+        return root;
+      }
+    }
+  }
+  for (NSView *subview in root.subviews) {
+    NSView *found = SnackFindViewMatchingIvar(subview, targetCls, ivarName, ivarOut);
+    if (found) return found;
+  }
+  return nil;
+}
+
+static NSView *SnackFindAVDesktopPlayerContentView(NSView *playerView, Ivar *ivarOut) {
+  Class contentCls = NSClassFromString(@"AVDesktopPlayerViewContentView");
+  if (!contentCls) return nil;
+  return SnackFindViewMatchingIvar(playerView, contentCls, "_mouseIsOverControlsView", ivarOut);
+}
+
+static BOOL SnackReadBoolIvar(id obj, Ivar ivar) {
+  ptrdiff_t offset = ivar_getOffset(ivar);
+  const char *encoding = ivar_getTypeEncoding(ivar);
+  uint8_t *ptr = ((uint8_t *)(__bridge void *)obj) + offset;
+  if (encoding && strcmp(encoding, "B") == 0) {
+    return (*(bool *)ptr) ? YES : NO;
+  }
+  return (*(signed char *)ptr) != 0;
+}
+
+static void SnackWriteBoolIvar(id obj, Ivar ivar, BOOL value) {
+  ptrdiff_t offset = ivar_getOffset(ivar);
+  const char *encoding = ivar_getTypeEncoding(ivar);
+  uint8_t *ptr = ((uint8_t *)(__bridge void *)obj) + offset;
+  if (encoding && strcmp(encoding, "B") == 0) {
+    *(bool *)ptr = value ? true : false;
+  } else {
+    *(signed char *)ptr = value ? 1 : 0;
+  }
+}
+
+static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
+  static NSArray<NSString *> *controlClassTokens = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    controlClassTokens = @[
+      @"Control",
+      @"Button",
+      @"Scrubber",
+      @"Slider",
+      @"Transport",
+      @"Timeline",
+      @"Volume",
+      @"Glass",
+      @"VisualEffect",
+      @"Floating",
+      @"Menu",
+      @"Popover",
+      @"Trim",
+      @"Bar",
+      @"HUD",
+      @"Legible",
+      @"MediaSelection",
+      @"RoutePicker",
+    ];
+  });
+
+  NSView *view = hitView;
+  while (view && view != stopAncestor) {
+    if ([view isKindOfClass:[NSControl class]]) {
+      return YES;
+    }
+    NSString *clsName = NSStringFromClass([view class]);
+    for (NSString *token in controlClassTokens) {
+      if ([clsName containsString:token]) {
+        return YES;
+      }
+    }
+    view = view.superview;
+  }
+  return NO;
+}
 
 @interface SnackFloatingButton : NSButton
 @property(nonatomic, assign) BOOL isNavCircle;
@@ -316,6 +413,10 @@ static const NSInteger kCenterStateVersion = 2;
 @property(nonatomic, strong) SnackImageScrollView *scrollView;
 @property(nonatomic, strong) NSImageView *imageView;
 @property(nonatomic, strong) AVPlayerView *playerView;
+@property(nonatomic, weak) NSView *cachedPlayerContentView;
+@property(nonatomic, assign) Ivar cachedMouseOverControlsIvar;
+@property(nonatomic, strong) NSTimer *controlsHoverFixTimer;
+@property(nonatomic, assign) CFAbsoluteTime lastMouseButtonPressTime;
 @property(nonatomic, strong) NSProgressIndicator *loadingSpinner;
 @property(nonatomic, strong) NSTextField *errorLabel;
 @property(nonatomic, strong) NSStackView *navStack;
@@ -453,15 +554,6 @@ static const NSInteger kCenterStateVersion = 2;
   self.scrollView = scroll;
   self.imageView = imgView;
 
-  // Video player view (confined inside stageView)
-  AVPlayerView *player = [[AVPlayerView alloc] initWithFrame:NSZeroRect];
-  player.translatesAutoresizingMaskIntoConstraints = NO;
-  player.controlsStyle = AVPlayerViewControlsStyleFloating;
-  player.showsFullScreenToggleButton = YES;
-  player.hidden = YES;
-  [stageView addSubview:player];
-  self.playerView = player;
-
   // Centered loading indicator inside stageView
   NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
   spinner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -575,11 +667,6 @@ static const NSInteger kCenterStateVersion = 2;
     [scroll.trailingAnchor constraintEqualToAnchor:stageView.trailingAnchor],
     [scroll.topAnchor constraintEqualToAnchor:stageView.topAnchor],
     [scroll.bottomAnchor constraintEqualToAnchor:stageView.bottomAnchor],
-
-    [player.leadingAnchor constraintEqualToAnchor:stageView.leadingAnchor],
-    [player.trailingAnchor constraintEqualToAnchor:stageView.trailingAnchor],
-    [player.topAnchor constraintEqualToAnchor:stageView.topAnchor],
-    [player.bottomAnchor constraintEqualToAnchor:stageView.bottomAnchor],
 
     [spinner.centerXAnchor constraintEqualToAnchor:stageView.centerXAnchor],
     [spinner.centerYAnchor constraintEqualToAnchor:stageView.centerYAnchor],
@@ -950,15 +1037,17 @@ static const NSInteger kCenterStateVersion = 2;
 
   if (isVideo) {
     self.scrollView.hidden = YES;
-    self.playerView.hidden = NO;
+    AVPlayerView *playerView = [self recreatePlayerView];
+    playerView.hidden = NO;
     self.downloadButton.enabled = YES;
     self.openExternalButton.enabled = YES;
 
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:fileURL options:nil];
     AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
     AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
-    self.playerView.player = player;
+    playerView.player = player;
     [player play];
+    [self startControlsHoverFixTimer];
 
     if (resizeForMedia && !self.hasDimensionHint) {
       __weak typeof(self) weakSelf = self;
@@ -1031,7 +1120,7 @@ static const NSInteger kCenterStateVersion = 2;
   self.isLoading = NO;
   [self updateGalleryNavigationButtons];
   self.scrollView.hidden = YES;
-  self.playerView.hidden = YES;
+  [self teardownPlayerView];
   self.zoomOutButton.enabled = NO;
   self.zoomInButton.enabled = NO;
   self.zoomResetButton.enabled = NO;
@@ -1255,11 +1344,124 @@ static const NSInteger kCenterStateVersion = 2;
   }
 }
 
-- (void)cleanupCurrentMedia {
-  if (self.playerView.player) {
-    [self.playerView.player pause];
-    self.playerView.player = nil;
+- (void)stopControlsHoverFixTimer {
+  [self.controlsHoverFixTimer invalidate];
+  self.controlsHoverFixTimer = nil;
+  self.lastMouseButtonPressTime = 0;
+}
+
+- (void)startControlsHoverFixTimer {
+  [self stopControlsHoverFixTimer];
+  __weak typeof(self) weakSelf = self;
+  NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+                                                   repeats:YES
+                                                     block:^(NSTimer *t) {
+                                                       (void)t;
+                                                       [weakSelf reconcileStalePlayerControlsHover];
+                                                     }];
+  timer.tolerance = 0.1;
+  self.controlsHoverFixTimer = timer;
+}
+
+- (void)reconcileStalePlayerControlsHover {
+  if (!self.isVideo || self.isLoading || !self.playerView || self.playerView.hidden) {
+    return;
   }
+  AVPlayer *player = self.playerView.player;
+  if (!player || player.rate <= 0.0f) {
+    return;
+  }
+  NSWindow *hostWindow = self.playerView.window;
+  if (!hostWindow || !hostWindow.isVisible || !hostWindow.isKeyWindow ||
+      hostWindow.attachedSheet || hostWindow.childWindows.count > 0) {
+    return;
+  }
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  if ([NSEvent pressedMouseButtons] != 0) {
+    self.lastMouseButtonPressTime = now;
+    return;
+  }
+  if (self.lastMouseButtonPressTime > 0 && (now - self.lastMouseButtonPressTime) < 0.5) {
+    // Give AVKit a brief grace window after mouse-up so scrubber retraction is never disturbed.
+    return;
+  }
+
+  NSView *contentView = self.cachedPlayerContentView;
+  Ivar ivar = self.cachedMouseOverControlsIvar;
+  if (!contentView || !ivar || ![contentView isDescendantOf:self.playerView]) {
+    ivar = NULL;
+    contentView = SnackFindAVDesktopPlayerContentView(self.playerView, &ivar);
+    self.cachedPlayerContentView = contentView;
+    self.cachedMouseOverControlsIvar = ivar;
+  }
+  if (!contentView || !ivar) {
+    return;
+  }
+  if (!SnackReadBoolIvar(contentView, ivar)) {
+    return;
+  }
+
+  NSPoint screenPoint = [NSEvent mouseLocation];
+  NSPoint windowPoint = [hostWindow convertPointFromScreen:screenPoint];
+  NSPoint playerPoint = [self.playerView convertPoint:windowPoint fromView:nil];
+  BOOL insidePlayer = NSPointInRect(playerPoint, self.playerView.bounds);
+  if (insidePlayer) {
+    NSView *superview = contentView.superview;
+    NSPoint pointInSuper =
+        superview ? [superview convertPoint:windowPoint fromView:nil] : windowPoint;
+    NSView *hitView = [contentView hitTest:pointInSuper];
+    if (SnackIsControlsHitView(hitView, contentView)) {
+      return;
+    }
+  }
+
+  SnackWriteBoolIvar(contentView, ivar, NO);
+}
+
+- (void)teardownPlayerView {
+  [self stopControlsHoverFixTimer];
+  self.cachedPlayerContentView = nil;
+  self.cachedMouseOverControlsIvar = NULL;
+  if (self.playerView) {
+    if (self.playerView.player) {
+      [self.playerView.player pause];
+      self.playerView.player = nil;
+    }
+    [self.playerView removeFromSuperview];
+    self.playerView = nil;
+  }
+}
+
+- (AVPlayerView *)recreatePlayerView {
+  [self teardownPlayerView];
+  if (!self.stageView) return nil;
+  AVPlayerView *player = [[AVPlayerView alloc] initWithFrame:self.stageView.bounds];
+  player.translatesAutoresizingMaskIntoConstraints = NO;
+  player.controlsStyle = AVPlayerViewControlsStyleFloating;
+  player.showsFullScreenToggleButton = YES;
+  player.hidden = YES;
+  if (self.loadingSpinner && self.loadingSpinner.superview == self.stageView) {
+    [self.stageView addSubview:player positioned:NSWindowBelow relativeTo:self.loadingSpinner];
+  } else {
+    [self.stageView addSubview:player];
+  }
+  [NSLayoutConstraint activateConstraints:@[
+    [player.leadingAnchor constraintEqualToAnchor:self.stageView.leadingAnchor],
+    [player.trailingAnchor constraintEqualToAnchor:self.stageView.trailingAnchor],
+    [player.topAnchor constraintEqualToAnchor:self.stageView.topAnchor],
+    [player.bottomAnchor constraintEqualToAnchor:self.stageView.bottomAnchor],
+  ]];
+  self.playerView = player;
+  return player;
+}
+
+- (void)dealloc {
+  [_saveBoundsTimer invalidate];
+  [_controlsHoverFixTimer invalidate];
+}
+
+- (void)cleanupCurrentMedia {
+  [self teardownPlayerView];
   self.imageView.image = nil;
   if (self.currentFileURL && self.currentFileOwned && !self.openedExternally) {
     NSURL *folder = [self mediaFolderForFileURL:self.currentFileURL];
