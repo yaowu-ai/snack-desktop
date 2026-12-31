@@ -22,6 +22,9 @@ const LOG_QUEUE_CAPACITY: usize = 4096;
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SCOPE: OnceLock<Mutex<Option<DiagnosticScope>>> = OnceLock::new();
 static LOG_WRITER: OnceLock<SyncSender<LogWriteTask>> = OnceLock::new();
+static PANIC_LOG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+const PANIC_BACKTRACE_MAX_CHARS: usize = 8 * 1024;
 
 enum LogWriteTask {
     Scoped {
@@ -221,6 +224,88 @@ fn writer_sender() -> &'static SyncSender<LogWriteTask> {
             });
         tx
     })
+}
+
+pub(crate) fn flush() {
+    flush_writer(false);
+}
+
+pub(crate) fn set_panic_log_dir(dir: PathBuf) {
+    if let Ok(mut guard) = PANIC_LOG_DIR.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(dir);
+    }
+}
+
+pub(crate) fn install_panic_hook() {
+    PANIC_HOOK_INSTALLED.get_or_init(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = if let Some(message) = info.payload().downcast_ref::<&str>() {
+                (*message).to_string()
+            } else if let Some(message) = info.payload().downcast_ref::<String>() {
+                message.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("<unnamed>")
+                .to_string();
+            let backtrace = std::backtrace::Backtrace::force_capture()
+                .to_string()
+                .chars()
+                .take(PANIC_BACKTRACE_MAX_CHARS)
+                .collect::<String>();
+
+            let directory = PANIC_LOG_DIR
+                .get()
+                .and_then(|lock| lock.lock().ok())
+                .and_then(|guard| guard.clone())
+                .unwrap_or_else(|| std::env::temp_dir().join("snack").join("logs"));
+
+            write_panic_record_sync(&directory, &payload, &location, &thread_name, &backtrace);
+            flush_writer(false);
+            previous(info);
+        }));
+    });
+}
+
+fn write_panic_record_sync(
+    directory: &Path,
+    payload: &str,
+    location: &str,
+    thread_name: &str,
+    backtrace: &str,
+) {
+    let event = serde_json::json!({
+        "id": uuid(),
+        "occurredAt": timestamp(),
+        "level": "fatal",
+        "source": "desktop",
+        "module": "panic",
+        "event": "native.panic",
+        "message": format!(
+            "Rust panic pid={} thread={} location={} payload={} backtrace={}",
+            std::process::id(),
+            thread_name,
+            location,
+            redact_text(payload),
+            backtrace.replace('\r', " ").replace('\n', " | "),
+        ),
+    });
+    let Ok(line) = serde_json::to_string(&event).map(|value| format!("{value}\n")) else {
+        return;
+    };
+    let _ = create_dir_all(directory);
+    let path = directory.join(LOG_FILE_NAME);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
 }
 
 fn flush_writer(reset_cache: bool) {
@@ -929,5 +1014,28 @@ mod tests {
         assert!(state.active_segment.is_none());
         let first_contents = fs::read_to_string(&first_path).unwrap();
         assert_eq!(first_contents, "line-1\nline-2\n");
+    }
+
+    #[test]
+    fn panic_record_writes_synchronously_to_desktop_log() {
+        let dir = tempfile::tempdir().unwrap();
+        write_panic_record_sync(
+            dir.path(),
+            "boom token=secret123",
+            "src/lib.rs:42:5",
+            "main",
+            "frame0\nframe1",
+        );
+
+        let contents = fs::read_to_string(dir.path().join(LOG_FILE_NAME)).unwrap();
+        let row: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
+        assert_eq!(row["level"], "fatal");
+        assert_eq!(row["module"], "panic");
+        assert_eq!(row["event"], "native.panic");
+        let message = row["message"].as_str().unwrap();
+        assert!(message.contains("src/lib.rs:42:5"));
+        assert!(message.contains("thread=main"));
+        assert!(message.contains("frame0 | frame1"));
+        assert!(!message.contains("secret123"));
     }
 }

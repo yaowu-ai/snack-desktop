@@ -305,24 +305,28 @@ impl StartupRecovery {
                 error_code: isize,
                 context: *mut std::ffi::c_void,
             ) {
-                if context.is_null() {
-                    return;
-                }
-                let ctx = unsafe { &*(context as *const MacosWebviewHookContext) };
-                ctx.recovery
-                    .record_navigation_failure(format!("wkwebview_error_{error_code}"));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if context.is_null() {
+                        return;
+                    }
+                    let ctx = unsafe { &*(context as *const MacosWebviewHookContext) };
+                    ctx.recovery
+                        .record_navigation_failure(format!("wkwebview_error_{error_code}"));
+                }));
             }
 
             extern "C" fn macos_on_process_terminated(context: *mut std::ffi::c_void) {
-                if context.is_null() {
-                    return;
-                }
-                let ctx = unsafe { &*(context as *const MacosWebviewHookContext) };
-                ctx.recovery.handle_renderer_terminated(
-                    &ctx.app,
-                    &ctx.window,
-                    "wkwebview_process_terminated",
-                );
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if context.is_null() {
+                        return;
+                    }
+                    let ctx = unsafe { &*(context as *const MacosWebviewHookContext) };
+                    ctx.recovery.handle_renderer_terminated(
+                        &ctx.app,
+                        &ctx.window,
+                        "wkwebview_process_terminated",
+                    );
+                }));
             }
 
             let hook_ctx = Box::into_raw(Box::new(MacosWebviewHookContext {

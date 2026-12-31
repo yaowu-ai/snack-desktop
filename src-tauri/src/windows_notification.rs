@@ -60,27 +60,8 @@ fn show_windows_toast(
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-    struct RuntimeInitialization(bool);
-
-    impl Drop for RuntimeInitialization {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { RoUninitialize() };
-            }
-        }
-    }
-
-    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    let should_uninitialize = initialized.is_ok();
-    if let Err(error) = initialized {
-        if error.code() != RPC_E_CHANGED_MODE {
-            return Err(error.to_string());
-        }
-    }
-    let _runtime = RuntimeInitialization(should_uninitialize);
+    let _winrt = crate::notification_permission::acquire_winrt_mta()?;
 
     let xml_source = build_toast_xml(title, body, icon_path);
     let xml = XmlDocument::new().map_err(|error| error.to_string())?;

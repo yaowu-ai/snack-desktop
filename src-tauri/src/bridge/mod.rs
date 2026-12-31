@@ -388,6 +388,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn meeting_calendar_reminder_requires_contract_twenty() {
+        for method in [
+            "meeting.audioInputActive",
+            "meeting.calendarReminder.syncState",
+            "meeting.calendarReminder.show",
+            "meeting.calendarReminder.hide",
+            "meeting.calendarReminder.markHandled",
+            "meeting.window.revealMain",
+        ] {
+            let request = probe(method, 20, 1);
+            let old = resolve_probe_for_revision(&request, 19);
+            assert_eq!(old.status, BridgeProbeStatus::UpdateRequired);
+            assert_eq!(old.current_contract_revision, 19);
+            assert_eq!(old.code, Some("CONTRACT_TOO_OLD"));
+            assert_eq!(resolve_probe(&request).status, BridgeProbeStatus::Supported);
+            assert_eq!(
+                resolve_probe(&probe(method, 20, 2)).status,
+                BridgeProbeStatus::Unsupported
+            );
+        }
+    }
+
     fn probe(method: &str, revision: u32, api_version: u32) -> BridgeProbeRequest {
         BridgeProbeRequest {
             method: method.to_string(),

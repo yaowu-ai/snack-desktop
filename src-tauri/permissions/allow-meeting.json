@@ -9,6 +9,7 @@
           "acknowledge_record_import_prefilled",
           "claim_pending_record_import",
           "meeting_cancel_install",
+          "meeting_audio_input_active",
           "meeting_check_permissions",
           "meeting_claim_transcript_asset_upload",
           "meeting_clear_task_records",

@@ -28,6 +28,14 @@ pub(crate) fn handle_new_window_request(
         };
         let geometry = crate::window_state::image_preview_geometry(app, &main);
         let size = geometry.map_or(tauri::LogicalSize::new(960., 720.), |g| g.size);
+        let _span = crate::ui_watchdog::enter_span(Some(app), "navigation.create_image_preview");
+        crate::logging::write_app_log(
+            app,
+            "info",
+            "navigation",
+            "Creating image preview window",
+            Some(&serde_json::json!({ "label": label })),
+        );
         #[cfg(debug_assertions)]
         eprintln!("[image-preview] id={id} creating window");
         let result = tauri::WebviewWindowBuilder::new(
@@ -43,10 +51,29 @@ pub(crate) fn handle_new_window_request(
         .on_navigation(move |u| u.as_str() == "about:blank" || u == &target)
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build();
-        #[cfg(debug_assertions)]
         match &result {
-            Ok(window) => eprintln!("[image-preview] label={} created", window.label()),
-            Err(error) => eprintln!("[image-preview] create failed: {error}"),
+            Ok(window) => {
+                crate::logging::write_app_log(
+                    app,
+                    "info",
+                    "navigation",
+                    "Image preview window created",
+                    Some(&serde_json::json!({ "label": window.label() })),
+                );
+                #[cfg(debug_assertions)]
+                eprintln!("[image-preview] label={} created", window.label());
+            }
+            Err(error) => {
+                crate::logging::write_app_log(
+                    app,
+                    "warn",
+                    "navigation",
+                    "Image preview window create failed",
+                    Some(&serde_json::json!({ "error": error.to_string() })),
+                );
+                #[cfg(debug_assertions)]
+                eprintln!("[image-preview] create failed: {error}");
+            }
         }
         return result
             .map(|window| {

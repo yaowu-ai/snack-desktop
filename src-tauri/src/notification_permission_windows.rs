@@ -1,31 +1,53 @@
 #[cfg(target_os = "windows")]
+pub(crate) struct WinRtMtaGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinRtMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // Balance the per-thread RoInitialize reference acquired by `acquire_winrt_mta`.
+            // Because `CoIncrementMTAUsage` pins the process MTA once for the lifetime of the
+            // process, uninitializing here never tears down the process MTA or invalidates
+            // `windows-core`'s cached static `IActivationFactory` pointers.
+            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
+        }
+    }
+}
+
+/// Pin the process MTA once via `CoIncrementMTAUsage` and acquire a balanced
+/// per-thread `RoInitialize(RO_INIT_MULTITHREADED)` guard for the current call.
+#[cfg(target_os = "windows")]
+pub(crate) fn acquire_winrt_mta() -> Result<WinRtMtaGuard, String> {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+    static PROCESS_MTA_PINNED: OnceLock<Result<(), String>> = OnceLock::new();
+    let pinned = PROCESS_MTA_PINNED.get_or_init(|| {
+        unsafe { CoIncrementMTAUsage() }
+            .map(|_cookie| ())
+            .map_err(|error| error.to_string())
+    });
+    if let Err(error) = pinned {
+        return Err(error.clone());
+    }
+
+    // A blocking-pool thread may already use another COM apartment (STA).
+    // Only uninitialize on drop when this call actually incremented the refcount.
+    match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+        Ok(()) => Ok(WinRtMtaGuard(true)),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => Ok(WinRtMtaGuard(false)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
     use windows::UI::Notifications::ToastNotificationManager;
 
-    struct RuntimeInitialization(bool);
-
-    impl Drop for RuntimeInitialization {
-        fn drop(&mut self) {
-            if self.0 {
-                // Balance successful initialization, including an already initialized MTA.
-                unsafe { RoUninitialize() };
-            }
-        }
-    }
-
-    // A blocking-pool thread may already use another COM apartment. It can still
-    // read the notifier; only uninitialize when this call acquired a reference.
-    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    let should_uninitialize = initialized.is_ok();
-    if let Err(error) = initialized {
-        if error.code() != RPC_E_CHANGED_MODE {
-            return Err(error.to_string());
-        }
-    }
-    let _runtime = RuntimeInitialization(should_uninitialize);
+    let _winrt = acquire_winrt_mta()?;
 
     // Desktop apps must use the same AppUserModelID as their notification sender.
     let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier)) {

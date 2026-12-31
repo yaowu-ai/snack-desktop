@@ -121,6 +121,12 @@ pub(crate) fn initialization_script() -> String {
     format!(
         r#"(function () {{
   try {{
+    if (window.self !== window.top) return;
+  }} catch (_) {{
+    return;
+  }}
+
+  try {{
     Object.defineProperty(window, '__SNACK_DESKTOP_CHROME__', {{
       value: Object.freeze({{ mode: 'integrated', platform: '{platform}', macosTrafficLights: '{macos_traffic_lights}' }}),
       configurable: true
@@ -260,9 +266,27 @@ pub(crate) fn open_desktop_quick_menu(
     x: Option<f64>,
     y: Option<f64>,
 ) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "desktop_chrome.open_quick_menu");
+    crate::logging::write_app_log(
+        &app,
+        "info",
+        "app-menu",
+        "Opening desktop quick menu",
+        Some(&serde_json::json!({ "x": x, "y": y })),
+    );
     #[cfg(any(target_os = "macos", windows))]
     {
-        crate::app_menu::popup_quick_menu(&app, &window, x, y)
+        let result = crate::app_menu::popup_quick_menu(&app, &window, x, y);
+        if let Err(ref error) = result {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "app-menu",
+                "Desktop quick menu failed",
+                Some(&serde_json::json!({ "error": error })),
+            );
+        }
+        result
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -470,5 +494,22 @@ mod tests {
         assert!(FALLBACK_HTML.contains("body.platform-macos .mac-controls"));
         assert!(FALLBACK_HTML.contains("width: 12px; height: 12px;"));
         assert!(FALLBACK_HTML.contains("data-tauri-drag-region=\"deep\""));
+    }
+
+    #[test]
+    fn initialization_script_skips_subframes() {
+        let script = initialization_script();
+        let top_frame_guard = script
+            .find("if (window.self !== window.top) return;")
+            .expect("top-frame guard should be present");
+        let chrome_define = script
+            .find("__SNACK_DESKTOP_CHROME__")
+            .expect("desktop chrome flag should be defined");
+        let fallback_id = script
+            .find("__snack_emergency_titlebar__")
+            .expect("fallback titlebar id should be present");
+
+        assert!(top_frame_guard < chrome_define);
+        assert!(top_frame_guard < fallback_id);
     }
 }

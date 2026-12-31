@@ -26,7 +26,7 @@ mod python_process;
 mod python_runtime;
 mod record_history;
 pub(crate) mod quick_access;
-mod reminder;
+pub(crate) mod reminder;
 #[cfg(target_os = "macos")]
 mod reminder_macos;
 pub(crate) mod shortcut_policy;
@@ -1032,16 +1032,36 @@ pub(crate) fn meeting_uninstall_model(
 }
 
 #[tauri::command]
-pub(crate) fn meeting_check_permissions(
-    _app: AppHandle,
+pub(crate) async fn meeting_check_permissions(
+    app: AppHandle,
     window: WebviewWindow,
 ) -> Result<PermissionStatus, String> {
     require_allowed_window(&window)?;
     #[cfg(target_os = "macos")]
-    let (microphone, system_audio) = permissions::check_mac_permission_statuses();
+    let (microphone, system_audio) = {
+        let _ = &app;
+        permissions::check_mac_permission_statuses()
+    };
     #[cfg(not(target_os = "macos"))]
     let (microphone, system_audio) = {
-        let (microphone, system_audio) = check_capture_permissions()?;
+        let started_at = std::time::Instant::now();
+        let (microphone, system_audio) =
+            tauri::async_runtime::spawn_blocking(check_capture_permissions)
+                .await
+                .map_err(|_| "检查录音权限失败".to_string())??;
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        if elapsed_ms >= 500 {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "meeting",
+                "Slow Windows audio permission probe",
+                Some(&serde_json::json!({
+                    "durationMs": elapsed_ms,
+                    "microphone": microphone,
+                })),
+            );
+        }
         (
             PermissionAccess::from_granted(microphone),
             PermissionAccess::from_granted(system_audio),
@@ -1050,6 +1070,9 @@ pub(crate) fn meeting_check_permissions(
     Ok(permission_status(microphone, system_audio))
 }
 
+// Legacy direct Tauri command retained for one compatibility cycle so cached/older web
+// clients still calling `meeting_audio_input_active` continue to work; new clients use
+// bridge method `meeting.audioInputActive` (contract v20).
 #[tauri::command]
 pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, String> {
     require_allowed_window(&window)?;
@@ -1061,6 +1084,106 @@ pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, 
     {
         Ok(false)
     }
+}
+
+fn validate_calendar_meeting_key(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 {
+        return Err("无效的日程标识".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_calendar_meeting_title(value: &str) -> String {
+    value.trim().chars().take(200).collect()
+}
+
+pub(crate) fn meeting_sync_calendar_reminder_state(
+    app: AppHandle,
+    window: WebviewWindow,
+    calendar_connected: bool,
+    active_meeting: Option<reminder::CalendarReminderMeeting>,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let meeting = match active_meeting {
+        Some(item) => Some(reminder::CalendarReminderMeeting {
+            meeting_key: validate_calendar_meeting_key(&item.meeting_key)?,
+            title: normalize_calendar_meeting_title(&item.title),
+        }),
+        None => None,
+    };
+    app.state::<MeetingManagerState>()
+        .reminder
+        .sync_calendar_state(calendar_connected, meeting);
+    Ok(())
+}
+
+pub(crate) async fn meeting_show_calendar_reminder(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: String,
+    title: String,
+    live: bool,
+) -> Result<bool, String> {
+    require_allowed_window(&window)?;
+    let meeting_key = validate_calendar_meeting_key(&meeting_key)?;
+    let title = normalize_calendar_meeting_title(&title);
+    let state = app.state::<MeetingManagerState>();
+    let recording_active = state.recorder.lock().expect("recorder poisoned").is_some()
+        || state
+            .store
+            .load_task()
+            .is_some_and(|task| task.state.blocks_recording());
+    if recording_active {
+        return Ok(false);
+    }
+    if !state.reminder.claim_meeting_reminder(&meeting_key) {
+        return Ok(false);
+    }
+    if let Err(error) =
+        overlay::show_calendar_recording_reminder(&app, meeting_key.clone(), title, live)
+    {
+        state.reminder.unclaim_meeting_reminder(&meeting_key);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+pub(crate) fn meeting_hide_calendar_reminder(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: Option<String>,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let key = match meeting_key {
+        Some(value) => Some(validate_calendar_meeting_key(&value)?),
+        None => None,
+    };
+    overlay::hide_calendar_recording_reminder(&app, key.as_deref());
+    Ok(())
+}
+
+pub(crate) fn meeting_mark_calendar_reminder_handled(
+    app: AppHandle,
+    window: WebviewWindow,
+    meeting_key: String,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    let meeting_key = validate_calendar_meeting_key(&meeting_key)?;
+    app.state::<MeetingManagerState>()
+        .reminder
+        .mark_meeting_reminded(&meeting_key);
+    overlay::hide_calendar_recording_reminder(&app, Some(&meeting_key));
+    Ok(())
+}
+
+pub(crate) fn meeting_reveal_main_window(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_allowed_window(&window)?;
+    crate::app_menu::show_main_window(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1817,6 +1940,7 @@ fn update_current_recording_task(
 
 #[tauri::command]
 pub(crate) fn meeting_stop_recording(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.stop_recording");
     // The overlay is a local window; the main webview must pass origin checks.
     if !overlay::is_overlay_window(&window) {
         require_allowed_window(&window)?;
@@ -1999,6 +2123,7 @@ pub(crate) fn meeting_get_recording_status(
     window: WebviewWindow,
     recording_id: Option<String>,
 ) -> Result<Option<LiveCaptureStatus>, String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.get_recording_status");
     if !overlay::is_overlay_window(&window) {
         require_allowed_window(&window)?;
     }
@@ -2138,6 +2263,7 @@ pub(crate) fn meeting_set_notes_activity(
     window: WebviewWindow,
     active: bool,
 ) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.set_notes_activity");
     require_allowed_window(&window)?;
     app.state::<MeetingManagerState>()
         .background_notes_active

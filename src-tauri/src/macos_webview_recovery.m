@@ -79,23 +79,30 @@ void snack_install_macos_webview_recovery(
     if (!wk_webview_ptr) {
         return;
     }
-    WKWebView *webView = (__bridge WKWebView *)wk_webview_ptr;
-    id<WKNavigationDelegate> existing = webView.navigationDelegate;
-    if ([existing isKindOfClass:[SnackWKNavigationDelegateProxy class]]) {
-        SnackWKNavigationDelegateProxy *proxy = (SnackWKNavigationDelegateProxy *)existing;
+    @try {
+        WKWebView *webView = (__bridge WKWebView *)wk_webview_ptr;
+        if (![webView isKindOfClass:[WKWebView class]]) {
+            return;
+        }
+        id<WKNavigationDelegate> existing = webView.navigationDelegate;
+        if ([existing isKindOfClass:[SnackWKNavigationDelegateProxy class]]) {
+            SnackWKNavigationDelegateProxy *proxy = (SnackWKNavigationDelegateProxy *)existing;
+            proxy.onFailed = on_failed;
+            proxy.onTerminated = on_terminated;
+            proxy.context = context;
+            return;
+        }
+
+        SnackWKNavigationDelegateProxy *proxy = [[SnackWKNavigationDelegateProxy alloc] init];
+        proxy.originalDelegate = existing;
         proxy.onFailed = on_failed;
         proxy.onTerminated = on_terminated;
         proxy.context = context;
-        return;
+
+        // Retain the proxy for the lifetime of the WKWebView (navigationDelegate is weak).
+        objc_setAssociatedObject(webView, kSnackNavProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        webView.navigationDelegate = proxy;
+    } @catch (NSException *exception) {
+        (void)exception;
     }
-
-    SnackWKNavigationDelegateProxy *proxy = [[SnackWKNavigationDelegateProxy alloc] init];
-    proxy.originalDelegate = existing;
-    proxy.onFailed = on_failed;
-    proxy.onTerminated = on_terminated;
-    proxy.context = context;
-
-    // Retain the proxy for the lifetime of the WKWebView (navigationDelegate is weak).
-    objc_setAssociatedObject(webView, kSnackNavProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    webView.navigationDelegate = proxy;
 }

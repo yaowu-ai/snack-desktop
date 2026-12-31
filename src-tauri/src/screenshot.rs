@@ -436,6 +436,7 @@ pub(crate) async fn capture(
     app: AppHandle,
     window: WebviewWindow,
 ) -> Result<ScreenshotCaptureResponse, (&'static str, String)> {
+    crate::logging::write_app_log(&app, "info", "screenshot", "Screenshot capture started", None);
     ensure_screen_capture_permission()?;
 
     // Cancel any stale capture overlay first.
@@ -446,7 +447,16 @@ pub(crate) async fn capture(
     let captured = tauri::async_runtime::spawn_blocking(move || capture_active_monitor(window_center))
         .await
         .map_err(|_| ("SCREENSHOT_CAPTURE_FAILED", "Screenshot worker panicked".to_string()))?
-        .map_err(|message| ("SCREENSHOT_CAPTURE_FAILED", message))?;
+        .map_err(|message| {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "screenshot",
+                "Screenshot monitor capture failed",
+                Some(&serde_json::json!({ "error": message })),
+            );
+            ("SCREENSHOT_CAPTURE_FAILED", message)
+        })?;
 
     let state = app.state::<ScreenshotState>();
     let version = state.next_version.fetch_add(1, Ordering::SeqCst);
@@ -483,8 +493,27 @@ pub(crate) async fn capture(
 
     let overlay = builder.build().map_err(|e| {
         cancel_pending_session(&app);
+        crate::logging::write_app_log(
+            &app,
+            "warn",
+            "screenshot",
+            "Failed to create screenshot overlay",
+            Some(&serde_json::json!({ "error": e.to_string(), "version": version })),
+        );
         ("SCREENSHOT_OVERLAY_FAILED", format!("Failed to create screenshot overlay: {e}"))
     })?;
+
+    crate::logging::write_app_log(
+        &app,
+        "info",
+        "screenshot",
+        "Screenshot overlay created",
+        Some(&serde_json::json!({
+            "version": version,
+            "logicalWidth": captured.logical_w,
+            "logicalHeight": captured.logical_h,
+        })),
+    );
 
     let _ = overlay.set_position(LogicalPosition::new(captured.logical_x, captured.logical_y));
     let _ = overlay.set_size(LogicalSize::new(captured.logical_w, captured.logical_h));
@@ -532,7 +561,7 @@ pub(crate) fn screenshot_get_state(
 }
 
 #[tauri::command]
-pub(crate) fn screenshot_confirm(
+pub(crate) async fn screenshot_confirm(
     app: AppHandle,
     window: WebviewWindow,
     png_base64: String,
@@ -542,9 +571,22 @@ pub(crate) fn screenshot_confirm(
     if window.label() != SCREENSHOT_OVERLAY_WINDOW_LABEL {
         return Err("FORBIDDEN".to_string());
     }
-    let png_bytes = validate_and_decode_confirmed_png(&png_base64)?;
-    // Best-effort system clipboard write so users can also paste anywhere.
-    let _ = write_png_to_clipboard(&png_bytes);
+    crate::logging::write_app_log(
+        &app,
+        "info",
+        "screenshot",
+        "Screenshot confirm started",
+        Some(&serde_json::json!({ "width": width, "height": height })),
+    );
+    let png_base64_for_worker = png_base64.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let png_bytes = validate_and_decode_confirmed_png(&png_base64_for_worker)?;
+        // Best-effort system clipboard write so users can also paste anywhere.
+        let _ = write_png_to_clipboard(&png_bytes);
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Screenshot confirm worker panicked".to_string())??;
 
     let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
     let filename = format!("screenshot_{ts}.png");
@@ -573,6 +615,8 @@ pub(crate) fn screenshot_cancel(app: AppHandle, window: WebviewWindow) -> Result
     if window.label() != SCREENSHOT_OVERLAY_WINDOW_LABEL {
         return Err("FORBIDDEN".to_string());
     }
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "screenshot.cancel");
+    crate::logging::write_app_log(&app, "info", "screenshot", "Screenshot cancelled", None);
     cancel_pending_session(&app);
     close_overlay_window(&app);
     focus_main_window(&app);

@@ -4,6 +4,9 @@
 #[path = "notification_permission_windows.rs"]
 mod windows_permission;
 
+#[cfg(target_os = "windows")]
+pub(crate) use windows_permission::acquire_winrt_mta;
+
 #[cfg(target_os = "macos")]
 #[link(name = "UserNotifications", kind = "framework")]
 extern "C" {}

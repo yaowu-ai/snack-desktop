@@ -5,6 +5,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -14,8 +15,69 @@ type Completion = Box<dyn FnOnce(Result<isize, String>) + Send>;
 type OpenAction = Box<dyn FnOnce() + Send>;
 type NativeCompletion = extern "C" fn(*mut c_void, *const c_char, isize);
 
+const SUBMIT_FAILURE_LOG_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 static OPEN_ACTIONS: Mutex<VecDeque<(u64, OpenAction)>> = Mutex::new(VecDeque::new());
+static SUBMIT_FAILURE_LOG: Mutex<SubmitFailureLogState> = Mutex::new(SubmitFailureLogState::new());
+
+struct SubmitFailureLogState {
+    last_error: Option<String>,
+    last_logged_at: Option<Instant>,
+    suppressed_count: u64,
+}
+
+enum SubmitFailureLogDecision {
+    Log { suppressed_count: u64 },
+    Suppress,
+}
+
+struct SubmitRecoveryInfo {
+    previous_error: String,
+    suppressed_count: u64,
+}
+
+impl SubmitFailureLogState {
+    const fn new() -> Self {
+        Self {
+            last_error: None,
+            last_logged_at: None,
+            suppressed_count: 0,
+        }
+    }
+
+    fn record_failure(&mut self, error: &str, now: Instant) -> SubmitFailureLogDecision {
+        let same_error = self.last_error.as_deref() == Some(error);
+        if same_error {
+            if let Some(last_logged_at) = self.last_logged_at {
+                if now.saturating_duration_since(last_logged_at) < SUBMIT_FAILURE_LOG_COOLDOWN {
+                    self.suppressed_count = self.suppressed_count.saturating_add(1);
+                    return SubmitFailureLogDecision::Suppress;
+                }
+            }
+        }
+        let suppressed_count = if same_error {
+            self.suppressed_count
+        } else {
+            0
+        };
+        self.last_error = Some(error.to_string());
+        self.last_logged_at = Some(now);
+        self.suppressed_count = 0;
+        SubmitFailureLogDecision::Log { suppressed_count }
+    }
+
+    fn record_success(&mut self) -> Option<SubmitRecoveryInfo> {
+        let previous_error = self.last_error.take()?;
+        let suppressed_count = self.suppressed_count;
+        self.last_logged_at = None;
+        self.suppressed_count = 0;
+        Some(SubmitRecoveryInfo {
+            previous_error,
+            suppressed_count,
+        })
+    }
+}
 
 extern "C" {
     fn snack_notification_initialize();
@@ -32,15 +94,20 @@ extern "C" {
 }
 
 extern "C" fn complete(context: *mut c_void, domain: *const c_char, code: isize) {
-    // Objective-C invokes the completion once and keeps the error domain live during the call.
-    let completion = unsafe { Box::from_raw(context.cast::<Completion>()) };
-    let result = if domain.is_null() {
-        Ok(code)
-    } else {
-        let domain = unsafe { CStr::from_ptr(domain) }.to_string_lossy();
-        Err(format!("{domain} ({code})"))
-    };
-    completion(result);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if context.is_null() {
+            return;
+        }
+        // Objective-C invokes the completion once and keeps the error domain live during the call.
+        let completion = unsafe { Box::from_raw(context.cast::<Completion>()) };
+        let result = if domain.is_null() {
+            Ok(code)
+        } else {
+            let domain = unsafe { CStr::from_ptr(domain) }.to_string_lossy();
+            Err(format!("{domain} ({code})"))
+        };
+        completion(result);
+    }));
 }
 
 fn remove_action(token: u64) -> Option<OpenAction> {
@@ -51,12 +118,14 @@ fn remove_action(token: u64) -> Option<OpenAction> {
 
 #[no_mangle]
 extern "C" fn snack_notification_open(token: u64, dismissed: bool) {
-    let action = remove_action(token);
-    if !dismissed {
-        if let Some(action) = action {
-            action();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let action = remove_action(token);
+        if !dismissed {
+            if let Some(action) = action {
+                action();
+            }
         }
-    }
+    }));
 }
 
 pub(crate) struct Notification<'a> {
@@ -98,15 +167,44 @@ pub(crate) fn submit(
             }
         }
         let completion: Completion = Box::new(move |result| {
-            if let Err(error) = &result {
-                remove_action(token);
-                crate::logging::write_app_log(
-                    &app_handle,
-                    "warn",
-                    "desktop-notification",
-                    "macos.submit_failed",
-                    Some(&serde_json::json!({ "error": error })),
-                );
+            match &result {
+                Err(error) => {
+                    remove_action(token);
+                    let decision = SUBMIT_FAILURE_LOG
+                        .lock()
+                        .map(|mut state| state.record_failure(error, Instant::now()))
+                        .unwrap_or(SubmitFailureLogDecision::Log {
+                            suppressed_count: 0,
+                        });
+                    if let SubmitFailureLogDecision::Log { suppressed_count } = decision {
+                        crate::logging::write_app_log(
+                            &app_handle,
+                            "warn",
+                            "desktop-notification",
+                            "macos.submit_failed",
+                            Some(&serde_json::json!({
+                                "error": error,
+                                "suppressedCount": suppressed_count,
+                            })),
+                        );
+                    }
+                }
+                Ok(_) => {
+                    if let Ok(mut state) = SUBMIT_FAILURE_LOG.lock() {
+                        if let Some(recovery) = state.record_success() {
+                            crate::logging::write_app_log(
+                                &app_handle,
+                                "info",
+                                "desktop-notification",
+                                "macos.submit_recovered",
+                                Some(&serde_json::json!({
+                                    "previousError": recovery.previous_error,
+                                    "suppressedCount": recovery.suppressed_count,
+                                })),
+                            );
+                        }
+                    }
+                }
             }
             completion(result.map(|_| ()));
         });
@@ -294,5 +392,42 @@ mod tests {
         assert_eq!(parsed.body, None);
         assert_eq!(parsed.group, None);
         assert!(parsed.extra.is_none());
+    }
+
+    #[test]
+    fn rate_limits_repeated_submit_failures_and_reports_recovery() {
+        let mut state = SubmitFailureLogState::new();
+        let start = Instant::now();
+
+        assert!(matches!(
+            state.record_failure("NSCocoaErrorDomain (4099)", start),
+            SubmitFailureLogDecision::Log {
+                suppressed_count: 0
+            }
+        ));
+        assert!(matches!(
+            state.record_failure("NSCocoaErrorDomain (4099)", start + Duration::from_secs(5)),
+            SubmitFailureLogDecision::Suppress
+        ));
+        assert!(matches!(
+            state.record_failure("NSCocoaErrorDomain (4099)", start + Duration::from_secs(30)),
+            SubmitFailureLogDecision::Suppress
+        ));
+        assert!(matches!(
+            state.record_failure(
+                "NSCocoaErrorDomain (4099)",
+                start + SUBMIT_FAILURE_LOG_COOLDOWN + Duration::from_secs(1)
+            ),
+            SubmitFailureLogDecision::Log {
+                suppressed_count: 2
+            }
+        ));
+
+        let recovery = state
+            .record_success()
+            .expect("recovery should be reported after previous failure");
+        assert_eq!(recovery.previous_error, "NSCocoaErrorDomain (4099)");
+        assert_eq!(recovery.suppressed_count, 0);
+        assert!(state.record_success().is_none());
     }
 }
