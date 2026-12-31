@@ -326,19 +326,33 @@ pub(crate) fn show_calendar_recording_reminder(
     title: String,
     live: bool,
 ) -> Result<(), String> {
-    if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+    let previous_active = ACTIVE_CALENDAR_REMINDER.lock().ok().map(|mut active| {
+        let previous = active.clone();
         *active = Some(ActiveCalendarReminder {
             meeting_key: meeting_key.clone(),
             title: title.clone(),
         });
-    }
+        previous
+    });
     let source = if live {
         ReminderSource::CalendarLive { title }
     } else {
         ReminderSource::CalendarUpcoming { title }
     };
     overlay_locale::set_reminder_source(source);
-    present_recording_reminder_window(app)?;
+    if let Err(error) = present_recording_reminder_window(app) {
+        if let Some(previous) = previous_active {
+            if let Ok(mut active) = ACTIVE_CALENDAR_REMINDER.lock() {
+                if active
+                    .as_ref()
+                    .is_some_and(|current| current.meeting_key == meeting_key)
+                {
+                    *active = previous;
+                }
+            }
+        }
+        return Err(error);
+    }
     let _ = app.emit_to(
         "main",
         CALENDAR_REMINDER_SHOWN_EVENT,
@@ -680,12 +694,6 @@ mod tests {
     fn project_asset_commands_are_in_meeting_permission_set() {
         let permissions = include_str!("../../permissions/allow-meeting.json");
         for command in [
-            "meeting_audio_input_active",
-            "meeting_sync_calendar_reminder_state",
-            "meeting_show_calendar_reminder",
-            "meeting_hide_calendar_reminder",
-            "meeting_mark_calendar_reminder_handled",
-            "meeting_reveal_main_window",
             "meeting_set_transcript_project",
             "meeting_claim_transcript_asset_upload",
             "meeting_mark_transcript_asset_file_uploaded",

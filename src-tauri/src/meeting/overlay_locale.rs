@@ -27,7 +27,6 @@ pub(crate) fn set_reminder_application(name: &str) {
 }
 
 fn format_reminder_description(source: &ReminderSource, locale: Locale, fallback: Locale) -> String {
-    let english = i18n::module_locale(locale, "desktop") == Locale::En;
     match source {
         ReminderSource::Application(application) => {
             let name = if application.trim().is_empty() {
@@ -42,36 +41,36 @@ fn format_reminder_description(source: &ReminderSource, locale: Locale, fallback
             )
             .unwrap_or_else(|_| i18n::text(locale, fallback, "common.unavailable"))
         }
-        ReminderSource::CalendarUpcoming { title } => {
-            let name = normalize_calendar_title(title, english);
-            if english {
-                format!("{name} is starting soon")
-            } else {
-                format!("{name}即将开始")
-            }
-        }
-        ReminderSource::CalendarLive { title } => {
-            let name = normalize_calendar_title(title, english);
-            if english {
-                format!("Detected {name} in progress")
-            } else {
-                format!("检测到{name}正在进行")
-            }
-        }
+        ReminderSource::CalendarUpcoming { title } => format_calendar_reminder_description(
+            title,
+            "desktop.overlay.calendarReminderUpcomingDescription",
+            locale,
+            fallback,
+        ),
+        ReminderSource::CalendarLive { title } => format_calendar_reminder_description(
+            title,
+            "desktop.overlay.calendarReminderLiveDescription",
+            locale,
+            fallback,
+        ),
     }
 }
 
-fn normalize_calendar_title(title: &str, english: bool) -> String {
+fn format_calendar_reminder_description(
+    title: &str,
+    template_key: &str,
+    locale: Locale,
+    fallback: Locale,
+) -> String {
     let trimmed = title.trim();
-    if trimmed.is_empty() {
-        if english {
-            "Meeting".to_string()
-        } else {
-            "会议".to_string()
-        }
+    let name: String = if trimmed.is_empty() {
+        i18n::text(locale, fallback, "desktop.overlay.calendarReminderDefaultTitle")
     } else {
         trimmed.chars().take(120).collect()
-    }
+    };
+    let arguments = [("title".to_owned(), name)].into_iter().collect();
+    strfmt::strfmt(&i18n::text(locale, fallback, template_key), &arguments)
+        .unwrap_or_else(|_| i18n::text(locale, fallback, "common.unavailable"))
 }
 
 pub(crate) fn payload(locale: Locale, fallback: Locale) -> Value {

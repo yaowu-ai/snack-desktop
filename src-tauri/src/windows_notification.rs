@@ -60,17 +60,8 @@ fn show_windows_toast(
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-    // Keep WinRT MTA initialized on the blocking worker instead of calling RoUninitialize:
-    // tearing down the process MTA on transient worker threads can invalidate cached static
-    // IActivationFactory pointers in `windows-core` (see `msgdb/ocr_windows.rs`).
-    if let Err(error) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-        if error.code() != RPC_E_CHANGED_MODE {
-            return Err(error.to_string());
-        }
-    }
+    let _winrt = crate::notification_permission::acquire_winrt_mta()?;
 
     let xml_source = build_toast_xml(title, body, icon_path);
     let xml = XmlDocument::new().map_err(|error| error.to_string())?;

@@ -84,6 +84,12 @@ impl RecordingReminderMonitor {
         claim_reminded_key(&self.reminded_meetings, meeting_key)
     }
 
+    /// Roll back a previously claimed meeting reminder slot when presenting the
+    /// reminder window fails, allowing subsequent retries to succeed.
+    pub(crate) fn unclaim_meeting_reminder(&self, meeting_key: &str) {
+        unclaim_reminded_key(&self.reminded_meetings, meeting_key);
+    }
+
     pub(crate) fn mark_meeting_reminded(&self, meeting_key: &str) {
         let _ = claim_reminded_key(&self.reminded_meetings, meeting_key);
     }
@@ -99,6 +105,11 @@ pub(crate) fn claim_reminded_key(store: &Mutex<HashSet<String>>, meeting_key: &s
     }
     reminded.insert(meeting_key.to_owned());
     true
+}
+
+pub(crate) fn unclaim_reminded_key(store: &Mutex<HashSet<String>>, meeting_key: &str) {
+    let mut reminded = store.lock().unwrap_or_else(|error| error.into_inner());
+    reminded.remove(meeting_key);
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -125,5 +136,15 @@ mod tests {
         assert!(is_key_reminded(&store, "agenda-1"));
         assert!(!claim_reminded_key(&store, "agenda-1"));
         assert!(claim_reminded_key(&store, "agenda-2"));
+    }
+
+    #[test]
+    fn unclaimed_meeting_reminder_key_can_be_retried() {
+        let store = Mutex::new(HashSet::new());
+        assert!(claim_reminded_key(&store, "agenda-retry"));
+        assert!(!claim_reminded_key(&store, "agenda-retry"));
+        unclaim_reminded_key(&store, "agenda-retry");
+        assert!(!is_key_reminded(&store, "agenda-retry"));
+        assert!(claim_reminded_key(&store, "agenda-retry"));
     }
 }

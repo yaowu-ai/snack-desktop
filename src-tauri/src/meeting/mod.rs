@@ -26,7 +26,7 @@ mod python_process;
 mod python_runtime;
 mod record_history;
 pub(crate) mod quick_access;
-mod reminder;
+pub(crate) mod reminder;
 #[cfg(target_os = "macos")]
 mod reminder_macos;
 pub(crate) mod shortcut_policy;
@@ -1070,7 +1070,6 @@ pub(crate) async fn meeting_check_permissions(
     Ok(permission_status(microphone, system_audio))
 }
 
-#[tauri::command]
 pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, String> {
     require_allowed_window(&window)?;
     #[cfg(target_os = "macos")]
@@ -1095,7 +1094,6 @@ fn normalize_calendar_meeting_title(value: &str) -> String {
     value.trim().chars().take(200).collect()
 }
 
-#[tauri::command]
 pub(crate) fn meeting_sync_calendar_reminder_state(
     app: AppHandle,
     window: WebviewWindow,
@@ -1116,7 +1114,6 @@ pub(crate) fn meeting_sync_calendar_reminder_state(
     Ok(())
 }
 
-#[tauri::command]
 pub(crate) async fn meeting_show_calendar_reminder(
     app: AppHandle,
     window: WebviewWindow,
@@ -1139,11 +1136,15 @@ pub(crate) async fn meeting_show_calendar_reminder(
     if !state.reminder.claim_meeting_reminder(&meeting_key) {
         return Ok(false);
     }
-    overlay::show_calendar_recording_reminder(&app, meeting_key, title, live)?;
+    if let Err(error) =
+        overlay::show_calendar_recording_reminder(&app, meeting_key.clone(), title, live)
+    {
+        state.reminder.unclaim_meeting_reminder(&meeting_key);
+        return Err(error);
+    }
     Ok(true)
 }
 
-#[tauri::command]
 pub(crate) fn meeting_hide_calendar_reminder(
     app: AppHandle,
     window: WebviewWindow,
@@ -1158,7 +1159,6 @@ pub(crate) fn meeting_hide_calendar_reminder(
     Ok(())
 }
 
-#[tauri::command]
 pub(crate) fn meeting_mark_calendar_reminder_handled(
     app: AppHandle,
     window: WebviewWindow,
@@ -1173,7 +1173,6 @@ pub(crate) fn meeting_mark_calendar_reminder_handled(
     Ok(())
 }
 
-#[tauri::command]
 pub(crate) fn meeting_reveal_main_window(
     app: AppHandle,
     window: WebviewWindow,

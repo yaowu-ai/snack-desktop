@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "source": "h-snack-website/src/lib/i18n",
   "target": "desktop",
-  "fingerprint": "e61a8708a12b988abe09c4878eece36ef40b92a35ef2cf189631ae083ac91b0f",
+  "fingerprint": "611bf4d1bc695b27d6e4d001e3c9466a92979ad7f026664210f8104da735ab2a",
   "files": {
     "en.json": "8a8f65100d5e08f115d9671986423814af45d3b1bf384979aa5a1c5b718f4397",
     "verify-resources.cjs": "5878a2c4c7221247043a2403484a264c898609f7ca28e24c274ca8c214b57078",
-    "zh.json": "b39f15f26285614ec20f2a3e3ed21b76d5efc879c831cf6429b5e929c217969a"
+    "zh.json": "b1d58b7321ceba5e7331ebe974e47fbe59f3d9a19fa5413e9cbaff412089966a"
   }
 }

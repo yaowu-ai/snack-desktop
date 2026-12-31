@@ -500,6 +500,54 @@ const METHODS: &[BridgeMethodRegistration] = &[
         },
         handler: desktop_autostart_set_handler,
     },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.audioInputActive",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_audio_input_active_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.calendarReminder.syncState",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_calendar_reminder_sync_state_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.calendarReminder.show",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_calendar_reminder_show_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.calendarReminder.hide",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_calendar_reminder_hide_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.calendarReminder.markHandled",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_calendar_reminder_mark_handled_handler,
+    },
+    BridgeMethodRegistration {
+        descriptor: BridgeMethodDescriptor {
+            method: "meeting.window.revealMain",
+            introduced_contract_revision: 20,
+            api_versions: &[1],
+        },
+        handler: meeting_window_reveal_main_handler,
+    },
 ];
 
 fn msgdb_dispatch(
@@ -1297,6 +1345,147 @@ fn desktop_autostart_set_handler(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncCalendarReminderStatePayload {
+    calendar_connected: bool,
+    #[serde(default)]
+    active_meeting: Option<crate::meeting::reminder::CalendarReminderMeeting>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowCalendarReminderPayload {
+    meeting_key: String,
+    title: String,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HideCalendarReminderPayload {
+    #[serde(default)]
+    meeting_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MarkCalendarReminderHandledPayload {
+    meeting_key: String,
+}
+
+fn meeting_audio_input_active_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        validate_empty_payload(&payload)?;
+        let active = crate::meeting::meeting_audio_input_active(context.window).map_err(|message| {
+            BridgeHandlerError {
+                code: "MEETING_AUDIO_INPUT_PROBE_FAILED",
+                message,
+            }
+        })?;
+        Ok(serde_json::json!({ "active": active }))
+    })
+}
+
+fn meeting_calendar_reminder_sync_state_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: SyncCalendarReminderStatePayload = parse_payload(payload)?;
+        crate::meeting::meeting_sync_calendar_reminder_state(
+            context.app,
+            context.window,
+            request.calendar_connected,
+            request.active_meeting,
+        )
+        .map_err(|message| BridgeHandlerError {
+            code: "MEETING_CALENDAR_REMINDER_SYNC_FAILED",
+            message,
+        })?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn meeting_calendar_reminder_show_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: ShowCalendarReminderPayload = parse_payload(payload)?;
+        let shown = crate::meeting::meeting_show_calendar_reminder(
+            context.app,
+            context.window,
+            request.meeting_key,
+            request.title,
+            request.live,
+        )
+        .await
+        .map_err(|message| BridgeHandlerError {
+            code: "MEETING_CALENDAR_REMINDER_SHOW_FAILED",
+            message,
+        })?;
+        Ok(serde_json::json!({ "shown": shown }))
+    })
+}
+
+fn meeting_calendar_reminder_hide_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: HideCalendarReminderPayload = parse_payload(payload)?;
+        crate::meeting::meeting_hide_calendar_reminder(
+            context.app,
+            context.window,
+            request.meeting_key,
+        )
+        .map_err(|message| BridgeHandlerError {
+            code: "MEETING_CALENDAR_REMINDER_HIDE_FAILED",
+            message,
+        })?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn meeting_calendar_reminder_mark_handled_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        let request: MarkCalendarReminderHandledPayload = parse_payload(payload)?;
+        crate::meeting::meeting_mark_calendar_reminder_handled(
+            context.app,
+            context.window,
+            request.meeting_key,
+        )
+        .map_err(|message| BridgeHandlerError {
+            code: "MEETING_CALENDAR_REMINDER_MARK_FAILED",
+            message,
+        })?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
+fn meeting_window_reveal_main_handler(
+    context: BridgeContext,
+    payload: serde_json::Value,
+) -> BridgeHandlerFuture {
+    Box::pin(async move {
+        validate_empty_payload(&payload)?;
+        crate::meeting::meeting_reveal_main_window(context.app, context.window).map_err(
+            |message| BridgeHandlerError {
+                code: "MEETING_REVEAL_MAIN_WINDOW_FAILED",
+                message,
+            },
+        )?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,6 +1496,18 @@ mod tests {
         for v19_method in ["desktop.autostart.get", "desktop.autostart.set"] {
             let reg = find(v19_method).expect(v19_method);
             assert_eq!(reg.descriptor.introduced_contract_revision, 19);
+            assert_eq!(reg.descriptor.api_versions, &[1]);
+        }
+        for v20_method in [
+            "meeting.audioInputActive",
+            "meeting.calendarReminder.syncState",
+            "meeting.calendarReminder.show",
+            "meeting.calendarReminder.hide",
+            "meeting.calendarReminder.markHandled",
+            "meeting.window.revealMain",
+        ] {
+            let reg = find(v20_method).expect(v20_method);
+            assert_eq!(reg.descriptor.introduced_contract_revision, 20);
             assert_eq!(reg.descriptor.api_versions, &[1]);
         }
         let clipboard_reg = find("clipboard.writeImage").expect("clipboard.writeImage");

@@ -127,7 +127,7 @@ void *snack_audio_tap_start(SnackAudioCallback callback, void *context,
 
 // Returns 1 while any process is actively using the default audio input device.
 // Reading this Core Audio property does not open the microphone or prompt for access.
-int32_t snack_audio_input_active(void) {
+static AudioObjectID default_input_device(void) {
     AudioObjectID device = kAudioObjectUnknown;
     UInt32 size = sizeof(device);
     AudioObjectPropertyAddress defaultInput = {
@@ -137,16 +137,22 @@ int32_t snack_audio_input_active(void) {
     };
     OSStatus status = AudioObjectGetPropertyData(
         kAudioObjectSystemObject, &defaultInput, 0, NULL, &size, &device);
-    if (status != noErr || device == kAudioObjectUnknown) return 0;
+    if (status != noErr) return kAudioObjectUnknown;
+    return device;
+}
+
+int32_t snack_audio_input_active(void) {
+    AudioObjectID device = default_input_device();
+    if (device == kAudioObjectUnknown) return 0;
 
     UInt32 running = 0;
-    size = sizeof(running);
+    UInt32 size = sizeof(running);
     AudioObjectPropertyAddress inputRunning = {
         kAudioDevicePropertyDeviceIsRunningSomewhere,
         kAudioDevicePropertyScopeInput,
         kAudioObjectPropertyElementMain
     };
-    status = AudioObjectGetPropertyData(device, &inputRunning, 0, NULL, &size, &running);
+    OSStatus status = AudioObjectGetPropertyData(device, &inputRunning, 0, NULL, &size, &running);
     if (status != noErr) {
         running = 0;
         size = sizeof(running);
@@ -159,4 +165,147 @@ int32_t snack_audio_input_active(void) {
         if (status != noErr) return 0;
     }
     return running != 0 ? 1 : 0;
+}
+
+typedef void (*SnackAudioInputCallback)(int32_t active, void *context);
+
+@interface SnackAudioInputMonitor : NSObject {
+    dispatch_queue_t _queue;
+    AudioObjectID _device;
+    AudioObjectPropertyAddress _runningAddress;
+    BOOL _hasRunningListener;
+    BOOL _hasDefaultListener;
+    BOOL _stopped;
+    SnackAudioInputCallback _callback;
+    void *_context;
+    AudioObjectPropertyListenerBlock _defaultDeviceBlock;
+    AudioObjectPropertyListenerBlock _runningBlock;
+}
+- (instancetype)initWithCallback:(SnackAudioInputCallback)callback context:(void *)context;
+- (void)stop;
+@end
+
+@implementation SnackAudioInputMonitor
+
+- (void)detachDeviceListenerLocked {
+    if (_hasRunningListener && _device != kAudioObjectUnknown && _runningBlock) {
+        AudioObjectRemovePropertyListenerBlock(_device, &_runningAddress, _queue, _runningBlock);
+    }
+    _hasRunningListener = NO;
+    _device = kAudioObjectUnknown;
+}
+
+- (void)attachDeviceListenerLocked {
+    [self detachDeviceListenerLocked];
+    AudioObjectID device = default_input_device();
+    if (device == kAudioObjectUnknown || !_runningBlock) return;
+    AudioObjectPropertyAddress inputRunning = {
+        kAudioDevicePropertyDeviceIsRunningSomewhere,
+        kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyElementMain
+    };
+    OSStatus status =
+        AudioObjectAddPropertyListenerBlock(device, &inputRunning, _queue, _runningBlock);
+    if (status != noErr) {
+        AudioObjectPropertyAddress globalRunning = {
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        status =
+            AudioObjectAddPropertyListenerBlock(device, &globalRunning, _queue, _runningBlock);
+        if (status == noErr) {
+            _runningAddress = globalRunning;
+            _device = device;
+            _hasRunningListener = YES;
+        }
+    } else {
+        _runningAddress = inputRunning;
+        _device = device;
+        _hasRunningListener = YES;
+    }
+}
+
+- (instancetype)initWithCallback:(SnackAudioInputCallback)callback context:(void *)context {
+    self = [super init];
+    if (!self) return nil;
+    _queue = dispatch_queue_create("cn.yaowutech.snack.audio-input-monitor", DISPATCH_QUEUE_SERIAL);
+    _device = kAudioObjectUnknown;
+    _callback = callback;
+    _context = context;
+
+    __weak SnackAudioInputMonitor *weakSelf = self;
+    _runningBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        SnackAudioInputMonitor *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_stopped || !strongSelf->_callback) return;
+        strongSelf->_callback(snack_audio_input_active(), strongSelf->_context);
+    };
+    _defaultDeviceBlock = ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+        (void)inNumberAddresses;
+        (void)inAddresses;
+        SnackAudioInputMonitor *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_stopped) return;
+        [strongSelf attachDeviceListenerLocked];
+        if (strongSelf->_callback) {
+            strongSelf->_callback(snack_audio_input_active(), strongSelf->_context);
+        }
+    };
+
+    dispatch_sync(_queue, ^{
+        AudioObjectPropertyAddress defaultInput = {
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectAddPropertyListenerBlock(
+                kAudioObjectSystemObject, &defaultInput, self->_queue, self->_defaultDeviceBlock) == noErr) {
+            self->_hasDefaultListener = YES;
+        }
+        [self attachDeviceListenerLocked];
+    });
+    return self;
+}
+
+- (void)stop {
+    dispatch_sync(_queue, ^{
+        if (self->_stopped) return;
+        self->_stopped = YES;
+        self->_callback = NULL;
+        self->_context = NULL;
+        if (self->_hasDefaultListener && self->_defaultDeviceBlock) {
+            AudioObjectPropertyAddress defaultInput = {
+                kAudioHardwarePropertyDefaultInputDevice,
+                kAudioObjectPropertyScopeGlobal,
+                kAudioObjectPropertyElementMain
+            };
+            AudioObjectRemovePropertyListenerBlock(
+                kAudioObjectSystemObject, &defaultInput, self->_queue, self->_defaultDeviceBlock);
+            self->_hasDefaultListener = NO;
+        }
+        [self detachDeviceListenerLocked];
+        self->_defaultDeviceBlock = nil;
+        self->_runningBlock = nil;
+    });
+}
+
+@end
+
+void *snack_audio_input_monitor_start(SnackAudioInputCallback callback, void *context) {
+    if (!callback) return NULL;
+    @autoreleasepool {
+        SnackAudioInputMonitor *monitor =
+            [[SnackAudioInputMonitor alloc] initWithCallback:callback context:context];
+        if (!monitor) return NULL;
+        return (__bridge_retained void *)monitor;
+    }
+}
+
+void snack_audio_input_monitor_stop(void *handle) {
+    if (!handle) return;
+    @autoreleasepool {
+        SnackAudioInputMonitor *monitor = (__bridge_transfer SnackAudioInputMonitor *)handle;
+        [monitor stop];
+    }
 }

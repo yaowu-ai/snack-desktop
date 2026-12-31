@@ -220,8 +220,45 @@ pub(crate) fn audio_input_active() -> bool {
     unsafe { snack_audio_input_active() != 0 }
 }
 
+pub(crate) struct AudioInputMonitor {
+    handle: std::ptr::NonNull<std::ffi::c_void>,
+    _context: Box<crossbeam_channel::Sender<bool>>,
+}
+
+impl AudioInputMonitor {
+    pub(crate) fn start(sender: crossbeam_channel::Sender<bool>) -> Option<Self> {
+        let mut context = Box::new(sender);
+        let ptr = (&mut *context as *mut crossbeam_channel::Sender<bool>).cast::<std::ffi::c_void>();
+        let handle = unsafe { snack_audio_input_monitor_start(receive_audio_input_state, ptr) };
+        std::ptr::NonNull::new(handle).map(|handle| Self {
+            handle,
+            _context: context,
+        })
+    }
+}
+
+impl Drop for AudioInputMonitor {
+    fn drop(&mut self) {
+        // Core Audio removes listeners and drains its serial queue before `_context` is freed.
+        unsafe { snack_audio_input_monitor_stop(self.handle.as_ptr()) };
+    }
+}
+
+extern "C" fn receive_audio_input_state(active: i32, context: *mut std::ffi::c_void) {
+    if context.is_null() {
+        return;
+    }
+    let sender = unsafe { &*(context.cast::<crossbeam_channel::Sender<bool>>()) };
+    let _ = sender.try_send(active != 0);
+}
+
 extern "C" {
     fn snack_audio_input_active() -> i32;
+    fn snack_audio_input_monitor_start(
+        callback: extern "C" fn(i32, *mut std::ffi::c_void),
+        context: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn snack_audio_input_monitor_stop(handle: *mut std::ffi::c_void);
     fn snack_audio_tap_start(
         callback: extern "C" fn(*const f32, usize, f64, *mut std::ffi::c_void),
         context: *mut std::ffi::c_void,
