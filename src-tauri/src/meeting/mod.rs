@@ -1032,16 +1032,36 @@ pub(crate) fn meeting_uninstall_model(
 }
 
 #[tauri::command]
-pub(crate) fn meeting_check_permissions(
-    _app: AppHandle,
+pub(crate) async fn meeting_check_permissions(
+    app: AppHandle,
     window: WebviewWindow,
 ) -> Result<PermissionStatus, String> {
     require_allowed_window(&window)?;
     #[cfg(target_os = "macos")]
-    let (microphone, system_audio) = permissions::check_mac_permission_statuses();
+    let (microphone, system_audio) = {
+        let _ = &app;
+        permissions::check_mac_permission_statuses()
+    };
     #[cfg(not(target_os = "macos"))]
     let (microphone, system_audio) = {
-        let (microphone, system_audio) = check_capture_permissions()?;
+        let started_at = std::time::Instant::now();
+        let (microphone, system_audio) =
+            tauri::async_runtime::spawn_blocking(check_capture_permissions)
+                .await
+                .map_err(|_| "检查录音权限失败".to_string())??;
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        if elapsed_ms >= 500 {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "meeting",
+                "Slow Windows audio permission probe",
+                Some(&serde_json::json!({
+                    "durationMs": elapsed_ms,
+                    "microphone": microphone,
+                })),
+            );
+        }
         (
             PermissionAccess::from_granted(microphone),
             PermissionAccess::from_granted(system_audio),
@@ -1917,6 +1937,7 @@ fn update_current_recording_task(
 
 #[tauri::command]
 pub(crate) fn meeting_stop_recording(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.stop_recording");
     // The overlay is a local window; the main webview must pass origin checks.
     if !overlay::is_overlay_window(&window) {
         require_allowed_window(&window)?;
@@ -2099,6 +2120,7 @@ pub(crate) fn meeting_get_recording_status(
     window: WebviewWindow,
     recording_id: Option<String>,
 ) -> Result<Option<LiveCaptureStatus>, String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.get_recording_status");
     if !overlay::is_overlay_window(&window) {
         require_allowed_window(&window)?;
     }
@@ -2238,6 +2260,7 @@ pub(crate) fn meeting_set_notes_activity(
     window: WebviewWindow,
     active: bool,
 ) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "meeting.set_notes_activity");
     require_allowed_window(&window)?;
     app.state::<MeetingManagerState>()
         .background_notes_active

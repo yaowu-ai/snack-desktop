@@ -442,22 +442,27 @@ fn handle_site_selection(app: &AppHandle, site: crate::site::SiteKey) {
         show_site_switch_message(app, &t(app, "desktop.switchUnavailable"), &reason);
         return;
     }
-    if !confirm_site_switch(app, site) {
-        restore_site_menu_selection(app, selected);
-        return;
-    }
-    if let Err(error) = switch_site(&window, site) {
-        restore_site_menu_selection(app, selected);
-        log_site_switch_failure(app, site, &error);
-        show_site_switch_message(
-            app,
-            &t(app, "desktop.switchFailed"),
-            &t(app, "desktop.retry"),
-        );
-        return;
-    }
-    restore_site_menu_selection(app, selected);
-    show_main_window(app);
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if !confirm_site_switch(&app_handle, site).await {
+            restore_site_menu_selection(&app_handle, selected);
+            return;
+        }
+        if let Err(error) = switch_site(&window, site) {
+            restore_site_menu_selection(&app_handle, selected);
+            log_site_switch_failure(&app_handle, site, &error);
+            show_site_switch_message_async(
+                &app_handle,
+                &t(&app_handle, "desktop.switchFailed"),
+                &t(&app_handle, "desktop.retry"),
+            )
+            .await;
+            return;
+        }
+        restore_site_menu_selection(&app_handle, selected);
+        show_main_window(&app_handle);
+    });
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -469,10 +474,17 @@ fn site_switch_block_reason(app: &AppHandle) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn confirm_site_switch(app: &AppHandle, site: crate::site::SiteKey) -> bool {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+async fn confirm_site_switch(app: &AppHandle, site: crate::site::SiteKey) -> bool {
+    use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
-    let result = MessageDialog::new()
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog opened",
+        Some(&serde_json::json!({ "dialog": "confirm_site_switch", "site": site.menu_id() })),
+    );
+    let result = AsyncMessageDialog::new()
         .set_level(MessageLevel::Info)
         .set_title(site_switch_confirmation_title(
             site,
@@ -485,9 +497,18 @@ fn confirm_site_switch(app: &AppHandle, site: crate::site::SiteKey) -> bool {
             t(app, "desktop.switchAction"),
             t(app, "desktop.cancel"),
         ))
-        .show();
-    matches!(result, MessageDialogResult::Ok)
-        || matches!(result, MessageDialogResult::Custom(ref label) if label == &t(app, "desktop.switchAction"))
+        .show()
+        .await;
+    let confirmed = matches!(result, MessageDialogResult::Ok)
+        || matches!(result, MessageDialogResult::Custom(ref label) if label == &t(app, "desktop.switchAction"));
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog closed",
+        Some(&serde_json::json!({ "dialog": "confirm_site_switch", "confirmed": confirmed })),
+    );
+    confirmed
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -591,12 +612,37 @@ fn restore_site_menu_selection(app: &AppHandle, selected: Option<crate::site::Si
 
 #[cfg(any(target_os = "macos", windows))]
 fn show_site_switch_message(app: &AppHandle, title: &str, description: &str) {
-    let _ = rfd::MessageDialog::new()
+    let app_handle = app.clone();
+    let title = title.to_string();
+    let description = description.to_string();
+    tauri::async_runtime::spawn(async move {
+        show_site_switch_message_async(&app_handle, &title, &description).await;
+    });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+async fn show_site_switch_message_async(app: &AppHandle, title: &str, description: &str) {
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog opened",
+        Some(&serde_json::json!({ "dialog": "site_switch_message" })),
+    );
+    let _ = rfd::AsyncMessageDialog::new()
         .set_level(rfd::MessageLevel::Info)
         .set_title(title)
         .set_description(description)
         .set_buttons(rfd::MessageButtons::OkCustom(t(app, "desktop.acknowledge")))
-        .show();
+        .show()
+        .await;
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog closed",
+        Some(&serde_json::json!({ "dialog": "site_switch_message" })),
+    );
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -605,41 +651,45 @@ fn handle_clear_cache(app: &AppHandle) {
         show_site_switch_message(app, &t(app, "desktop.clearCacheUnavailable"), &reason);
         return;
     }
-    let Some(mode) = confirm_clear_cache(app) else {
-        return;
-    };
-    if let Err(error) = crate::web_cache::schedule_reset(app, "help-menu", mode) {
-        crate::logging::write_app_log(
-            app,
-            "warn",
-            "web-cache",
-            "Failed to schedule web cache reset",
-            Some(&serde_json::json!({ "reason": error, "mode": mode })),
-        );
-        show_site_switch_message(
-            app,
-            &t(app, "desktop.clearCacheFailed"),
-            &t(app, "desktop.retry"),
-        );
-        return;
-    }
-    crate::download::clear_inline_downloads("main");
-    crate::navigation::close_image_previews(app);
-    crate::media_preview::close_all(app);
-    if mode == crate::web_cache::ClearCacheMode::All {
-        if let Some(window) = app.get_webview_window("main") {
-            if let Err(error) = window.clear_all_browsing_data() {
-                crate::logging::write_app_log(
-                    app,
-                    "warn",
-                    "web-cache",
-                    "Could not clear live webview browsing data before restart",
-                    Some(&serde_json::json!({ "reason": error.to_string() })),
-                );
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(mode) = confirm_clear_cache(&app_handle).await else {
+            return;
+        };
+        if let Err(error) = crate::web_cache::schedule_reset(&app_handle, "help-menu", mode) {
+            crate::logging::write_app_log(
+                &app_handle,
+                "warn",
+                "web-cache",
+                "Failed to schedule web cache reset",
+                Some(&serde_json::json!({ "reason": error, "mode": mode })),
+            );
+            show_site_switch_message_async(
+                &app_handle,
+                &t(&app_handle, "desktop.clearCacheFailed"),
+                &t(&app_handle, "desktop.retry"),
+            )
+            .await;
+            return;
+        }
+        crate::download::clear_inline_downloads("main");
+        crate::navigation::close_image_previews(&app_handle);
+        crate::media_preview::close_all(&app_handle);
+        if mode == crate::web_cache::ClearCacheMode::All {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                if let Err(error) = window.clear_all_browsing_data() {
+                    crate::logging::write_app_log(
+                        &app_handle,
+                        "warn",
+                        "web-cache",
+                        "Could not clear live webview browsing data before restart",
+                        Some(&serde_json::json!({ "reason": error.to_string() })),
+                    );
+                }
             }
         }
-    }
-    app.request_restart();
+        app_handle.request_restart();
+    });
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -651,14 +701,21 @@ fn cache_reset_block_reason(app: &AppHandle) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn confirm_clear_cache(app: &AppHandle) -> Option<crate::web_cache::ClearCacheMode> {
-    use rfd::{MessageButtons, MessageDialog, MessageLevel};
+async fn confirm_clear_cache(app: &AppHandle) -> Option<crate::web_cache::ClearCacheMode> {
+    use rfd::{AsyncMessageDialog, MessageButtons, MessageLevel};
 
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog opened",
+        Some(&serde_json::json!({ "dialog": "confirm_clear_cache" })),
+    );
     let locale = i18n::snapshot(app).locale;
     let preserve_action = clear_cache_preserve_login_action(locale);
     let all_action = clear_cache_all_action(locale);
     let cancel_action = t(app, "desktop.cancel");
-    let result = MessageDialog::new()
+    let result = AsyncMessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title(clear_cache_confirmation_title(locale))
         .set_description(clear_cache_confirmation_description(locale))
@@ -667,8 +724,17 @@ fn confirm_clear_cache(app: &AppHandle) -> Option<crate::web_cache::ClearCacheMo
             all_action.clone(),
             cancel_action,
         ))
-        .show();
-    map_clear_cache_dialog_result(&result, &preserve_action, &all_action)
+        .show()
+        .await;
+    let mode = map_clear_cache_dialog_result(&result, &preserve_action, &all_action);
+    crate::logging::write_app_log(
+        app,
+        "info",
+        "app-menu",
+        "Native modal dialog closed",
+        Some(&serde_json::json!({ "dialog": "confirm_clear_cache", "selected": mode.is_some() })),
+    );
+    mode
 }
 
 #[cfg(any(target_os = "macos", windows))]

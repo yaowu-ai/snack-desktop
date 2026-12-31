@@ -2,30 +2,17 @@
 pub(super) fn current(identifier: &str) -> Result<&'static str, String> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows::UI::Notifications::ToastNotificationManager;
 
-    struct RuntimeInitialization(bool);
-
-    impl Drop for RuntimeInitialization {
-        fn drop(&mut self) {
-            if self.0 {
-                // Balance successful initialization, including an already initialized MTA.
-                unsafe { RoUninitialize() };
-            }
-        }
-    }
-
-    // A blocking-pool thread may already use another COM apartment. It can still
-    // read the notifier; only uninitialize when this call acquired a reference.
-    let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    let should_uninitialize = initialized.is_ok();
-    if let Err(error) = initialized {
+    // A blocking-pool thread may already use another COM apartment. Keep WinRT MTA
+    // initialized rather than calling RoUninitialize on transient worker threads,
+    // which can invalidate cached static IActivationFactory pointers in `windows-core`.
+    if let Err(error) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
         if error.code() != RPC_E_CHANGED_MODE {
             return Err(error.to_string());
         }
     }
-    let _runtime = RuntimeInitialization(should_uninitialize);
 
     // Desktop apps must use the same AppUserModelID as their notification sender.
     let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identifier)) {

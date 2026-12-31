@@ -30,6 +30,7 @@ mod site;
 mod startup_recovery;
 mod system_idle;
 mod task_queue;
+mod ui_watchdog;
 mod web;
 mod web_cache;
 mod web_runtime_recovery;
@@ -50,6 +51,8 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use web::desktop_user_agent;
 
 pub fn run() {
+    logging::install_panic_hook();
+
     #[cfg(target_os = "macos")]
     let notification_plugin = macos_notification::plugin();
     #[cfg(target_os = "windows")]
@@ -199,6 +202,7 @@ pub fn run() {
             record_import::acknowledge_record_import_prefilled
         ])
         .setup(|app| {
+            logging::set_panic_log_dir(logging::log_dir(app.handle()));
             i18n::initialize(app.handle()).map_err(std::io::Error::other)?;
             autostart::initialize(app.handle());
             web_cache::apply_pending_reset(app.handle());
@@ -216,6 +220,7 @@ pub fn run() {
                 "tauri",
                 "Snack desktop starting",
                 Some(&serde_json::json!({
+                    "pid": std::process::id(),
                     "version": env!("SNACK_DESKTOP_VERSION"),
                     "platform": env!("SNACK_DESKTOP_PLATFORM"),
                     "arch": env!("SNACK_DESKTOP_ARCH"),
@@ -363,6 +368,7 @@ pub fn run() {
 
             // The hidden webview loads while display detection runs, then becomes visible once.
             window_state::restore_track_and_show(app.handle(), &window);
+            ui_watchdog::start(app.handle().clone());
             if let Some(recovery) = startup_recovery {
                 recovery.start(app.handle().clone(), window, startup_net_rx);
             }
@@ -372,11 +378,50 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Snack desktop client")
         .run(|app, event| {
-            #[cfg(not(target_os = "macos"))]
-            let _ = (&app, &event);
+            match &event {
+                tauri::RunEvent::ExitRequested { code, .. } => {
+                    logging::write_app_log(
+                        app,
+                        "info",
+                        "tauri",
+                        "Snack desktop exit requested",
+                        Some(&serde_json::json!({
+                            "pid": std::process::id(),
+                            "code": code,
+                        })),
+                    );
+                    logging::flush();
+                }
+                tauri::RunEvent::Exit => {
+                    logging::write_app_log(
+                        app,
+                        "info",
+                        "tauri",
+                        "Snack desktop exiting",
+                        Some(&serde_json::json!({
+                            "pid": std::process::id(),
+                        })),
+                    );
+                    logging::flush();
+                }
+                _ => {}
+            }
             #[cfg(target_os = "macos")]
             match event {
-                tauri::RunEvent::Reopen { .. } => {
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    logging::write_app_log(
+                        app,
+                        "info",
+                        "tauri",
+                        "Snack desktop reopened",
+                        Some(&serde_json::json!({
+                            "pid": std::process::id(),
+                            "hasVisibleWindows": has_visible_windows,
+                        })),
+                    );
                     notification_permission::invalidate_cache();
                     // A visible recording overlay must never prevent a Dock click from restoring
                     // the main window. Restoring keeps the user's current route unchanged.

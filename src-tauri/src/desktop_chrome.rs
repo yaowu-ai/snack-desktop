@@ -266,9 +266,27 @@ pub(crate) fn open_desktop_quick_menu(
     x: Option<f64>,
     y: Option<f64>,
 ) -> Result<(), String> {
+    let _span = crate::ui_watchdog::enter_span(Some(&app), "desktop_chrome.open_quick_menu");
+    crate::logging::write_app_log(
+        &app,
+        "info",
+        "app-menu",
+        "Opening desktop quick menu",
+        Some(&serde_json::json!({ "x": x, "y": y })),
+    );
     #[cfg(any(target_os = "macos", windows))]
     {
-        crate::app_menu::popup_quick_menu(&app, &window, x, y)
+        let result = crate::app_menu::popup_quick_menu(&app, &window, x, y);
+        if let Err(ref error) = result {
+            crate::logging::write_app_log(
+                &app,
+                "warn",
+                "app-menu",
+                "Desktop quick menu failed",
+                Some(&serde_json::json!({ "error": error })),
+            );
+        }
+        result
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
