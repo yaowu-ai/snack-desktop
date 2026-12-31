@@ -416,7 +416,9 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
 @property(nonatomic, weak) NSView *cachedPlayerContentView;
 @property(nonatomic, assign) Ivar cachedMouseOverControlsIvar;
 @property(nonatomic, strong) NSTimer *controlsHoverFixTimer;
+@property(nonatomic, strong) id controlsHoverEventMonitor;
 @property(nonatomic, assign) CFAbsoluteTime lastMouseButtonPressTime;
+@property(nonatomic, assign) CFAbsoluteTime lastPointerActivityTime;
 @property(nonatomic, strong) NSProgressIndicator *loadingSpinner;
 @property(nonatomic, strong) NSTextField *errorLabel;
 @property(nonatomic, strong) NSStackView *navStack;
@@ -1047,7 +1049,7 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
     AVPlayer *player = [AVPlayer playerWithPlayerItem:item];
     playerView.player = player;
     [player play];
-    [self startControlsHoverFixTimer];
+    [self startControlsHoverMonitoring];
 
     if (resizeForMedia && !self.hasDimensionHint) {
       __weak typeof(self) weakSelf = self;
@@ -1332,6 +1334,16 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
   }
 }
 
+- (void)windowDidResignKey:(NSNotification *)notification {
+  (void)notification;
+  [self cancelPendingControlsHoverFix];
+}
+
+- (void)windowWillMiniaturize:(NSNotification *)notification {
+  (void)notification;
+  [self cancelPendingControlsHoverFix];
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
   uint64_t closingId = self.activeRequestId;
   self.activeRequestId = 0;
@@ -1344,23 +1356,100 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
   }
 }
 
-- (void)stopControlsHoverFixTimer {
+- (void)cancelPendingControlsHoverFix {
   [self.controlsHoverFixTimer invalidate];
   self.controlsHoverFixTimer = nil;
-  self.lastMouseButtonPressTime = 0;
 }
 
-- (void)startControlsHoverFixTimer {
-  [self stopControlsHoverFixTimer];
+- (void)stopControlsHoverMonitoring {
+  [self cancelPendingControlsHoverFix];
+  if (self.controlsHoverEventMonitor) {
+    [NSEvent removeMonitor:self.controlsHoverEventMonitor];
+    self.controlsHoverEventMonitor = nil;
+  }
+  self.lastMouseButtonPressTime = 0;
+  self.lastPointerActivityTime = 0;
+}
+
+- (void)scheduleControlsHoverFixAfterDelay:(NSTimeInterval)delay {
+  [self cancelPendingControlsHoverFix];
   __weak typeof(self) weakSelf = self;
-  NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
-                                                   repeats:YES
+  NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:delay
+                                                   repeats:NO
                                                      block:^(NSTimer *t) {
                                                        (void)t;
-                                                       [weakSelf reconcileStalePlayerControlsHover];
+                                                       __strong typeof(weakSelf) strongSelf = weakSelf;
+                                                       if (!strongSelf) return;
+                                                       strongSelf.controlsHoverFixTimer = nil;
+                                                       [strongSelf reconcileStalePlayerControlsHover];
                                                      }];
-  timer.tolerance = 0.1;
+  timer.tolerance = 0.15;
   self.controlsHoverFixTimer = timer;
+}
+
+- (void)startControlsHoverMonitoring {
+  [self stopControlsHoverMonitoring];
+  NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskMouseExited |
+                     NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                     NSEventMaskRightMouseDown | NSEventMaskRightMouseUp |
+                     NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp |
+                     NSEventMaskKeyDown;
+  __weak typeof(self) weakSelf = self;
+  self.controlsHoverEventMonitor =
+      [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                            handler:^NSEvent *(NSEvent *event) {
+                                              [weakSelf handleControlsHoverMonitorEvent:event];
+                                              return event;
+                                            }];
+}
+
+- (void)handleControlsHoverMonitorEvent:(NSEvent *)event {
+  if (!self.isVideo || self.isLoading || !self.playerView || self.playerView.hidden) {
+    return;
+  }
+  NSWindow *hostWindow = self.playerView.window;
+  if (!hostWindow || !hostWindow.isVisible) {
+    return;
+  }
+
+  NSEventType type = event.type;
+  if (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown ||
+      type == NSEventTypeOtherMouseDown) {
+    if (event.window == hostWindow) {
+      self.lastMouseButtonPressTime = CFAbsoluteTimeGetCurrent();
+      [self cancelPendingControlsHoverFix];
+    }
+    return;
+  }
+
+  if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp ||
+      type == NSEventTypeOtherMouseUp) {
+    if (event.window == hostWindow) {
+      self.lastMouseButtonPressTime = CFAbsoluteTimeGetCurrent();
+      [self scheduleControlsHoverFixAfterDelay:0.55];
+    }
+    return;
+  }
+
+  if (type == NSEventTypeKeyDown) {
+    if (event.window == hostWindow && event.keyCode == 49) { // Spacebar play/pause toggle
+      [self scheduleControlsHoverFixAfterDelay:0.4];
+    }
+    return;
+  }
+
+  // MouseMoved / MouseExited
+  AVPlayer *player = self.playerView.player;
+  if (!player || player.rate <= 0.0f) {
+    return;
+  }
+  if (type == NSEventTypeMouseMoved && event.window != hostWindow) {
+    return;
+  }
+  self.lastPointerActivityTime = CFAbsoluteTimeGetCurrent();
+  if (!self.controlsHoverFixTimer) {
+    [self scheduleControlsHoverFixAfterDelay:0.4];
+  }
 }
 
 - (void)reconcileStalePlayerControlsHover {
@@ -1383,6 +1472,7 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
   }
   if (self.lastMouseButtonPressTime > 0 && (now - self.lastMouseButtonPressTime) < 0.5) {
     // Give AVKit a brief grace window after mouse-up so scrubber retraction is never disturbed.
+    [self scheduleControlsHoverFixAfterDelay:(0.55 - (now - self.lastMouseButtonPressTime))];
     return;
   }
 
@@ -1411,6 +1501,12 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
         superview ? [superview convertPoint:windowPoint fromView:nil] : windowPoint;
     NSView *hitView = [contentView hitTest:pointInSuper];
     if (SnackIsControlsHitView(hitView, contentView)) {
+      // Pointer is currently over controls; if it was still moving right before this tick,
+      // run one follow-up check in case it left controls right after.
+      if (self.lastPointerActivityTime > 0 && (now - self.lastPointerActivityTime) < 0.25) {
+        self.lastPointerActivityTime = 0;
+        [self scheduleControlsHoverFixAfterDelay:0.4];
+      }
       return;
     }
   }
@@ -1419,7 +1515,7 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
 }
 
 - (void)teardownPlayerView {
-  [self stopControlsHoverFixTimer];
+  [self stopControlsHoverMonitoring];
   self.cachedPlayerContentView = nil;
   self.cachedMouseOverControlsIvar = NULL;
   if (self.playerView) {
@@ -1458,6 +1554,9 @@ static BOOL SnackIsControlsHitView(NSView *hitView, NSView *stopAncestor) {
 - (void)dealloc {
   [_saveBoundsTimer invalidate];
   [_controlsHoverFixTimer invalidate];
+  if (_controlsHoverEventMonitor) {
+    [NSEvent removeMonitor:_controlsHoverEventMonitor];
+  }
 }
 
 - (void)cleanupCurrentMedia {

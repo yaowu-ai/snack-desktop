@@ -449,6 +449,16 @@ fn handle_site_selection(app: &AppHandle, site: crate::site::SiteKey) {
             restore_site_menu_selection(&app_handle, selected);
             return;
         }
+        if let Some(reason) = site_switch_block_reason(&app_handle) {
+            restore_site_menu_selection(&app_handle, selected);
+            show_site_switch_message_async(
+                &app_handle,
+                &t(&app_handle, "desktop.switchUnavailable"),
+                &reason,
+            )
+            .await;
+            return;
+        }
         if let Err(error) = switch_site(&window, site) {
             restore_site_menu_selection(&app_handle, selected);
             log_site_switch_failure(&app_handle, site, &error);
@@ -656,6 +666,15 @@ fn handle_clear_cache(app: &AppHandle) {
         let Some(mode) = confirm_clear_cache(&app_handle).await else {
             return;
         };
+        if let Some(reason) = cache_reset_block_reason(&app_handle) {
+            show_site_switch_message_async(
+                &app_handle,
+                &t(&app_handle, "desktop.clearCacheUnavailable"),
+                &reason,
+            )
+            .await;
+            return;
+        }
         if let Err(error) = crate::web_cache::schedule_reset(&app_handle, "help-menu", mode) {
             crate::logging::write_app_log(
                 &app_handle,
