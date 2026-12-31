@@ -1070,6 +1070,10 @@ pub(crate) async fn meeting_check_permissions(
     Ok(permission_status(microphone, system_audio))
 }
 
+// Legacy direct Tauri command retained for one compatibility cycle so cached/older web
+// clients still calling `meeting_audio_input_active` continue to work; new clients use
+// bridge method `meeting.audioInputActive` (contract v20).
+#[tauri::command]
 pub(crate) fn meeting_audio_input_active(window: WebviewWindow) -> Result<bool, String> {
     require_allowed_window(&window)?;
     #[cfg(target_os = "macos")]

@@ -1492,7 +1492,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_only_explicit_methods() {
-        assert_eq!(descriptors().len(), 59);
+        assert_eq!(descriptors().len(), 65);
         for v19_method in ["desktop.autostart.get", "desktop.autostart.set"] {
             let reg = find(v19_method).expect(v19_method);
             assert_eq!(reg.descriptor.introduced_contract_revision, 19);
